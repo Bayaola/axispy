@@ -1,4 +1,4 @@
-from PyQt6.QtWidgets import QDockWidget, QWidget, QVBoxLayout, QLabel, QFormLayout, QLineEdit, QDoubleSpinBox, QPushButton, QMenu, QFileDialog, QMessageBox, QScrollArea, QCheckBox, QHBoxLayout, QComboBox, QDialog, QDialogButtonBox, QGroupBox, QSpinBox, QListWidget, QListWidgetItem, QColorDialog, QToolButton, QInputDialog
+from PyQt6.QtWidgets import QDockWidget, QWidget, QVBoxLayout, QLabel, QFormLayout, QLineEdit, QDoubleSpinBox, QPushButton, QMenu, QFileDialog, QMessageBox, QScrollArea, QCheckBox, QHBoxLayout, QComboBox, QDialog, QDialogButtonBox, QGroupBox, QSpinBox, QListWidget, QListWidgetItem, QColorDialog, QToolButton, QInputDialog, QAbstractButton
 from PyQt6.QtGui import QCursor, QPixmap, QPainter, QPen, QColor, QIcon, QFont
 from PyQt6.QtCore import Qt, QDir, QSize, QRect, pyqtSignal, QTimer
 from core.components import Transform, CameraComponent, SpriteRenderer, Rigidbody2D, BoxCollider2D, CircleCollider2D, PolygonCollider2D, AnimatorComponent, ParticleEmitterComponent, TilemapComponent
@@ -597,6 +597,31 @@ class InspectorDock(QDockWidget):
         
         # Stretch to push everything up
         self.layout.addStretch()
+        self._connect_dirty_signals()
+
+    def _mark_viewport_dirty(self, *_args):
+        parent = self.parent()
+        vp = getattr(parent, "viewport", None) if parent else None
+        if vp is None:
+            win = self.window()
+            vp = getattr(win, "viewport", None) if win else None
+        if vp is not None and hasattr(vp, "mark_dirty"):
+            vp.mark_dirty()
+
+    def _connect_dirty_signals(self):
+        for spin in self.container_widget.findChildren(QDoubleSpinBox):
+            spin.valueChanged.connect(self._mark_viewport_dirty)
+        for spin in self.container_widget.findChildren(QSpinBox):
+            spin.valueChanged.connect(self._mark_viewport_dirty)
+        for chk in self.container_widget.findChildren(QCheckBox):
+            chk.stateChanged.connect(self._mark_viewport_dirty)
+        for combo in self.container_widget.findChildren(QComboBox):
+            combo.currentIndexChanged.connect(self._mark_viewport_dirty)
+        for edit in self.container_widget.findChildren(QLineEdit):
+            edit.textChanged.connect(self._mark_viewport_dirty)
+        for btn in self.container_widget.findChildren(QAbstractButton):
+            if btn is not getattr(self, "add_btn", None) and not isinstance(btn, QCheckBox):
+                btn.clicked.connect(self._mark_viewport_dirty)
 
     def refresh_values(self):
         # Trigger any registered callbacks to refresh UI values without rebuilding
@@ -677,6 +702,7 @@ class InspectorDock(QDockWidget):
                 ordered.insert(0, Transform)
             self._rebuild_component_order(entity, ordered)
         self.set_entities(self.current_entities)
+        self._mark_viewport_dirty()
 
     def _remove_component_from_selection(self, component_type):
         if component_type == Transform:
@@ -713,6 +739,7 @@ class InspectorDock(QDockWidget):
                     entity.remove_component(AnimatorComponent)
                 entity.remove_component(SpriteRenderer)
             self.set_entities(self.current_entities)
+            self._mark_viewport_dirty()
             return
         for entity in self.current_entities:
             if component_type == CameraComponent and self._is_protected_main_camera(entity):
@@ -720,6 +747,7 @@ class InspectorDock(QDockWidget):
             if component_type in entity.components:
                 entity.remove_component(component_type)
         self.set_entities(self.current_entities)
+        self._mark_viewport_dirty()
 
     _COMPONENT_ICONS = {
         "Transform": ("fa5s.arrows-alt", None),  # None = use theme_icon_color()
@@ -1094,6 +1122,7 @@ class InspectorDock(QDockWidget):
                     entity.add_component(SpriteRenderer())
                 entity.add_component(AnimatorComponent(**kwargs))
             self.set_entities(self.current_entities)
+            self._mark_viewport_dirty()
             return
         
         for entity in self.current_entities:
@@ -1104,6 +1133,7 @@ class InspectorDock(QDockWidget):
                     component.entity = entity
                 entity.add_component(component)
         self.set_entities(self.current_entities)
+        self._mark_viewport_dirty()
 
     def batch_add_rigidbody(self):
         self.batch_add_component(
@@ -1137,6 +1167,7 @@ class InspectorDock(QDockWidget):
                 height = max(1.0, 50.0 * abs(transform.scale_y))
             entity.add_component(BoxCollider2D(width=width, height=height))
         self.set_entities(self.current_entities)
+        self._mark_viewport_dirty()
 
     def batch_add_circle_collider(self):
         for entity in self.current_entities:
@@ -1151,6 +1182,7 @@ class InspectorDock(QDockWidget):
                 radius = max(1.0, 25.0 * max(abs(transform.scale_x), abs(transform.scale_y)))
             entity.add_component(CircleCollider2D(radius=radius))
         self.set_entities(self.current_entities)
+        self._mark_viewport_dirty()
 
     def batch_add_polygon_collider(self):
         for entity in self.current_entities:
@@ -1176,6 +1208,7 @@ class InspectorDock(QDockWidget):
             ]
             entity.add_component(PolygonCollider2D(points=points))
         self.set_entities(self.current_entities)
+        self._mark_viewport_dirty()
 
     def batch_add_light_occluder(self):
         for entity in self.current_entities:
@@ -1191,6 +1224,7 @@ class InspectorDock(QDockWidget):
             occ.entity = entity
             entity.add_component(occ)
         self.set_entities(self.current_entities)
+        self._mark_viewport_dirty()
 
     def add_new_script_component(self):
         if not self.current_entities:

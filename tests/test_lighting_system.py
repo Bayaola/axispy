@@ -224,3 +224,37 @@ class TestLightingSystemUpdate:
         far_occ.get_component(Transform).y = 100
         world.update(0.016)
         assert len(calls) == 1
+
+
+class TestSpotLightCaching:
+    def test_spot_light_surface_and_rotation_cached_across_frames(self, lighting_world, monkeypatch):
+        import pygame
+        world, ls = lighting_world
+        spot = world.create_entity("Spot")
+        spot.add_component(Transform(x=400, y=300))
+        spot_comp = SpotLight2D(radius=150, angle=35, cone_angle=30)
+        spot.add_component(spot_comp)
+
+        rotate_calls = 0
+        orig_rotate = pygame.transform.rotate
+
+        def spy_rotate(*args, **kwargs):
+            nonlocal rotate_calls
+            rotate_calls += 1
+            return orig_rotate(*args, **kwargs)
+
+        monkeypatch.setattr(pygame.transform, "rotate", spy_rotate)
+
+        world.update(0.016)
+        assert rotate_calls == 1
+
+        # Subsequent unchanged frames should hit cached rotated surface
+        for _ in range(5):
+            world.update(0.016)
+        assert rotate_calls == 1
+
+        # Rotating to a new angle recomputes once and caches again
+        spot_comp.angle = 90.0
+        world.update(0.016)
+        world.update(0.016)
+        assert rotate_calls == 2

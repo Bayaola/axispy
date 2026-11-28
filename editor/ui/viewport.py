@@ -1,5 +1,6 @@
 import pygame
 import math
+from types import SimpleNamespace
 from PyQt6.QtWidgets import QWidget, QPushButton, QVBoxLayout, QHBoxLayout, QLabel
 from PyQt6.QtGui import QImage, QPainter
 from PyQt6.QtCore import QTimer, Qt, pyqtSignal, QSize
@@ -8,6 +9,9 @@ from core.scene import Scene
 from core.systems import RenderSystem, AnimationSystem, ParticleSystem
 from core.systems.physics_system import PhysicsSystem
 from core.systems.script_system import ScriptSystem
+from core.systems.audio_system import AudioSystem
+from core.systems.network_system import NetworkSystem
+from core.systems.steering_system import SteeringSystem
 from core.systems.ui_system import UISystem
 from core.systems.timer_system import TimerSystem
 from core.systems.event_dispatch_system import EventDispatchSystem
@@ -17,8 +21,106 @@ from core.components import Transform, CameraComponent, SpriteRenderer, BoxColli
 from core.components.light import PointLight2D, SpotLight2D, LightOccluder2D
 from core.vector import Vector2
 from core.input import Input
+from core.input_map import InputMap
 from editor.ui.gizmo import Gizmo
 from editor.undo_manager import TransformCommand, DeleteEntitiesCommand, PropertyChangeCommand, MultiPropertyChangeCommand, TilemapEditCommand
+
+
+_QT_KEY_MAP = {
+    Qt.Key.Key_Space.value: pygame.K_SPACE,
+    Qt.Key.Key_Return.value: pygame.K_RETURN,
+    Qt.Key.Key_Enter.value: pygame.K_RETURN,
+    Qt.Key.Key_Escape.value: pygame.K_ESCAPE,
+    Qt.Key.Key_Tab.value: pygame.K_TAB,
+    Qt.Key.Key_Backspace.value: pygame.K_BACKSPACE,
+    Qt.Key.Key_Delete.value: pygame.K_DELETE,
+    Qt.Key.Key_Left.value: pygame.K_LEFT,
+    Qt.Key.Key_Right.value: pygame.K_RIGHT,
+    Qt.Key.Key_Up.value: pygame.K_UP,
+    Qt.Key.Key_Down.value: pygame.K_DOWN,
+    Qt.Key.Key_Shift.value: pygame.K_LSHIFT,
+    Qt.Key.Key_Control.value: pygame.K_LCTRL,
+    Qt.Key.Key_Alt.value: pygame.K_LALT,
+    Qt.Key.Key_Home.value: pygame.K_HOME,
+    Qt.Key.Key_End.value: pygame.K_END,
+    Qt.Key.Key_PageUp.value: pygame.K_PAGEUP,
+    Qt.Key.Key_PageDown.value: pygame.K_PAGEDOWN,
+    Qt.Key.Key_Insert.value: pygame.K_INSERT,
+    Qt.Key.Key_Minus.value: pygame.K_MINUS,
+    Qt.Key.Key_Equal.value: pygame.K_EQUALS,
+    Qt.Key.Key_BracketLeft.value: pygame.K_LEFTBRACKET,
+    Qt.Key.Key_BracketRight.value: pygame.K_RIGHTBRACKET,
+    Qt.Key.Key_Semicolon.value: pygame.K_SEMICOLON,
+    Qt.Key.Key_Apostrophe.value: pygame.K_QUOTE,
+    Qt.Key.Key_Comma.value: pygame.K_COMMA,
+    Qt.Key.Key_Period.value: pygame.K_PERIOD,
+    Qt.Key.Key_Slash.value: pygame.K_SLASH,
+    Qt.Key.Key_Backslash.value: pygame.K_BACKSLASH,
+    Qt.Key.Key_F1.value: pygame.K_F1,
+    Qt.Key.Key_F2.value: pygame.K_F2,
+    Qt.Key.Key_F3.value: pygame.K_F3,
+    Qt.Key.Key_F4.value: pygame.K_F4,
+    Qt.Key.Key_F5.value: pygame.K_F5,
+    Qt.Key.Key_F6.value: pygame.K_F6,
+    Qt.Key.Key_F7.value: pygame.K_F7,
+    Qt.Key.Key_F8.value: pygame.K_F8,
+    Qt.Key.Key_F9.value: pygame.K_F9,
+    Qt.Key.Key_F10.value: pygame.K_F10,
+    Qt.Key.Key_F11.value: pygame.K_F11,
+    Qt.Key.Key_F12.value: pygame.K_F12,
+}
+
+
+def _qt_key_to_pygame(qt_key: int) -> int | None:
+    """Map a Qt key constant to a pygame key code."""
+    mapped = _QT_KEY_MAP.get(qt_key)
+    if mapped is not None:
+        return mapped
+    if Qt.Key.Key_A.value <= qt_key <= Qt.Key.Key_Z.value:
+        return pygame.K_a + (qt_key - Qt.Key.Key_A.value)
+    if Qt.Key.Key_0.value <= qt_key <= Qt.Key.Key_9.value:
+        return pygame.K_0 + (qt_key - Qt.Key.Key_0.value)
+    return None
+
+
+class _ViewportInputProvider:
+    """Bridges PyQt widget keyboard/mouse events to core.input.Input during PIE."""
+
+    def __init__(self, viewport: 'PygameViewport'):
+        self._vp = viewport
+        self._events: list = []
+
+    def update(self, accumulate: bool = False):
+        if accumulate:
+            self._events.extend(self._vp._pie_event_queue)
+        else:
+            self._events = list(self._vp._pie_event_queue)
+        self._vp._pie_event_queue.clear()
+
+    def consume_step(self):
+        self._events.clear()
+
+    def get_events(self):
+        return list(self._events)
+
+    def get_key(self, key_code):
+        return key_code in self._vp._pie_pressed_keys
+
+    def get_mouse_button(self, button_index):
+        if 0 <= button_index < len(self._vp._pie_mouse_buttons):
+            return self._vp._pie_mouse_buttons[button_index]
+        return False
+
+    def get_mouse_position(self):
+        return self._vp._pie_mouse_pos
+
+    def get_game_mouse_position(self):
+        wx, wy = self._vp._pie_mouse_pos
+        mapped = self._vp._map_pie_mouse_pos(wx, wy)
+        return mapped if mapped is not None else (-99999, -99999)
+
+    def reset(self):
+        self._events.clear()
 
 class PygameViewport(QWidget):
     entity_modified = pyqtSignal(object)
@@ -89,10 +191,20 @@ class PygameViewport(QWidget):
         self._saved_scene_json: str | None = None
         self._sim_physics_system: PhysicsSystem | None = None
         self._sim_script_system: ScriptSystem | None = None
+        self._sim_audio_system: AudioSystem | None = None
+        self._sim_network_system: NetworkSystem | None = None
+        self._sim_steering_system: SteeringSystem | None = None
         self._sim_timer_system: TimerSystem | None = None
         self._sim_event_dispatch: EventDispatchSystem | None = None
         self._sim_accumulator: float = 0.0
         self._sim_fixed_dt: float = 1.0 / 60.0
+        self._pie_pressed_keys: set[int] = set()
+        self._pie_mouse_buttons: list[bool] = [False, False, False]
+        self._pie_mouse_pos: tuple[float, float] = (0.0, 0.0)
+        self._pie_event_queue: list = []
+        self._pie_input_provider = _ViewportInputProvider(self)
+        self._pie_input_pending_step: bool = False
+        self._dirty: bool = True
 
         # Tilemap edit state
         self.tilemap_edit_mode = False
@@ -108,30 +220,47 @@ class PygameViewport(QWidget):
 
     # --- Tilemap editor API (called by MainWindow dock) ---
 
+    def mark_dirty(self):
+        """Mark the viewport dirty so it re-renders on the next frame."""
+        self._dirty = True
+
+    def _map_pie_mouse_pos(self, wx: float, wy: float):
+        w, h = self.surface.get_size()
+        if w <= 0 or h <= 0:
+            return None
+        if wx < 0 or wy < 0 or wx >= w or wy >= h:
+            return None
+        return (wx, wy)
+
     def set_tilemap_edit_mode(self, enabled: bool):
         self.tilemap_edit_mode = bool(enabled)
         if not self.tilemap_edit_mode:
             self._tilemap_stroke_changes = None
             self._tilemap_rect_start = None
+        self.mark_dirty()
 
     def set_tilemap_tool(self, tool_name: str):
         self.tilemap_tool = str(tool_name or "paint")
+        self.mark_dirty()
 
     def set_tilemap_selected_tile(self, tile_id: int):
         try:
             self.tilemap_selected_tile = int(tile_id)
         except (ValueError, TypeError):
             self.tilemap_selected_tile = 1
+        self.mark_dirty()
 
     def set_tilemap_entity(self, entity):
         """Set the tilemap entity for editing (used by component UI)"""
         self.tilemap_entity = entity
+        self.mark_dirty()
 
     def set_tilemap_active_layer(self, layer_index: int):
         try:
             self.tilemap_active_layer = max(0, int(layer_index))
         except (ValueError, TypeError):
             self.tilemap_active_layer = 0
+        self.mark_dirty()
 
     def bind_scene(self, scene: Scene):
         self.scene = scene
@@ -139,7 +268,23 @@ class PygameViewport(QWidget):
         self.lighting_system.surface = self.surface
         scene.world.systems = [
             system for system in scene.world.systems
-            if not isinstance(system, (PhysicsSystem, AnimationSystem, ParticleSystem, RenderSystem, UISystem, LightingSystem))
+            if not isinstance(
+                system,
+                (
+                    PhysicsSystem,
+                    ScriptSystem,
+                    AudioSystem,
+                    NetworkSystem,
+                    SteeringSystem,
+                    TimerSystem,
+                    EventDispatchSystem,
+                    AnimationSystem,
+                    ParticleSystem,
+                    RenderSystem,
+                    UISystem,
+                    LightingSystem,
+                ),
+            )
         ]
         scene.world.add_system(self.animation_system)
         scene.world.add_system(self.particle_system)
@@ -147,6 +292,7 @@ class PygameViewport(QWidget):
         scene.world.add_system(self.render_system)
         scene.world.add_system(self.lighting_system)
         self.apply_scene_view_state(getattr(scene, "editor_view_state", {}))
+        self.mark_dirty()
 
     def _update_shadow_extend_from_config(self):
         """Update shadow_extend from project config."""
@@ -163,6 +309,7 @@ class PygameViewport(QWidget):
         # Also update lighting system's shadow_extend
         if self.lighting_system:
             self.lighting_system.shadow_extend = self.shadow_extend
+        self.mark_dirty()
 
     def setup_ui(self):
         # Create an overlay layout for the toolbar
@@ -307,6 +454,7 @@ class PygameViewport(QWidget):
     def set_gizmo_mode(self, mode):
         self.gizmo.set_mode(mode)
         self._sync_toolbar_mode_buttons()
+        self.mark_dirty()
 
     def set_physics_debug_mode(self, enabled):
         self.physics_debug_mode = bool(enabled)
@@ -314,6 +462,7 @@ class PygameViewport(QWidget):
             self.collider_drag_state = None
         if hasattr(self, 'btn_physics_debug'):
             self.btn_physics_debug.setChecked(self.physics_debug_mode)
+        self.mark_dirty()
 
     def toggle_physics_debug(self):
         self.set_physics_debug_mode(not self.physics_debug_mode)
@@ -365,6 +514,7 @@ class PygameViewport(QWidget):
         self.update_zoom_label()
 
         self.set_physics_debug_mode(bool(state.get("physics_debug_mode", self.physics_debug_mode)))
+        self.mark_dirty()
 
     def is_polygon_point_add_active(self, entity=None):
         if entity is None:
@@ -385,9 +535,11 @@ class PygameViewport(QWidget):
             self.selected_entities = [entity]
             self.gizmo.set_targets(self.selected_entities)
             self.entity_selected.emit(self.selected_entities)
+        self.mark_dirty()
 
     def stop_polygon_point_add_mode(self):
         self.polygon_point_add_entity = None
+        self.mark_dirty()
 
     def _add_polygon_point_from_screen(self, screen_x, screen_y):
         entity = self.polygon_point_add_entity
@@ -469,6 +621,7 @@ class PygameViewport(QWidget):
             self.render_system.camera_y = self.camera_y
             
         self.update_zoom_label()
+        self.mark_dirty()
 
     def reset_camera(self):
         self.camera_x = 0.0
@@ -481,6 +634,7 @@ class PygameViewport(QWidget):
             self.render_system.camera_y = self.camera_y
             
         self.update_zoom_label()
+        self.mark_dirty()
 
     def _toggle_simulation(self):
         if self.simulating:
@@ -489,20 +643,41 @@ class PygameViewport(QWidget):
             self.start_simulation()
 
     def start_simulation(self):
-        """Snapshot the scene, attach runtime systems, and begin simulating."""
+        """Snapshot the scene, attach runtime systems, configure PIE input, and begin simulating."""
         if self.simulating or not self.scene:
             return
         # Save current scene state
         self._saved_scene_json = SceneSerializer.to_json(self.scene)
-        # Attach runtime systems for simulation
+        # Load input actions config if defined
+        if "input_actions" in self.project_config:
+            InputMap.load_from_config(self.project_config)
+        # Attach runtime systems for simulation (matching RuntimePlayer parity)
         self._sim_physics_system = PhysicsSystem()
         self._sim_script_system = ScriptSystem()
+        self._sim_audio_system = AudioSystem()
+        self._sim_network_system = NetworkSystem()
+        self._sim_steering_system = SteeringSystem()
         self._sim_timer_system = TimerSystem()
         self._sim_event_dispatch = EventDispatchSystem()
-        self.scene.world.add_system(self._sim_physics_system)
-        self.scene.world.add_system(self._sim_script_system)
-        self.scene.world.add_system(self._sim_timer_system)
-        self.scene.world.add_system(self._sim_event_dispatch)
+        for sys_inst in (
+            self._sim_physics_system,
+            self._sim_script_system,
+            self._sim_audio_system,
+            self._sim_network_system,
+            self._sim_steering_system,
+            self._sim_timer_system,
+            self._sim_event_dispatch,
+        ):
+            self.scene.world.add_system(sys_inst)
+        # Configure PIE input bridging
+        self._pie_pressed_keys.clear()
+        self._pie_mouse_buttons = [False, False, False]
+        self._pie_event_queue.clear()
+        self._pie_input_provider.reset()
+        self._pie_input_pending_step = False
+        Input.set_provider(self._pie_input_provider)
+        Input.set_mouse_mapper(self._map_pie_mouse_pos)
+        self.scene.world.sync_interpolation_state()
         # Switch render system to use camera components
         self.render_system.use_camera_components = True
         self.render_system.skip_ui_render = False
@@ -512,6 +687,8 @@ class PygameViewport(QWidget):
         self.lighting_system.editor_camera_zoom = None
         self._sim_accumulator = 0.0
         self.simulating = True
+        self.mark_dirty()
+        self.setFocus()
         if hasattr(self, 'btn_play'):
             self.btn_play.setChecked(True)
             self.btn_play.setIcon(qta.icon("fa5s.stop", color="#ff5555"))
@@ -522,13 +699,35 @@ class PygameViewport(QWidget):
         if not self.simulating:
             return
         self.simulating = False
+        # Tear down PIE input bridging
+        self._pie_pressed_keys.clear()
+        self._pie_mouse_buttons = [False, False, False]
+        self._pie_event_queue.clear()
+        self._pie_input_provider.reset()
+        self._pie_input_pending_step = False
+        if Input._provider is self._pie_input_provider:
+            Input.clear_provider()
+            Input.set_mouse_mapper(None)
+        if pygame.mixer.get_init():
+            pygame.mixer.stop()
+            pygame.mixer.music.stop()
         # Remove runtime systems
-        for sys in (self._sim_physics_system, self._sim_script_system,
-                     self._sim_timer_system, self._sim_event_dispatch):
-            if sys is not None:
-                self.scene.world.remove_system(sys)
+        for sys_inst in (
+            self._sim_physics_system,
+            self._sim_script_system,
+            self._sim_audio_system,
+            self._sim_network_system,
+            self._sim_steering_system,
+            self._sim_timer_system,
+            self._sim_event_dispatch,
+        ):
+            if sys_inst is not None:
+                self.scene.world.remove_system(sys_inst)
         self._sim_physics_system = None
         self._sim_script_system = None
+        self._sim_audio_system = None
+        self._sim_network_system = None
+        self._sim_steering_system = None
         self._sim_timer_system = None
         self._sim_event_dispatch = None
         # Restore scene from snapshot
@@ -549,28 +748,46 @@ class PygameViewport(QWidget):
         self.render_system.use_camera_components = False
         self.render_system.skip_ui_render = True
         self.selected_entities = []
+        self.mark_dirty()
         if hasattr(self, 'btn_play'):
             self.btn_play.setChecked(False)
             self.btn_play.setIcon(qta.icon("fa5s.play", color="white"))
             self.btn_play.setToolTip("Play Simulation")
 
-    def update_frame(self):
-        # Clear with background color
-        self.surface.fill(self.bg_color)
-
-        # P11-10: Simulation mode — run full game loop
+    def update_frame(self, force: bool = False):
+        # P11-10: Simulation mode — run full game loop with synced input
         if self.simulating and self.scene:
+            self.surface.fill(self.bg_color)
             dt = 1.0 / 60.0
             self._sim_accumulator += dt
+            Input.update(accumulate=self._pie_input_pending_step)
+            InputMap.update(
+                accumulate=self._pie_input_pending_step,
+                events=Input._last_polled_events,
+            )
+            self._pie_input_pending_step = True
+
             step_count = 0
             while self._sim_accumulator >= self._sim_fixed_dt and step_count < 4:
                 self.scene.world.simulate(self._sim_fixed_dt)
+                Input.consume_step()
+                InputMap.consume_step()
+                self._pie_input_pending_step = False
                 self._sim_accumulator -= self._sim_fixed_dt
                 step_count += 1
+
+            alpha = self._sim_accumulator / self._sim_fixed_dt
             self.render_system.design_size = self.game_resolution if hasattr(self, 'game_resolution') and self.game_resolution else None
-            self.scene.world.render(dt, 1.0)
+            self.scene.world.render(dt, alpha)
             self.update()
             return
+
+        if not force and not self._dirty:
+            return
+        self._dirty = False
+
+        # Clear with background color
+        self.surface.fill(self.bg_color)
         
         # Update scene (with UI rendering deferred)
         self.render_system.skip_ui_render = True
@@ -863,6 +1080,10 @@ class PygameViewport(QWidget):
             zoom
         )
 
+    def showEvent(self, event):
+        self.mark_dirty()
+        super().showEvent(event)
+
     def resizeEvent(self, event):
         # Resize internal pygame surface
         w, h = event.size().width(), event.size().height()
@@ -873,6 +1094,7 @@ class PygameViewport(QWidget):
                 self.render_system.surface = self.surface
             if self.lighting_system:
                 self.lighting_system.surface = self.surface
+        self.mark_dirty()
         super().resizeEvent(event)
 
     def paintEvent(self, event):
@@ -1870,6 +2092,26 @@ class PygameViewport(QWidget):
 
     def mousePressEvent(self, event):
         mouse_pos = (event.position().x(), event.position().y())
+        if self.simulating:
+            self._pie_mouse_pos = mouse_pos
+            btn_idx = {
+                Qt.MouseButton.LeftButton: 0,
+                Qt.MouseButton.MiddleButton: 1,
+                Qt.MouseButton.RightButton: 2,
+            }.get(event.button())
+            if btn_idx is not None:
+                self._pie_mouse_buttons[btn_idx] = True
+                self._pie_event_queue.append(
+                    SimpleNamespace(
+                        type=pygame.MOUSEBUTTONDOWN,
+                        pos=mouse_pos,
+                        button=btn_idx + 1,
+                    )
+                )
+            super().mousePressEvent(event)
+            return
+
+        self.mark_dirty()
 
         # Tilemap edit interaction (takes precedence over selection/gizmo when enabled)
         if event.button() == Qt.MouseButton.LeftButton and self.tilemap_edit_mode:
@@ -2006,6 +2248,25 @@ class PygameViewport(QWidget):
 
     def mouseMoveEvent(self, event):
         mouse_pos = (event.position().x(), event.position().y())
+        if self.simulating:
+            self._pie_mouse_pos = mouse_pos
+            self._pie_event_queue.append(
+                SimpleNamespace(type=pygame.MOUSEMOTION, pos=mouse_pos, buttons=tuple(self._pie_mouse_buttons))
+            )
+            self.last_mouse_pos = event.position()
+            super().mouseMoveEvent(event)
+            return
+
+        if (
+            self.panning
+            or self.dragging
+            or self.collider_drag_state
+            or self.gizmo_interaction_active
+            or self.tilemap_edit_mode
+            or self.selected_entities
+            or self._tilemap_stroke_changes is not None
+        ):
+            self.mark_dirty()
 
         if self.tilemap_edit_mode and self._tilemap_stroke_changes is not None:
             target = self._get_selected_tilemap_target()
@@ -2066,6 +2327,26 @@ class PygameViewport(QWidget):
 
     def mouseReleaseEvent(self, event):
         mouse_pos = (event.position().x(), event.position().y())
+        if self.simulating:
+            self._pie_mouse_pos = mouse_pos
+            btn_idx = {
+                Qt.MouseButton.LeftButton: 0,
+                Qt.MouseButton.MiddleButton: 1,
+                Qt.MouseButton.RightButton: 2,
+            }.get(event.button())
+            if btn_idx is not None:
+                self._pie_mouse_buttons[btn_idx] = False
+                self._pie_event_queue.append(
+                    SimpleNamespace(
+                        type=pygame.MOUSEBUTTONUP,
+                        pos=mouse_pos,
+                        button=btn_idx + 1,
+                    )
+                )
+            super().mouseReleaseEvent(event)
+            return
+
+        self.mark_dirty()
         if event.button() == Qt.MouseButton.LeftButton:
             if self.tilemap_edit_mode:
                 target = self._get_selected_tilemap_target()
@@ -2117,6 +2398,13 @@ class PygameViewport(QWidget):
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event):
+        if self.simulating:
+            dy = 1 if event.angleDelta().y() > 0 else (-1 if event.angleDelta().y() < 0 else 0)
+            dx = 1 if event.angleDelta().x() > 0 else (-1 if event.angleDelta().x() < 0 else 0)
+            self._pie_event_queue.append(SimpleNamespace(type=pygame.MOUSEWHEEL, x=dx, y=dy))
+            event.accept()
+            return
+
         zoom_factor = 1.1 if event.angleDelta().y() > 0 else 0.9
         
         mouse_x = event.position().x()
@@ -2144,9 +2432,31 @@ class PygameViewport(QWidget):
             self.render_system.camera_y = self.camera_y
             
         self.update_zoom_label()
+        self.mark_dirty()
         super().wheelEvent(event)
 
     def keyPressEvent(self, event):
+        if self.simulating:
+            pg_key = _qt_key_to_pygame(event.key())
+            is_repeat = event.isAutoRepeat()
+            if pg_key is not None:
+                self._pie_pressed_keys.add(pg_key)
+                self._pie_event_queue.append(
+                    SimpleNamespace(
+                        type=pygame.KEYDOWN,
+                        key=pg_key,
+                        unicode=event.text(),
+                        repeat=is_repeat,
+                    )
+                )
+            if event.text():
+                self._pie_event_queue.append(
+                    SimpleNamespace(type=pygame.TEXTINPUT, text=event.text())
+                )
+            event.accept()
+            return
+
+        self.mark_dirty()
         if event.key() == Qt.Key.Key_F3:
             self.toggle_physics_debug()
         elif event.key() == Qt.Key.Key_Delete:
@@ -2196,6 +2506,24 @@ class PygameViewport(QWidget):
             self.set_gizmo_mode(Gizmo.MODE_SCALE)
                 
         super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if self.simulating:
+            pg_key = _qt_key_to_pygame(event.key())
+            if pg_key is not None and not event.isAutoRepeat():
+                self._pie_pressed_keys.discard(pg_key)
+                self._pie_event_queue.append(
+                    SimpleNamespace(type=pygame.KEYUP, key=pg_key)
+                )
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        if self.simulating:
+            self._pie_pressed_keys.clear()
+            self._pie_mouse_buttons = [False, False, False]
+        super().focusOutEvent(event)
 
     def _is_protected_entity(self, entity):
         if not entity:

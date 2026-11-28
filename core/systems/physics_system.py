@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import math
 
 class CollisionInfo:
@@ -135,16 +136,277 @@ class PhysicsSystem(System):
         self._cached_body_map: dict[Entity, _Body] | None = None
         self._body_frame_id: int = -1
         self._frame_counter: int = 0
+        self._structural_dirty: bool = True
+        self._last_world_ref = None
+        self._last_physics_version: int = -1
+        self._last_group_sig = None
+        self._entity_cache: dict[Entity, dict] = {}
+        self._polygon_decomp_cache: OrderedDict[tuple, tuple] = OrderedDict()
+        self._polygon_decomp_cache_max: int = 512
+
+    def invalidate_body_cache(self):
+        """Invalidate cached body list and force structural refresh on next access."""
+        self._structural_dirty = True
+        self._cached_bodies = None
+        self._cached_body_map = None
+
+    def on_removed_from_world(self):
+        self.invalidate_body_cache()
+        self._entity_cache.clear()
+        self._polygon_decomp_cache.clear()
+        self.grid.clear()
+
+    def _compute_world_group_signature(self):
+        if not self.world:
+            return None
+        group_order = tuple(getattr(self.world, "physics_group_order", ()) or ())
+        matrix = getattr(self.world, "physics_collision_matrix", None)
+        if isinstance(matrix, dict):
+            matrix_sig = tuple(
+                (k, tuple(v) if isinstance(v, list) else ())
+                for k, v in sorted(matrix.items())
+            )
+        else:
+            matrix_sig = None
+        return (group_order, matrix_sig)
+
+    @staticmethod
+    def _translate_body(body: _Body, dx: float, dy: float):
+        """Shift a cached _Body in-place by (dx, dy) without rebuilding geometry."""
+        if body.center is not None:
+            body.center = Vector2(body.center.x + dx, body.center.y + dy)
+        min_x, min_y, max_x, max_y = body.aabb
+        body.aabb = (min_x + dx, min_y + dy, max_x + dx, max_y + dy)
+        if body.points is not None:
+            body.points = [Vector2(p.x + dx, p.y + dy) for p in body.points]
+        if body.convex_parts is not None:
+            body.convex_parts = [
+                [Vector2(p.x + dx, p.y + dy) for p in part]
+                for part in body.convex_parts
+            ]
+
+    def _get_local_polygon_decomp(self, polygon: PolygonCollider2D, scale_x: float, scale_y: float, total_rot: float):
+        """Return cached (local_pts, local_convex_parts, local_cx, local_cy, min_lx, min_ly, max_lx, max_ly)."""
+        pts_key = tuple((float(p.x), float(p.y)) for p in polygon.points)
+        key = (pts_key, float(scale_x), float(scale_y), round(float(total_rot) % 360.0, 4))
+        cached = self._polygon_decomp_cache.get(key)
+        if cached is not None:
+            self._polygon_decomp_cache.move_to_end(key)
+            return cached
+
+        if abs(total_rot) < 0.001 or abs(total_rot - 360.0) < 0.001:
+            local_pts = [Vector2(px * scale_x, py * scale_y) for px, py in pts_key]
+        else:
+            rad = math.radians(total_rot)
+            cos_a = math.cos(rad)
+            sin_a = math.sin(rad)
+            local_pts = []
+            for px, py in pts_key:
+                sx = px * scale_x
+                sy = py * scale_y
+                local_pts.append(Vector2((sx * cos_a) - (sy * sin_a), (sx * sin_a) + (sy * cos_a)))
+
+        local_convex_parts = self._decompose_polygon(local_pts)
+        local_center = self._compute_polygon_center(local_pts)
+        min_lx = min(p.x for p in local_pts)
+        min_ly = min(p.y for p in local_pts)
+        max_lx = max(p.x for p in local_pts)
+        max_ly = max(p.y for p in local_pts)
+        result = (
+            local_pts,
+            local_convex_parts,
+            local_center.x,
+            local_center.y,
+            min_lx,
+            min_ly,
+            max_lx,
+            max_ly,
+        )
+        self._polygon_decomp_cache[key] = result
+        if len(self._polygon_decomp_cache) > self._polygon_decomp_cache_max:
+            self._polygon_decomp_cache.popitem(last=False)
+        return result
+
+    def _sync_body_entry(self, entry: dict, group_sig_changed: bool) -> bool:
+        """Synchronize an entity's cached _Body in-place. Returns True if AABB changed."""
+        transform = entry["transform"]
+        rigidbody = entry["rigidbody"]
+        sprite = entry["sprite"]
+        collider = entry["collider"]
+        shape = entry["shape"]
+        entity = entry["entity"]
+
+        tx = float(transform.x)
+        ty = float(transform.y)
+        rot = float(transform.rotation)
+        sx = float(transform.scale_x)
+        sy = float(transform.scale_y)
+        off_x = float(collider.offset.x)
+        off_y = float(collider.offset.y)
+
+        if shape == "circle":
+            rad_raw = collider.radius
+            radius = rad_raw if rad_raw is not None else (
+                min(sprite.width, sprite.height) * 0.5
+                if sprite else 25.0 * (abs(sx) + abs(sy)) * 0.5
+            )
+            shape_sig = (
+                "circle", float(radius), off_x, off_y,
+                bool(collider.is_trigger), collider.category_mask, collider.collision_mask,
+                rigidbody,
+            )
+        elif shape == "polygon":
+            pts_key = tuple((p.x, p.y) for p in collider.points)
+            total_rot = (rot + collider.rotation) % 360.0
+            shape_sig = (
+                "polygon", pts_key, sx, sy, total_rot, off_x, off_y,
+                bool(collider.is_trigger), collider.category_mask, collider.collision_mask,
+                rigidbody,
+            )
+        else:
+            w_raw = collider.width
+            h_raw = collider.height
+            width = w_raw if w_raw is not None else (sprite.width if sprite else 50.0 * abs(sx))
+            height = h_raw if h_raw is not None else (sprite.height if sprite else 50.0 * abs(sy))
+            total_rot = (rot + collider.rotation) % 360.0
+            shape_sig = (
+                "box", float(width), float(height), off_x, off_y, total_rot,
+                bool(collider.is_trigger), collider.category_mask, collider.collision_mask,
+                rigidbody,
+            )
+
+        body: _Body = entry["body"]
+        if not group_sig_changed and entry["shape_sig"] == shape_sig:
+            prev_tx = entry["tx"]
+            prev_ty = entry["ty"]
+            if prev_tx == tx and prev_ty == ty:
+                return False
+            self._translate_body(body, tx - prev_tx, ty - prev_ty)
+            entry["tx"] = tx
+            entry["ty"] = ty
+            return True
+
+        # Shape, masks, or initial build: update _Body in-place
+        if entry["shape_sig"] is None or group_sig_changed or (
+            entry["mask_key"] != (collider.category_mask, collider.collision_mask)
+        ):
+            body.category_mask = self._get_effective_category_mask(entity, collider)
+            body.collision_mask = self._get_effective_collision_mask(entity, collider)
+            entry["mask_key"] = (collider.category_mask, collider.collision_mask)
+
+        body.rigidbody = rigidbody
+        if shape == "circle":
+            radius = shape_sig[1]
+            cx = tx + off_x
+            cy = ty + off_y
+            body.shape = "circle"
+            body.center = Vector2(cx, cy)
+            body.radius = radius
+            body.points = None
+            body.convex_parts = None
+            body.aabb = (cx - radius, cy - radius, cx + radius, cy + radius)
+        elif shape == "polygon":
+            local_pts, local_parts, lcx, lcy, min_lx, min_ly, max_lx, max_ly = (
+                self._get_local_polygon_decomp(collider, sx, sy, shape_sig[4])
+            )
+            base_x = tx + off_x
+            base_y = ty + off_y
+            body.shape = "polygon"
+            body.center = Vector2(base_x + lcx, base_y + lcy)
+            body.points = [Vector2(p.x + base_x, p.y + base_y) for p in local_pts]
+            body.convex_parts = [
+                [Vector2(p.x + base_x, p.y + base_y) for p in part]
+                for part in local_parts
+            ]
+            body.aabb = (base_x + min_lx, base_y + min_ly, base_x + max_lx, base_y + max_ly)
+        else:
+            width = shape_sig[1]
+            height = shape_sig[2]
+            cx = tx + off_x
+            cy = ty + off_y
+            half_w = abs(width) * 0.5
+            half_h = abs(height) * 0.5
+            total_rot = shape_sig[5]
+            if abs(total_rot) < 0.001 or abs(total_rot - 360.0) < 0.001:
+                body.shape = "box"
+                body.center = Vector2(cx, cy)
+                body.half_w = half_w
+                body.half_h = half_h
+                body.points = None
+                body.convex_parts = None
+                body.aabb = (cx - half_w, cy - half_h, cx + half_w, cy + half_h)
+            else:
+                rad = math.radians(total_rot)
+                cos_a = math.cos(rad)
+                sin_a = math.sin(rad)
+                corners = [(-half_w, -half_h), (half_w, -half_h),
+                           (half_w, half_h), (-half_w, half_h)]
+                world_points = [
+                    Vector2(lx * cos_a - ly * sin_a + cx, lx * sin_a + ly * cos_a + cy)
+                    for lx, ly in corners
+                ]
+                min_x = min(p.x for p in world_points)
+                min_y = min(p.y for p in world_points)
+                max_x = max(p.x for p in world_points)
+                max_y = max(p.y for p in world_points)
+                body.shape = "polygon"
+                body.center = Vector2(cx, cy)
+                body.points = world_points
+                body.convex_parts = [world_points]
+                body.aabb = (min_x, min_y, max_x, max_y)
+
+        entry["shape_sig"] = shape_sig
+        entry["tx"] = tx
+        entry["ty"] = ty
+        return True
+
+    def _sync_grid_from_bodies(self, bodies: list[_Body]):
+        current_body_entities = set()
+        for body in bodies:
+            current_body_entities.add(body.entity)
+            min_x, min_y, max_x, max_y = body.aabb
+            self.grid.move(body.entity, min_x, min_y, max_x, max_y)
+        for stale_entity in list(self.grid._entity_cells.keys()):
+            if stale_entity not in current_body_entities:
+                self.grid.remove(stale_entity)
 
     def _get_bodies(self, entities: list[Entity]) -> tuple[list[_Body], dict[Entity, _Body]]:
-        """Return cached bodies for this frame, rebuilding only once per tick."""
-        if self._body_frame_id == self._frame_counter and self._cached_bodies is not None:
+        """Return cached bodies, refreshing incrementally when structure or transforms change."""
+        world_ver = getattr(self.world, "_physics_cache_version", -1) if self.world else -1
+        structural_dirty = (
+            self._structural_dirty
+            or self._last_world_ref is not self.world
+            or (self.world is not None and self._last_physics_version != world_ver)
+            or (self.world is None and self._cached_bodies is None)
+        )
+        group_sig = self._compute_world_group_signature()
+        group_sig_changed = group_sig != self._last_group_sig
+
+        if (
+            not structural_dirty
+            and not group_sig_changed
+            and self._cached_bodies is not None
+            and self._body_frame_id == self._frame_counter
+        ):
+            # Same frame query (e.g., raycast / overlap called after update):
+            # sync any script-modified transforms in-place without rebuilding.
+            any_aabb_changed = False
+            for ent in self._cached_body_map:
+                entry = self._entity_cache.get(ent)
+                if entry is not None and self._sync_body_entry(entry, False):
+                    any_aabb_changed = True
+                    min_x, min_y, max_x, max_y = entry["body"].aabb
+                    self.grid.move(ent, min_x, min_y, max_x, max_y)
+            if any_aabb_changed or not self.grid._entity_cells and self._cached_bodies:
+                if not self.grid._entity_cells:
+                    self._sync_grid_from_bodies(self._cached_bodies)
             return self._cached_bodies, self._cached_body_map
-        bodies = self._collect_bodies(entities)
-        body_map = {b.entity: b for b in bodies}
-        self._cached_bodies = bodies
-        self._cached_body_map = body_map
+
+        bodies = self._collect_bodies(entities, structural_dirty=structural_dirty, group_sig=group_sig, group_sig_changed=group_sig_changed)
+        body_map = self._cached_body_map
         self._body_frame_id = self._frame_counter
+        if self._cached_bodies and not self.grid._entity_cells:
+            self._sync_grid_from_bodies(bodies)
         return bodies, body_map
 
     def update(self, dt: float, entities: list[Entity]):
@@ -155,17 +417,7 @@ class PhysicsSystem(System):
         self._integrate_rigidbodies(dt, entities)
         bodies, body_map = self._get_bodies(entities)
 
-        # P9-2: Use incremental grid.move() instead of clear+insert
-        # Track which entities are still present so we can remove stale ones
-        current_body_entities = set()
-        for body in bodies:
-            current_body_entities.add(body.entity)
-            min_x, min_y, max_x, max_y = body.aabb
-            self.grid.move(body.entity, min_x, min_y, max_x, max_y)
-        # Remove entities no longer in the body list
-        for stale_entity in list(self.grid._entity_cells.keys()):
-            if stale_entity not in current_body_entities:
-                self.grid.remove(stale_entity)
+        self._sync_grid_from_bodies(bodies)
 
         seen_pairs = set()
         current_collisions = set()
@@ -234,9 +486,6 @@ class PhysicsSystem(System):
             pair for pair in current_collisions
             if pair[0] in id_to_entity and pair[1] in id_to_entity
         }
-        # Invalidate body cache at end of physics step
-        self._cached_bodies = None
-        self._cached_body_map = None
 
     def _integrate_rigidbodies(self, dt: float, entities: list[Entity]):
         if self.world:
@@ -300,143 +549,126 @@ class PhysicsSystem(System):
             transform.rotation += rigidbody.angular_velocity * dt
             rigidbody.clear_forces()
 
-    def _collect_bodies(self, entities: list[Entity]):
-        if self.world:
-            # Build candidate set by iterating cached lists directly — avoids
-            # three set() copies and two union operations.
-            _cache = self.world._component_cache
-            candidate_entities: set[Entity] = set()
-            for collider_type in (BoxCollider2D, CircleCollider2D, PolygonCollider2D):
-                s = _cache.get(collider_type)
-                if s:
-                    candidate_entities.update(s)
-            # Intersect with Transform owners (cheap: discard those without Transform)
-            transform_set = _cache.get(Transform)
-            if transform_set is not None:
-                candidate_entities &= transform_set
-            else:
-                candidate_entities.clear()
-        else:
-            candidate_entities = set()
-            for entity in entities:
-                has_transform = entity.get_component(Transform) is not None
-                has_box = entity.get_component(BoxCollider2D) is not None
-                has_circle = entity.get_component(CircleCollider2D) is not None
-                has_polygon = entity.get_component(PolygonCollider2D) is not None
-                if has_transform and (has_box or has_circle or has_polygon):
-                    candidate_entities.add(entity)
+    def _collect_bodies(
+        self,
+        entities: list[Entity],
+        structural_dirty: bool = True,
+        group_sig=None,
+        group_sig_changed: bool = False,
+    ):
+        if group_sig is None:
+            group_sig = self._compute_world_group_signature()
+            group_sig_changed = group_sig != self._last_group_sig
 
-        bodies: list[_Body] = []
-        for entity in candidate_entities:
-            if not entity.is_physics_processing():
-                continue
-            transform = entity.get_component(Transform)
-            rigidbody = entity.get_component(Rigidbody2D)
-            sprite = entity.get_component(SpriteRenderer)
-            box = entity.get_component(BoxCollider2D)
-            circle = entity.get_component(CircleCollider2D)
-            polygon = entity.get_component(PolygonCollider2D)
+        if self.world is None:
+            structural_dirty = True
 
-            if circle:
-                radius = circle.radius
-                if radius is None:
-                    if sprite:
-                        radius = min(sprite.width, sprite.height) * 0.5
-                    else:
-                        radius = 25.0 * (abs(transform.scale_x) + abs(transform.scale_y)) * 0.5
-                cx = transform.x + circle.offset.x
-                cy = transform.y + circle.offset.y
-                b = _Body()
-                b.entity = entity
-                b.transform = transform
-                b.rigidbody = rigidbody
-                b.collider = circle
-                b.category_mask = self._get_effective_category_mask(entity, circle)
-                b.collision_mask = self._get_effective_collision_mask(entity, circle)
-                b.shape = "circle"
-                b.center = Vector2(cx, cy)
-                b.radius = radius
-                b.aabb = (cx - radius, cy - radius, cx + radius, cy + radius)
-                bodies.append(b)
-            elif polygon:
-                world_points = self._polygon_world_points(transform, polygon)
-                if len(world_points) < 3:
-                    continue
-                convex_parts = self._decompose_polygon(world_points)
-                min_x = min(point.x for point in world_points)
-                min_y = min(point.y for point in world_points)
-                max_x = max(point.x for point in world_points)
-                max_y = max(point.y for point in world_points)
-                b = _Body()
-                b.entity = entity
-                b.transform = transform
-                b.rigidbody = rigidbody
-                b.collider = polygon
-                b.category_mask = self._get_effective_category_mask(entity, polygon)
-                b.collision_mask = self._get_effective_collision_mask(entity, polygon)
-                b.shape = "polygon"
-                b.center = self._compute_polygon_center(world_points)
-                b.points = world_points
-                b.convex_parts = convex_parts
-                b.aabb = (min_x, min_y, max_x, max_y)
-                bodies.append(b)
-            elif box:
-                width = box.width
-                height = box.height
-                if width is None:
-                    width = sprite.width if sprite else 50.0 * abs(transform.scale_x)
-                if height is None:
-                    height = sprite.height if sprite else 50.0 * abs(transform.scale_y)
-                cx = transform.x + box.offset.x
-                cy = transform.y + box.offset.y
-                half_w = abs(width) * 0.5
-                half_h = abs(height) * 0.5
-
-                rot = (transform.rotation + box.rotation) % 360
-                if abs(rot) < 0.001 or abs(rot - 360) < 0.001:
-                    # Axis-aligned fast path
-                    b = _Body()
-                    b.entity = entity
-                    b.transform = transform
-                    b.rigidbody = rigidbody
-                    b.collider = box
-                    b.category_mask = self._get_effective_category_mask(entity, box)
-                    b.collision_mask = self._get_effective_collision_mask(entity, box)
-                    b.shape = "box"
-                    b.center = Vector2(cx, cy)
-                    b.half_w = half_w
-                    b.half_h = half_h
-                    b.aabb = (cx - half_w, cy - half_h, cx + half_w, cy + half_h)
-                    bodies.append(b)
+        if structural_dirty or self._cached_bodies is None:
+            if self.world:
+                _cache = self.world._component_cache
+                candidate_entities: set[Entity] = set()
+                for collider_type in (BoxCollider2D, CircleCollider2D, PolygonCollider2D):
+                    s = _cache.get(collider_type)
+                    if s:
+                        candidate_entities.update(s)
+                transform_set = _cache.get(Transform)
+                if transform_set is not None:
+                    candidate_entities &= transform_set
                 else:
-                    # Rotated box → emit as polygon
-                    rad = math.radians(rot)
-                    cos_a = math.cos(rad)
-                    sin_a = math.sin(rad)
-                    corners = [(-half_w, -half_h), (half_w, -half_h),
-                               (half_w, half_h), (-half_w, half_h)]
-                    world_points = []
-                    for lx, ly in corners:
-                        rx = lx * cos_a - ly * sin_a + cx
-                        ry = lx * sin_a + ly * cos_a + cy
-                        world_points.append(Vector2(rx, ry))
-                    min_x = min(p.x for p in world_points)
-                    min_y = min(p.y for p in world_points)
-                    max_x = max(p.x for p in world_points)
-                    max_y = max(p.y for p in world_points)
-                    b = _Body()
-                    b.entity = entity
-                    b.transform = transform
-                    b.rigidbody = rigidbody
-                    b.collider = box
-                    b.category_mask = self._get_effective_category_mask(entity, box)
-                    b.collision_mask = self._get_effective_collision_mask(entity, box)
-                    b.shape = "polygon"
-                    b.center = Vector2(cx, cy)
-                    b.points = world_points
-                    b.convex_parts = [world_points]
-                    b.aabb = (min_x, min_y, max_x, max_y)
-                    bodies.append(b)
+                    candidate_entities.clear()
+            else:
+                candidate_entities = set()
+                for entity in entities:
+                    has_transform = entity.get_component(Transform) is not None
+                    has_box = entity.get_component(BoxCollider2D) is not None
+                    has_circle = entity.get_component(CircleCollider2D) is not None
+                    has_polygon = entity.get_component(PolygonCollider2D) is not None
+                    if has_transform and (has_box or has_circle or has_polygon):
+                        candidate_entities.add(entity)
+
+            # Prune destroyed/removed entities from _entity_cache
+            for cached_entity in list(self._entity_cache.keys()):
+                if cached_entity not in candidate_entities:
+                    del self._entity_cache[cached_entity]
+
+            bodies: list[_Body] = []
+            body_map: dict[Entity, _Body] = {}
+            for entity in candidate_entities:
+                if not entity.is_physics_processing():
+                    self._entity_cache.pop(entity, None)
+                    continue
+                transform = entity.get_component(Transform)
+                rigidbody = entity.get_component(Rigidbody2D)
+                sprite = entity.get_component(SpriteRenderer)
+                box = entity.get_component(BoxCollider2D)
+                circle = entity.get_component(CircleCollider2D)
+                polygon = entity.get_component(PolygonCollider2D)
+
+                if circle:
+                    collider = circle
+                    shape = "circle"
+                elif polygon:
+                    if len(polygon.points) < 3:
+                        self._entity_cache.pop(entity, None)
+                        continue
+                    collider = polygon
+                    shape = "polygon"
+                elif box:
+                    collider = box
+                    shape = "box"
+                else:
+                    self._entity_cache.pop(entity, None)
+                    continue
+
+                entry = self._entity_cache.get(entity)
+                if (
+                    entry is None
+                    or entry["collider"] is not collider
+                    or entry["transform"] is not transform
+                    or entry["shape"] != shape
+                ):
+                    body = _Body()
+                    body.entity = entity
+                    body.transform = transform
+                    body.rigidbody = rigidbody
+                    body.collider = collider
+                    entry = {
+                        "entity": entity,
+                        "body": body,
+                        "transform": transform,
+                        "rigidbody": rigidbody,
+                        "sprite": sprite,
+                        "collider": collider,
+                        "shape": shape,
+                        "tx": 0.0,
+                        "ty": 0.0,
+                        "shape_sig": None,
+                        "mask_key": None,
+                    }
+                    self._entity_cache[entity] = entry
+                else:
+                    entry["rigidbody"] = rigidbody
+                    entry["sprite"] = sprite
+
+                self._sync_body_entry(entry, group_sig_changed)
+                bodies.append(entry["body"])
+                body_map[entity] = entry["body"]
+
+            self._cached_bodies = bodies
+            self._cached_body_map = body_map
+            self._structural_dirty = False
+            self._last_world_ref = self.world
+            self._last_physics_version = getattr(self.world, "_physics_cache_version", -1) if self.world else -1
+            self._last_group_sig = group_sig
+            return bodies
+
+        # Fast incremental path: entity set & component attachments unchanged
+        bodies = self._cached_bodies
+        for body in bodies:
+            entry = self._entity_cache.get(body.entity)
+            if entry is not None:
+                self._sync_body_entry(entry, group_sig_changed)
+        self._last_group_sig = group_sig
         return bodies
 
     def _get_effective_category_mask(self, entity: Entity, collider):
@@ -887,11 +1119,27 @@ class PhysicsSystem(System):
             correction_magnitude = (max(penetration - slop, 0.0) / total_inverse_mass) * percent
             correction = normal * correction_magnitude
             if inv_mass_a > 0.0:
-                body_a.transform.x -= correction.x * inv_mass_a
-                body_a.transform.y -= correction.y * inv_mass_a
+                dx_a = -correction.x * inv_mass_a
+                dy_a = -correction.y * inv_mass_a
+                body_a.transform.x += dx_a
+                body_a.transform.y += dy_a
+                entry_a = self._entity_cache.get(body_a.entity)
+                if entry_a is not None:
+                    self._sync_body_entry(entry_a, False)
+                else:
+                    self._translate_body(body_a, dx_a, dy_a)
+                self.grid.move(body_a.entity, *body_a.aabb)
             if inv_mass_b > 0.0:
-                body_b.transform.x += correction.x * inv_mass_b
-                body_b.transform.y += correction.y * inv_mass_b
+                dx_b = correction.x * inv_mass_b
+                dy_b = correction.y * inv_mass_b
+                body_b.transform.x += dx_b
+                body_b.transform.y += dy_b
+                entry_b = self._entity_cache.get(body_b.entity)
+                if entry_b is not None:
+                    self._sync_body_entry(entry_b, False)
+                else:
+                    self._translate_body(body_b, dx_b, dy_b)
+                self.grid.move(body_b.entity, *body_b.aabb)
 
         velocity_a = rigidbody_a.velocity if rigidbody_a else Vector2(0.0, 0.0)
         velocity_b = rigidbody_b.velocity if rigidbody_b else Vector2(0.0, 0.0)
@@ -975,9 +1223,9 @@ class PhysicsSystem(System):
         q_min_x, q_min_y = qx - hw, qy - hh
         q_max_x, q_max_y = qx + hw, qy + hh
 
+        bodies, body_map = self._get_bodies(self.world.entities if self.world else [])
         # Broadphase via spatial hash
         candidates = self.grid.query(q_min_x, q_min_y, q_max_x, q_max_y)
-        bodies, body_map = self._get_bodies(self.world.entities if self.world else [])
 
         results: list[Entity] = []
         for entity in candidates:
@@ -1011,8 +1259,8 @@ class PhysicsSystem(System):
         q_min_x, q_min_y = center.x - r, center.y - r
         q_max_x, q_max_y = center.x + r, center.y + r
 
-        candidates = self.grid.query(q_min_x, q_min_y, q_max_x, q_max_y)
         bodies, body_map = self._get_bodies(self.world.entities if self.world else [])
+        candidates = self.grid.query(q_min_x, q_min_y, q_max_x, q_max_y)
 
         results: list[Entity] = []
         r_sq = r * r

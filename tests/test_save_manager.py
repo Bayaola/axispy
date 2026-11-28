@@ -84,3 +84,35 @@ def test_save_manager_list_saves(temp_project_dir):
     slots = [s["slot"] for s in saves]
     assert "slot_1" in slots
     assert "slot_2" in slots
+
+
+@pytest.mark.parametrize(
+    "bad_slot",
+    [
+        "",
+        "   ",
+        ".",
+        "..",
+        "../escape",
+        "../../secret",
+        "nested/slot",
+        "nested\\slot",
+        "/abs/path",
+        "C:drive_escape",
+        ".hidden",
+        " leading_space",
+        "null\x00byte",
+    ],
+)
+def test_save_manager_rejects_path_traversal_slot_names(temp_project_dir, bad_slot):
+    world = mock_world_factory()
+    with pytest.raises(ValueError):
+        SaveManager._validate_slot_name(bad_slot)
+
+    assert SaveManager.save(world, bad_slot, project_dir=temp_project_dir) is False
+    assert SaveManager.load(bad_slot, project_dir=temp_project_dir) is None
+    assert SaveManager.load_extra(bad_slot, project_dir=temp_project_dir) is None
+    assert SaveManager.exists(bad_slot, project_dir=temp_project_dir) is False
+    assert SaveManager.delete(bad_slot, project_dir=temp_project_dir) is False
+    assert not os.path.exists(os.path.join(temp_project_dir, "escape.sav"))
+    assert not os.path.exists(os.path.join(temp_project_dir, "secret.sav"))

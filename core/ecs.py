@@ -168,7 +168,10 @@ class Entity:
         return self._visible
 
     def process_physics(self, enabled: bool):
+        changed = self._physics_processing != bool(enabled)
         self._physics_processing = bool(enabled)
+        if changed and self.world:
+            self.world._invalidate_physics_cache()
         for child in self.children:
             child.process_physics(enabled)
 
@@ -305,12 +308,20 @@ class World:
         
         self.layers: List[str] = ["Default"]
         self._layer_version: int = 0
+        self._physics_cache_version: int = 0
         self.groups: Dict[str, set[Entity]] = {}
         self._requested_scene_name: str = ""
         self.physics_group_order: List[str] = []
         self.physics_collision_matrix: Dict[str, List[str]] = {}
         self._profiling_enabled: bool = False
         self._system_timings: Dict[str, float] = {}
+
+    def _invalidate_physics_cache(self):
+        self._physics_cache_version += 1
+        for system in self.systems:
+            invalidate = getattr(system, "invalidate_body_cache", None)
+            if callable(invalidate):
+                invalidate()
 
     def on_entity_layer_changed(self, entity: Entity, old_layer: str, new_layer: str):
         self._layer_version += 1
@@ -329,6 +340,7 @@ class World:
                 self.groups[group].discard(entity)
                 if not self.groups[group]:
                     del self.groups[group]
+        self._invalidate_physics_cache()
 
     def get_entities_in_group(self, group: str) -> List[Entity]:
         return list(self.groups.get(group, []))
@@ -349,6 +361,7 @@ class World:
             self._entity_name_index[entity.name] = []
         if entity not in self._entity_name_index[entity.name]:
             self._entity_name_index[entity.name].append(entity)
+        self._invalidate_physics_cache()
 
     def _sync_entity_indices(self):
         """Rebuild entity -> index map after manual list inserts (e.g. editor undo)."""
@@ -440,6 +453,7 @@ class World:
         self._transform_prev_states.pop(entity.id, None)
         self._transform_curr_states.pop(entity.id, None)
         entity.world = None
+        self._invalidate_physics_cache()
 
     def _notify_component_destroy(self, entity: Entity, component: Component):
         try:
@@ -484,6 +498,7 @@ class World:
             self._transform_curr_states[entity.id] = state
             entity._previous_transform_state = state
             entity._current_transform_state = state
+        self._invalidate_physics_cache()
 
     def on_component_removed(self, entity: Entity, component: Component):
         for comp_type in self._get_component_cache_types(component):
@@ -494,6 +509,7 @@ class World:
             self._transform_curr_states.pop(entity.id, None)
             entity._previous_transform_state = None
             entity._current_transform_state = None
+        self._invalidate_physics_cache()
 
     def get_entities_with(self, *component_types: Type[Component]) -> List[Entity]:
         """
@@ -669,11 +685,12 @@ class World:
         return dict(self._system_timings)
 
     def sync_interpolation_state(self):
-        snapshot = self._capture_transform_snapshot()
-        self._transform_prev_states = snapshot.copy()
-        self._transform_curr_states = snapshot.copy()
+        self._capture_transform_into(self._transform_curr_states)
+        self._transform_prev_states.clear()
+        self._transform_prev_states.update(self._transform_curr_states)
+        curr_states = self._transform_curr_states
         for entity in self.entities:
-            state = snapshot.get(entity.id)
+            state = curr_states.get(entity.id)
             entity._previous_transform_state = state
             entity._current_transform_state = state
 
@@ -704,33 +721,57 @@ class World:
         if not self._transform_curr_states:
             self.sync_interpolation_state()
             return
-        self._transform_prev_states = self._transform_curr_states.copy()
+        # Double-buffer swap: reuse existing state dicts without allocating copies.
+        self._transform_prev_states, self._transform_curr_states = (
+            self._transform_curr_states,
+            self._transform_prev_states,
+        )
+        prev_states = self._transform_prev_states
         transform_type = self._get_transform_component_type()
-        for entity in self._component_cache.get(transform_type, set()):
-            entity._previous_transform_state = self._transform_prev_states.get(entity.id)
+        for entity in self._component_cache.get(transform_type, ()):
+            entity._previous_transform_state = prev_states.get(entity.id)
 
     def _finalize_simulation_step(self):
-        snapshot = self._capture_transform_snapshot()
-        self._transform_curr_states = snapshot.copy()
+        self._capture_transform_into(self._transform_curr_states, self._transform_prev_states)
+        curr_states = self._transform_curr_states
         transform_type = self._get_transform_component_type()
-        for entity in self._component_cache.get(transform_type, set()):
-            entity._current_transform_state = snapshot.get(entity.id)
+        for entity in self._component_cache.get(transform_type, ()):
+            entity._current_transform_state = curr_states.get(entity.id)
 
-    def _capture_transform_snapshot(self):
-        snapshot: Dict[str, tuple[float, float, float, float, float]] = {}
+    def _capture_transform_into(
+        self,
+        target: Dict[str, tuple[float, float, float, float, float]],
+        prev_lookup: Dict[str, tuple[float, float, float, float, float]] | None = None,
+    ):
+        target.clear()
         transform_type = self._get_transform_component_type()
-        transform_entities = self._component_cache.get(transform_type, set())
+        transform_entities = self._component_cache.get(transform_type, ())
         for entity in transform_entities:
             transform = entity.components.get(transform_type)
             if transform is None:
                 continue
-            snapshot[entity.id] = (
-                float(transform.x),
-                float(transform.y),
-                float(transform.rotation),
-                float(transform.scale_x),
-                float(transform.scale_y)
-            )
+            tx = float(transform.x)
+            ty = float(transform.y)
+            rot = float(transform.rotation)
+            sx = float(transform.scale_x)
+            sy = float(transform.scale_y)
+            if prev_lookup is not None:
+                prev_state = prev_lookup.get(entity.id)
+                if (
+                    prev_state is not None
+                    and prev_state[0] == tx
+                    and prev_state[1] == ty
+                    and prev_state[2] == rot
+                    and prev_state[3] == sx
+                    and prev_state[4] == sy
+                ):
+                    target[entity.id] = prev_state
+                    continue
+            target[entity.id] = (tx, ty, rot, sx, sy)
+
+    def _capture_transform_snapshot(self):
+        snapshot: Dict[str, tuple[float, float, float, float, float]] = {}
+        self._capture_transform_into(snapshot)
         return snapshot
 
     def _lerp_angle(self, start: float, end: float, t: float):

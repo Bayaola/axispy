@@ -334,3 +334,30 @@ class TestEntityDestroy:
         world.entities.append(entity)
         world._register_entity(entity)
         assert entity.world is world
+
+
+class TestTransformDoubleBuffering:
+    def test_simulate_reuses_snapshot_dicts_and_static_tuples(self, world):
+        from core.components import Transform
+
+        static_ent = world.create_entity("Static")
+        static_ent.add_component(Transform(x=10.0, y=20.0))
+        mover = world.create_entity("Mover")
+        mover_tr = Transform(x=0.0, y=0.0)
+        mover.add_component(mover_tr)
+
+        world.sync_interpolation_state()
+        buffer_ids = {id(world._transform_prev_states), id(world._transform_curr_states)}
+        assert len(buffer_ids) == 2
+        static_tuple_id = id(world._transform_curr_states[static_ent.id])
+
+        for step in range(1, 6):
+            mover_tr.x = float(step * 10)
+            world.simulate(0.016)
+            assert id(world._transform_prev_states) in buffer_ids
+            assert id(world._transform_curr_states) in buffer_ids
+            assert world._transform_prev_states is not world._transform_curr_states
+            assert id(world._transform_curr_states[static_ent.id]) == static_tuple_id
+
+        mid = world.get_interpolated_transform(mover, 0.5)
+        assert mid[0] == pytest.approx(45.0)

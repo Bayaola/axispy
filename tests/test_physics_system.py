@@ -455,3 +455,71 @@ class TestPolygonColliderTransform:
         physics_world.update(0.016)
         # Should be pushed outward along +X away from the vertical rotated bar
         assert probe.get_component(Transform).x > 2.0
+
+
+class TestPhysicsBodyCaching:
+    def test_raycast_and_overlap_reuse_cached_bodies_after_update(self, physics_world, monkeypatch):
+        ps = physics_world.get_system(PhysicsSystem)
+        target = _make_body(
+            physics_world,
+            x=100.0,
+            y=0.0,
+            body_type="static",
+            collider=BoxCollider2D(width=40, height=40),
+        )
+        physics_world.update(0.016)
+
+        collect_calls = 0
+        orig_collect = ps._collect_bodies
+
+        def spy_collect(*args, **kwargs):
+            nonlocal collect_calls
+            collect_calls += 1
+            return orig_collect(*args, **kwargs)
+
+        monkeypatch.setattr(ps, "_collect_bodies", spy_collect)
+
+        hits = ps.raycast(Vector2(0, 0), Vector2(1, 0), max_distance=200)
+        assert len(hits) == 1 and hits[0]["entity"] is target
+        assert target in ps.overlap_box(Vector2(100, 0), Vector2(30, 30))
+        assert target in ps.overlap_circle(Vector2(100, 0), 30)
+        assert collect_calls == 0
+
+        # Moving transform manually after update still reflects accurately without full rebuild
+        target.get_component(Transform).x = 500.0
+        assert ps.raycast(Vector2(0, 0), Vector2(1, 0), max_distance=200) == []
+        hits_moved = ps.raycast(Vector2(0, 0), Vector2(1, 0), max_distance=600)
+        assert len(hits_moved) == 1 and hits_moved[0]["entity"] is target
+        assert target in ps.overlap_box(Vector2(500, 0), Vector2(30, 30))
+        assert collect_calls == 0
+
+    def test_polygon_decomposition_cached_across_translating_ticks(self, physics_world, monkeypatch):
+        ps = physics_world.get_system(PhysicsSystem)
+        concave = physics_world.create_entity("ConcaveMover")
+        concave.add_component(Transform(x=0.0, y=0.0))
+        concave.add_component(Rigidbody2D(body_type="dynamic", use_gravity=False, velocity_x=60.0))
+        concave.add_component(
+            PolygonCollider2D(
+                points=[(-20, -20), (20, -20), (5, 0), (20, 20), (-20, 20)]
+            )
+        )
+
+        decomp_calls = 0
+        orig_decomp = ps._decompose_polygon
+
+        def spy_decomp(*args, **kwargs):
+            nonlocal decomp_calls
+            decomp_calls += 1
+            return orig_decomp(*args, **kwargs)
+
+        monkeypatch.setattr(ps, "_decompose_polygon", spy_decomp)
+
+        for _ in range(10):
+            physics_world.update(0.016)
+        assert decomp_calls == 1
+
+        # Changing rotation invalidates local shape and decomposes once for new orientation
+        concave.get_component(Transform).rotation = 45.0
+        for _ in range(5):
+            physics_world.update(0.016)
+        assert decomp_calls == 2

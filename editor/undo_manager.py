@@ -40,6 +40,9 @@ class UndoManager:
                 if self.main_window.inspector_dock.current_entities:
                     # Re-set entities to refresh UI values
                     self.main_window.inspector_dock.set_entities(self.main_window.inspector_dock.current_entities)
+                vp = getattr(self.main_window, "viewport", None)
+                if vp is not None and hasattr(vp, "mark_dirty"):
+                    vp.mark_dirty()
         except Exception as e:
             print(f"Undo failed: {e}")
 
@@ -56,6 +59,9 @@ class UndoManager:
                 self.main_window.hierarchy_dock.refresh()
                 if self.main_window.inspector_dock.current_entities:
                     self.main_window.inspector_dock.set_entities(self.main_window.inspector_dock.current_entities)
+                vp = getattr(self.main_window, "viewport", None)
+                if vp is not None and hasattr(vp, "mark_dirty"):
+                    vp.mark_dirty()
         except Exception as e:
             print(f"Redo failed: {e}")
 

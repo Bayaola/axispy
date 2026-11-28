@@ -260,6 +260,12 @@ class HierarchyDock(QDockWidget):
             self.tree.scrollToItem(self._item_map[dragged_entity.id])
         
         self.tree.blockSignals(False)
+        self._mark_viewport_dirty()
+
+    def _mark_viewport_dirty(self):
+        vp = getattr(self.main_window, "viewport", None) if self.main_window else None
+        if vp is not None and hasattr(vp, "mark_dirty"):
+            vp.mark_dirty()
 
     def select_entities(self, entities):
         if not entities:
@@ -359,6 +365,7 @@ class HierarchyDock(QDockWidget):
         child.add_component(Transform())
         parent_entity.add_child(child)
         self.refresh()
+        self._mark_viewport_dirty()
 
     def save_as_prefab(self):
         items = self.tree.selectedItems()
@@ -385,6 +392,7 @@ class HierarchyDock(QDockWidget):
         entity = self.scene.world.create_entity(new_name)
         entity.add_component(Transform())
         self.refresh()
+        self._mark_viewport_dirty()
 
     def duplicate_selected_entities(self):
         items = self.tree.selectedItems()

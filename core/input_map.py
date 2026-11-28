@@ -117,12 +117,15 @@ class InputMap:
                     cls._latched_released.add(key)
 
         try:
-            keys = pygame.key.get_pressed()
-            # Store only the keys we care about
+            from core.input import Input
             all_keys: set[int] = set()
             for bindings in cls._actions.values():
                 all_keys.update(bindings)
-            cls._curr_keys = {k: bool(keys[k]) for k in all_keys if k < len(keys)}
+            if Input._provider is not None:
+                cls._curr_keys = {k: bool(Input.get_key(k)) for k in all_keys}
+            else:
+                keys = pygame.key.get_pressed()
+                cls._curr_keys = {k: bool(keys[k]) for k in all_keys if k < len(keys)}
         except Exception:
             pass
 

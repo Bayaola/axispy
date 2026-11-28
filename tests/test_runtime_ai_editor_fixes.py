@@ -173,3 +173,192 @@ class TestEditorQuickWins:
             assert win.hierarchy_dock._item_map[e1.id].text(0) == "Hero"
         finally:
             win.close()
+
+    def test_viewport_dirty_flag_skips_idle_frames_and_repaints_on_edits(self, qapp, tmp_path, monkeypatch):
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        from PyQt6.QtWidgets import QMainWindow
+        from core.scene import Scene
+        from core.components import Transform
+        from editor.ui.viewport import PygameViewport
+        from editor.ui.inspector import InspectorDock
+
+        win = QMainWindow()
+        scene = Scene()
+        ent = scene.world.create_entity("Obj")
+        ent.add_component(Transform(x=10.0, y=20.0))
+
+        vp = PygameViewport(scene, win)
+        vp.timer.stop()
+        win.viewport = vp
+        inspector = InspectorDock(win)
+        win.inspector_dock = inspector
+
+        render_calls = 0
+        orig_render = vp.render_system.update
+
+        def spy_render(*args, **kwargs):
+            nonlocal render_calls
+            render_calls += 1
+            return orig_render(*args, **kwargs)
+
+        monkeypatch.setattr(vp.render_system, "update", spy_render)
+
+        try:
+            # First frame renders once, subsequent idle updates skip work
+            vp.update_frame()
+            assert render_calls == 1
+            for _ in range(5):
+                vp.update_frame()
+            assert render_calls == 1
+
+            # Zoom/camera changes mark dirty and render once
+            vp.apply_zoom(1.2)
+            vp.update_frame()
+            vp.update_frame()
+            assert render_calls == 2
+
+            # Inspector spinbox value change marks viewport dirty
+            inspector.set_entities([ent])
+            from PyQt6.QtWidgets import QDoubleSpinBox
+            spins = inspector.container_widget.findChildren(QDoubleSpinBox)
+            assert spins
+            spins[0].setValue(55.0)
+            vp.update_frame()
+            vp.update_frame()
+            assert render_calls == 3
+        finally:
+            vp.timer.stop()
+            vp.close()
+            win.close()
+
+    def test_pie_attaches_runtime_systems_and_bridges_input(self, qapp, tmp_path, monkeypatch):
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        import pygame
+        from PyQt6.QtCore import Qt, QEvent, QPointF
+        from PyQt6.QtGui import QKeyEvent, QMouseEvent
+        from core.scene import Scene
+        from core.components import Transform
+        from core.systems.physics_system import PhysicsSystem
+        from core.systems.script_system import ScriptSystem
+        from core.systems.audio_system import AudioSystem
+        from core.systems.network_system import NetworkSystem
+        from core.systems.steering_system import SteeringSystem
+        from core.systems.timer_system import TimerSystem
+        from core.systems.event_dispatch_system import EventDispatchSystem
+        from core.systems import AnimationSystem, ParticleSystem, RenderSystem, LightingSystem
+        from core.systems.ui_system import UISystem
+        from core.input import Input
+        from core.input_map import InputMap
+        from editor.ui.viewport import PygameViewport
+
+        Input.clear_provider()
+        InputMap.clear()
+        scene = Scene()
+        ent = scene.world.create_entity("Actor")
+        ent.add_component(Transform(x=0.0, y=0.0))
+
+        vp = PygameViewport(scene, project_config={"input_actions": {"jump": [pygame.K_SPACE]}})
+        vp.timer.stop()
+        try:
+            vp.start_simulation()
+            assert vp.simulating is True
+            sys_types = {type(s) for s in vp.scene.world.systems}
+            for expected in (
+                PhysicsSystem,
+                ScriptSystem,
+                AudioSystem,
+                NetworkSystem,
+                SteeringSystem,
+                TimerSystem,
+                EventDispatchSystem,
+                AnimationSystem,
+                ParticleSystem,
+                UISystem,
+                RenderSystem,
+                LightingSystem,
+            ):
+                assert expected in sys_types
+
+            press = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space.value, Qt.KeyboardModifier.NoModifier, " ")
+            vp.keyPressEvent(press)
+            mouse_down = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPointF(40.0, 50.0),
+                QPointF(40.0, 50.0),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            vp.mousePressEvent(mouse_down)
+
+            vp.update_frame()
+            assert Input.get_key(pygame.K_SPACE) is True
+            assert Input.get_mouse_button(0) is True
+            assert Input.get_mouse_position() == (40.0, 50.0)
+            assert InputMap.is_pressed("jump") is True
+
+            vp.stop_simulation()
+            assert vp.simulating is False
+            assert Input._provider is None
+        finally:
+            if vp.simulating:
+                vp.stop_simulation()
+            Input.clear_provider()
+            InputMap.clear()
+            vp.timer.stop()
+            vp.close()
+
+
+class TestAIApiReferenceAccuracy:
+    def test_api_index_and_prompt_match_actual_engine_api(self):
+        from core.ai.api_index import get_engine_api_reference
+        from core.ai.chat_manager import _SYSTEM_PROMPT
+
+        ref = get_engine_api_reference()
+
+        # Broken/hallucinated APIs must not be recommended
+        for forbidden in (
+            "def on_fixed_update",
+            "def on_trigger_enter",
+            "def on_trigger_exit",
+            "sound_path=",
+            "tile_width=16",
+            "get_cell(",
+            "set_cell(",
+            "world_to_tile(",
+            "tile_to_world(",
+            "emits 'pressed'",
+            "list_slots(",
+            "net_id='1234'",
+            "is_local_player=",
+            ".scene'",
+            'Input.get_key("space")',
+            "Input.get_key('right')",
+            "from core.tween import Easing",
+        ):
+            assert forbidden not in ref
+
+        # Real engine APIs must be documented
+        for required in (
+            "file_path=",
+            "TileLayer",
+            "Tileset",
+            "on_click()",
+            "pygame.K_SPACE",
+            "Input.get_axis('Horizontal')",
+            "InputMap.is_just_pressed",
+            "SaveManager.save(",
+            "scenes/level2.scn",
+            "prefabs/enemy.pfb",
+            "overlap_box(Vector2(",
+            "network_id='1234'",
+            "yield Wait(1.0)",
+            "ease_in_out_quad",
+        ):
+            assert required in ref
+
+        assert 'Input.get_key("space")' not in _SYSTEM_PROMPT
+        assert "Do NOT use import statements" not in _SYSTEM_PROMPT
+        assert "pygame.K_SPACE" in _SYSTEM_PROMPT

@@ -115,7 +115,10 @@ class Input:
     @classmethod
     def update(cls, accumulate: bool = False):
         if cls._provider and hasattr(cls._provider, "update"):
-            cls._provider.update()
+            try:
+                cls._provider.update(accumulate=accumulate)
+            except TypeError:
+                cls._provider.update()
             cls._last_polled_events = cls.get_events()
             return
         # Keyboard & mouse

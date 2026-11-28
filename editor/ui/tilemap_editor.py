@@ -346,6 +346,8 @@ class TilemapComponentUI(QWidget):
         
         # Trigger viewport update
         if self.main_window and hasattr(self.main_window, 'viewport'):
+            if hasattr(self.main_window.viewport, 'mark_dirty'):
+                self.main_window.viewport.mark_dirty()
             self.main_window.viewport.update()
     
     def _on_layer_move(self, from_index: int, to_index: int):
@@ -374,6 +376,8 @@ class TilemapComponentUI(QWidget):
         
         # Trigger viewport update
         if self.main_window and hasattr(self.main_window, 'viewport'):
+            if hasattr(self.main_window.viewport, 'mark_dirty'):
+                self.main_window.viewport.mark_dirty()
             self.main_window.viewport.update()
 
     def _on_layer_rename(self, layer_index: int, new_name: str):
@@ -972,6 +976,8 @@ class TilemapEditorDock(QDockWidget):
         
         # Trigger viewport update through main window
         if self.main_window and hasattr(self.main_window, 'viewport'):
+            if hasattr(self.main_window.viewport, 'mark_dirty'):
+                self.main_window.viewport.mark_dirty()
             self.main_window.viewport.update()
 
     def _on_layer_move(self, from_index: int, to_index: int):
@@ -1002,6 +1008,8 @@ class TilemapEditorDock(QDockWidget):
         
         # Trigger viewport update
         if self.main_window and hasattr(self.main_window, 'viewport'):
+            if hasattr(self.main_window.viewport, 'mark_dirty'):
+                self.main_window.viewport.mark_dirty()
             self.main_window.viewport.update()
 
     def _on_layer_rename(self, layer_index: int, new_name: str):

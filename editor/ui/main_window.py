@@ -552,6 +552,7 @@ class MainWindow(QMainWindow):
         from core.components import Transform
         entity.add_component(Transform())
         self.hierarchy_dock.refresh()
+        self.viewport.mark_dirty()
 
     def load_project_settings(self):
         if not self.project_path:
@@ -879,6 +880,7 @@ class MainWindow(QMainWindow):
         self.hierarchy_dock.select_entities(entities)
         self.hierarchy_dock.tree.blockSignals(False)
         self.inspector_dock.set_entities(entities)
+        self.viewport.mark_dirty()
         
         # Update tilemap editor visibility (now using component UI)
         # self._update_tilemap_editor_visibility(entities)
@@ -887,6 +889,7 @@ class MainWindow(QMainWindow):
         # Refresh hierarchy and clear inspector when an entity is deleted from viewport
         self.hierarchy_dock.refresh()
         self.inspector_dock.set_entities([])
+        self.viewport.mark_dirty()
         
         # Hide tilemap editor when entity is deleted (now using component UI)
         # self._update_tilemap_editor_visibility([])
@@ -914,6 +917,7 @@ class MainWindow(QMainWindow):
             self.viewport.gizmo.set_targets(entities)
         else:
             self.viewport.gizmo.set_targets([])
+        self.viewport.mark_dirty()
 
     def _launch_runtime(self, scene_data: str, scene_name: str):
         base_path = self.project_path if self.project_path else os.getcwd()

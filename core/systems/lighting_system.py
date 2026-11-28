@@ -14,6 +14,7 @@ after all sprites are drawn::
     world.add_system(LightingSystem(render_system.surface))
 """
 from __future__ import annotations
+from collections import OrderedDict
 import math
 import pygame
 from core.ecs import System, Entity
@@ -33,6 +34,8 @@ class LightingSystem(System):
         self._light_map: pygame.Surface | None = None
         self._light_cache: dict[tuple, pygame.Surface] = {}
         self._light_cache_max: int = 64
+        self._spot_light_cache: OrderedDict[tuple, pygame.Surface] = OrderedDict()
+        self._spot_light_cache_max: int = 128
         # Editor camera override (set externally when use_camera_components=False)
         self.editor_camera_x: float | None = None
         self.editor_camera_y: float | None = None
@@ -82,30 +85,63 @@ class LightingSystem(System):
             del self._light_cache[oldest]
         return surf
 
+    def _store_spot_cache(self, key: tuple, surface: pygame.Surface):
+        self._spot_light_cache[key] = surface
+        self._spot_light_cache.move_to_end(key)
+        while len(self._spot_light_cache) > self._spot_light_cache_max:
+            self._spot_light_cache.popitem(last=False)
+
     def _get_spot_light_surface(self, radius: int, color: tuple,
                                  intensity: float, falloff: float,
-                                 cone_angle: float) -> pygame.Surface:
-        """Return a cached spot light surface (point light masked by cone)."""
-        base = self._get_point_light_surface(radius, color, intensity, falloff).copy()
-        diameter = radius * 2
+                                 cone_angle: float, angle: float = 0.0) -> pygame.Surface:
+        """Return a cached spot light surface (point light masked by cone and rotated)."""
+        color_key = tuple(color[:3])
+        base_key = (
+            int(radius),
+            color_key,
+            int(intensity * 100),
+            int(falloff * 100),
+            round(float(cone_angle), 2),
+        )
+        norm_angle = round(float(angle) % 360.0, 2)
+        rot_key = (*base_key, norm_angle)
 
-        half_cone = math.radians(cone_angle)
-        cx, cy = radius, radius
-        points = [(cx, cy)]
-        arc_steps = max(8, int(cone_angle / 2))
-        for step in range(arc_steps + 1):
-            a = -half_cone + (2.0 * half_cone * step / arc_steps)
-            px = cx + radius * math.cos(a)
-            py = cy + radius * math.sin(a)
-            points.append((int(px), int(py)))
+        cached = self._spot_light_cache.get(rot_key)
+        if cached is not None:
+            self._spot_light_cache.move_to_end(rot_key)
+            return cached
 
-        # Fast mask: multiply base by a B/W polygon mask
-        mask_rgb = pygame.Surface((diameter, diameter))
-        mask_rgb.fill((0, 0, 0))
-        if len(points) >= 3:
-            pygame.draw.polygon(mask_rgb, (255, 255, 255), points)
-        base.blit(mask_rgb, (0, 0), special_flags=pygame.BLEND_MULT)
-        return base
+        unrotated_key = (*base_key, 0.0)
+        base_surf = self._spot_light_cache.get(unrotated_key)
+        if base_surf is None:
+            base_surf = self._get_point_light_surface(radius, color_key, intensity, falloff).copy()
+            diameter = radius * 2
+
+            half_cone = math.radians(cone_angle)
+            cx, cy = radius, radius
+            points = [(cx, cy)]
+            arc_steps = max(8, int(cone_angle / 2))
+            for step in range(arc_steps + 1):
+                a = -half_cone + (2.0 * half_cone * step / arc_steps)
+                px = cx + radius * math.cos(a)
+                py = cy + radius * math.sin(a)
+                points.append((int(px), int(py)))
+
+            mask_rgb = pygame.Surface((diameter, diameter))
+            mask_rgb.fill((0, 0, 0))
+            if len(points) >= 3:
+                pygame.draw.polygon(mask_rgb, (255, 255, 255), points)
+            base_surf.blit(mask_rgb, (0, 0), special_flags=pygame.BLEND_MULT)
+            self._store_spot_cache(unrotated_key, base_surf)
+        else:
+            self._spot_light_cache.move_to_end(unrotated_key)
+
+        if norm_angle == 0.0:
+            return base_surf
+
+        rotated_surf = pygame.transform.rotate(base_surf, -norm_angle)
+        self._store_spot_cache(rot_key, rotated_surf)
+        return rotated_surf
 
     def _resolve_camera(self, entities: list[Entity]):
         """Return (cam_x, cam_y, cam_zoom, cam_rotation) from editor override or render system."""
@@ -261,13 +297,11 @@ class LightingSystem(System):
                 continue
 
             if isinstance(light, SpotLight2D):
+                total_angle = light.angle - cam_rotation + transform.rotation
                 light_surf = self._get_spot_light_surface(
                     scaled_radius, light.color, light.intensity,
-                    light.falloff, light.cone_angle
+                    light.falloff, light.cone_angle, total_angle
                 )
-                total_angle = light.angle - cam_rotation + transform.rotation
-                if total_angle != 0:
-                    light_surf = pygame.transform.rotate(light_surf, -total_angle)
             else:
                 light_surf = self._get_point_light_surface(
                     scaled_radius, light.color, light.intensity, light.falloff
