@@ -140,6 +140,14 @@ editor.ui.viewport module
    :show-inheritance:
    :undoc-members:
 
+editor.ui.component\_editor module
+-----------------------------------
+
+.. automodule:: editor.ui.component_editor
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
 Module contents
 ---------------
 

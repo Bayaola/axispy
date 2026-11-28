@@ -10,7 +10,8 @@ class NetworkIdentityComponent(Component):
     MultiplayerComponent on a manager entity to sync transform,
     custom properties, and ownership.
 
-    Usage in scripts:
+    Usage in scripts::
+
         net_id = self.entity.get_component(NetworkIdentityComponent)
 
         # Check ownership
@@ -29,6 +30,7 @@ class NetworkIdentityComponent(Component):
         net_id.transfer_ownership(new_player_id)
 
     Auto-sync behavior:
+
         - Transform (x, y, rotation) is synced automatically based on
           sync_transform flag.
         - Custom variables set via set_var() are synced when changed.

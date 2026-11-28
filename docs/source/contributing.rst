@@ -94,7 +94,7 @@ Submitting Pull Requests
 
    pytest tests/
 
-5. Commit your changes (see `Commit Conventions`_)
+5. Commit your changes (see `Commit & Branch Conventions`_)
 6. Push to your fork:
 
 .. code-block:: bash
@@ -237,7 +237,7 @@ License
 By contributing, you agree that your contributions will be licensed under the same license as the project (see `LICENSE <https://github.com/Bayaola/axispy/blob/main/LICENSE>`_ file).
 
 Developer Certificate of Origin
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 We require all contributors to agree to the Developer Certificate of Origin (DCO) for their contributions. By submitting a PR, you certify that:
 

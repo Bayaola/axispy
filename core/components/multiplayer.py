@@ -18,10 +18,12 @@ class MultiplayerComponent(Component):
     Provides lobby management, player tracking, RPCs, and state sync.
 
     Modes:
+
         - "host": Creates a WebSocket server, manages the room as authority.
         - "client": Connects to a host's WebSocket server.
 
-    Usage in scripts:
+    Usage in scripts::
+
         mp = self.entity.get_component(MultiplayerComponent)
 
         # Host a game

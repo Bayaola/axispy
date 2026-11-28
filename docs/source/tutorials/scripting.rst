@@ -34,6 +34,7 @@ Editor workflow (no code)
   - Select an entity in the Hierarchy.
   - Inspector → Add Component → Script Component.
   - In the Script section:
+
     - Click the pencil button to open the current script in the Scripts Editor.
     - Click the folder button → choose “Select Existing Script” to pick a ``.py`` file, or “Create New Script” to generate a template file under your project (the class name is auto‑filled).
     - The “Class Name” label reflects the top‑level class the engine will instantiate.

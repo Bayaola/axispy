@@ -14,7 +14,8 @@ class WebRTCComponent(Component):
     A signaling mechanism (e.g. WebSocket) is needed to exchange
     offers/answers/ICE candidates between peers.
 
-    Usage in scripts:
+    Usage in scripts::
+
         rtc = self.entity.get_component(WebRTCComponent)
 
         # Create an offer (caller side)

@@ -176,6 +176,14 @@ core.vector module
    :show-inheritance:
    :undoc-members:
 
+core.gpu\_renderer module
+--------------------------
+
+.. automodule:: core.gpu_renderer
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
 Module contents
 ---------------
 

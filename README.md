@@ -4,8 +4,9 @@
   <img src="editor/ui/assets/images/logo.png" alt="AxisPy Logo">
 </p>
 
-![Python](https://img.shields.io/badge/Python-3.8%2B-blue)
-![Pygame](https://img.shields.io/badge/Pygame-2.6.1%2B-green)
+![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
+![Pygame-CE](https://img.shields.io/badge/pygame--ce-2.5.7%2B-green)
+![Cython](https://img.shields.io/badge/Cython-3.1.0%2B-yellow)
 ![PyQt6](https://img.shields.io/badge/PyQt6-6.6.0%2B-green)
 ![PyQt6-QScintilla](https://img.shields.io/badge/PyQt6--QScintilla-2.14.1%2B-green)
 ![pytest](https://img.shields.io/badge/pytest-8.0.0%2B-red)

@@ -90,9 +90,10 @@ class ScriptComponent(Component):
     def subscribe_to_event(self, event_name: str, callback, target_entity=None):
         """
         Subscribe to an event.
+
         :param event_name: Name of the event.
         :param callback: Method to call.
-        :param target_entity: If provided, subscribes to that entity's event. 
+        :param target_entity: If provided, subscribes to that entity's event.
                               If None, subscribes to the global World event.
         """
         if target_entity:

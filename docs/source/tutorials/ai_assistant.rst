@@ -49,6 +49,7 @@ Editor workflow (no code)
 
 - **Using AI Tools**
   - The assistant can invoke tools to inspect and modify your project:
+
     - ``list_entities()`` — see all entities in the scene
     - ``get_entity_info(name)`` — inspect a specific entity
     - ``read_script(path)`` — view script source
@@ -56,12 +57,18 @@ Editor workflow (no code)
     - ``edit_script(path, old, new)`` — modify existing scripts
     - ``create_entity(name, components)`` — add entities to the scene
     - ``add_component_to_entity(entity, component)`` — attach components
+
   - When the assistant uses a tool, you'll see a notification in the chat.
 
 Configuring AI Providers
 ------------------------
 
 The AI Assistant supports multiple LLM providers. Choose the one that fits your needs:
+
+**DeepSeek**
+  - API Key: Get from `platform.deepseek.com <https://platform.deepseek.com>`_
+  - Models: ``deepseek-chat`` (default), ``deepseek-coder``, etc.
+  - Affordable and powerful models for coding and reasoning tasks
 
 **OpenAI**
   - API Key: Get from `platform.openai.com <https://platform.openai.com>`_
@@ -149,8 +156,12 @@ Project Modification
 - ``edit_script(script_path, old_text, new_text)`` — Replace text in an existing script
 - ``create_entity(entity_name, components, layer="Default", groups=[])`` — Add a new entity
 - ``add_component_to_entity(entity_name, component_type, properties={})`` — Attach a component
-- ``modify_component(entity_name, component_type, property, value)`` — Change a property
-- ``delete_entity(entity_name)`` — Remove an entity from the scene
+- ``modify_component(entity_name, component_name, property_updates={})`` — Change one or more properties
+- ``list_scenes()`` — List all scene files in the project
+- ``list_scripts()`` — List all script files in the project
+- ``get_project_config()`` — Read the project configuration
+- ``get_available_components()`` — List all available component types
+- ``get_system_info()`` — Get engine and system information
 
 Scripting Tips
 ~~~~~~~~~~~~~~

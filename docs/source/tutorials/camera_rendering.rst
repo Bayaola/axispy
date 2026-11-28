@@ -136,7 +136,7 @@ Design Resolution, Stretching, and Present Smoothing
 The runtime uses a virtual render surface (design resolution) and then presents it to the window according to stretch settings.
 
 - Design size comes from the player's config; also set on ``RenderSystem.design_size``.
-- Stretch options (from RuntimePlayer): ``stretch_mode`` (``"fit"`` | ``"stretch"`` | ``"crop"``), ``stretch_aspect`` (``"keep"`` | ``"ignore"``), ``stretch_scale`` (``"integer"`` | ``"fractional"``).
+- Stretch options (from RuntimePlayer): ``stretch_mode`` (``"fit"`` | ``"stretch"`` | ``"crop"`` | ``"disabled"``), ``stretch_aspect`` (``"keep"`` | ``"ignore"``), ``stretch_scale`` (``"integer"`` | ``"fractional"``).
 - Present smoothing (bilinear vs. nearest): ``RenderSystem.smooth_present`` controls scaling quality.
 
 Toggle crisp pixel-art scaling at runtime:
@@ -233,6 +233,23 @@ Script Editor snippets you may need
    cam = self.entity.get_component(CameraComponent)
    if cam:
        cam.shake(intensity=6.0, duration=0.25, decay=CameraComponent.DECAY_EXPONENTIAL)
+
+GPU-Accelerated Rendering
+-------------------------
+
+AxisPy optionally supports GPU-accelerated rendering via :class:`~core.gpu_renderer.GPURenderer`. When enabled, the render system uses OpenGL for compositing, which can improve performance for scenes with many sprites and lights.
+
+To enable GPU acceleration, set ``gpu_acceleration`` to ``true`` in your ``project.config`` display settings:
+
+.. code-block:: json
+
+   {
+     "display": {
+       "gpu_acceleration": true
+     }
+   }
+
+When GPU acceleration is active, the :class:`~core.gpu_renderer.GPURenderer` replaces the default software blitting pipeline. The same camera, lighting, and stretch APIs work transparently.
 
 Notes
 -----

@@ -23,7 +23,10 @@ def get_user_config_dir() -> str:
         config_dir = os.path.join(os.path.expanduser("~"), "Documents", _APP_NAME)
     else:
         config_dir = os.path.join(os.path.expanduser("~"), ".config", _APP_NAME)
-    os.makedirs(config_dir, exist_ok=True)
+    try:
+        os.makedirs(config_dir, exist_ok=True)
+    except OSError:
+        pass
     return config_dir
 
 def _migrate_config_file(filename: str):

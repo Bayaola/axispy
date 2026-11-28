@@ -36,9 +36,10 @@ class HTTPClientComponent(Component):
     Persistent HTTP client component for making async HTTP requests.
 
     Uses a background thread pool to perform requests without blocking
-    the game loop. Results are queued and retrieved via poll().
+    the game loop. Results are queued and retrieved via ``poll()``.
 
-    Usage in scripts:
+    Usage in scripts::
+
         http = self.entity.get_component(HTTPClientComponent)
 
         # GET request

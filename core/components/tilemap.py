@@ -163,6 +163,7 @@ class TilemapComponent(Component):
     Spritesheet-based tilemap.
 
     Coordinates:
+
     - Tile coordinates are (0..width-1, 0..height-1)
     - World origin is the parent entity Transform center by convention; editor treats tilemap origin as top-left.
       Rendering uses the entity Transform as an anchor, see render system for details.

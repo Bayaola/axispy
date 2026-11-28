@@ -10,10 +10,12 @@ class WebSocketComponent(Component):
     WebSocket component supporting both server and client modes.
 
     Modes:
+
         - "server": Listens on host:port, accepts client connections.
         - "client": Connects to a remote WebSocket server.
 
-    Usage in scripts:
+    Usage in scripts::
+
         # Access the component
         ws = self.entity.get_component(WebSocketComponent)
 

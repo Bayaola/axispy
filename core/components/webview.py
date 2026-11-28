@@ -11,7 +11,8 @@ class WebviewComponent(Component):
     background thread so it doesn't block the game loop. Communication
     between the game and webview is done via message queues.
 
-    Usage in scripts:
+    Usage in scripts::
+
         wv = self.entity.get_component(WebviewComponent)
 
         # Open a URL

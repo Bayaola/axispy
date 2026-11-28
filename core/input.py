@@ -96,9 +96,15 @@ class Input:
         """Inject a provider object that overrides Input behaviour.
 
         The provider may implement any subset of:
-            update(), get_key(key_code), get_mouse_button(index),
-            get_mouse_position(), get_game_mouse_position(),
-            get_events(), get_axis(name).
+
+        - ``update()``
+        - ``get_key(key_code)``
+        - ``get_mouse_button(index)``
+        - ``get_mouse_position()``
+        - ``get_game_mouse_position()``
+        - ``get_events()``
+        - ``get_axis(name)``
+
         Missing methods fall through to the default pygame implementation.
         Pass ``None`` to restore the default behaviour.
         """

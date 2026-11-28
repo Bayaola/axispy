@@ -29,6 +29,7 @@ Editor workflow (no code)
 
 - **Add networking components (Inspector)**
   - Select an entity → Add Component → Network → choose the component:
+
     - ``WebSocket`` — transport layer (client/server modes).
     - ``Multiplayer`` — high-level lobby/RPC/spawn management.
     - ``Network Identity`` — marks entities for replication with ownership.

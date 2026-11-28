@@ -44,6 +44,30 @@ core.ai.providers.openrouter\_provider module
    :show-inheritance:
    :undoc-members:
 
+core.ai.providers.anthropic\_provider module
+---------------------------------------------
+
+.. automodule:: core.ai.providers.anthropic_provider
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
+core.ai.providers.google\_provider module
+------------------------------------------
+
+.. automodule:: core.ai.providers.google_provider
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
+core.ai.providers.nvidia\_provider module
+------------------------------------------
+
+.. automodule:: core.ai.providers.nvidia_provider
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
 Module contents
 ---------------
 

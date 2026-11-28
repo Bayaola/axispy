@@ -1,6 +1,7 @@
 import os
 import sys
 sys.path.insert(0, os.path.abspath('..'))
+os.environ["SPHINX_BUILD"] = "1"
 
 # Configuration file for the Sphinx documentation builder.
 #
@@ -37,3 +38,12 @@ exclude_patterns = ['_build', 'Thumbs.db', '.DS_Store']
 
 html_theme = 'sphinx_rtd_theme'
 html_static_path = ['_static']
+
+
+def _fix_pyqt_signal_docstring(app, what, name, obj, options, lines):
+    if any("pyqtSignal(" in line for line in lines):
+        lines[:] = ["Qt signal."]
+
+
+def setup(app):
+    app.connect("autodoc-process-docstring", _fix_pyqt_signal_docstring)

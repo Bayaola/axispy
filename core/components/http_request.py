@@ -10,7 +10,8 @@ class HTTPRequestComponent(Component):
     Lightweight single-request component. Configure in the inspector or script,
     fire it, and poll for the result.
 
-    Usage in scripts:
+    Usage in scripts::
+
         req = self.entity.get_component(HTTPRequestComponent)
 
         # Configure and send
