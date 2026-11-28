@@ -255,9 +255,10 @@ class WebRTCComponent(Component):
         @self._pc.on("icecandidate")
         def on_ice_candidate(candidate):
             if candidate:
+                from aiortc.sdp import candidate_to_sdp
                 self._enqueue("local", {
                     "type": "candidate",
-                    "candidate": candidate.candidate,
+                    "candidate": f"candidate:{candidate_to_sdp(candidate)}",
                     "sdpMid": candidate.sdpMid,
                     "sdpMLineIndex": candidate.sdpMLineIndex,
                 })
@@ -355,7 +356,7 @@ class WebRTCComponent(Component):
 
     async def _add_ice_candidate(self, candidate_dict: dict):
         try:
-            from aiortc import RTCIceCandidate
+            from aiortc.sdp import candidate_from_sdp
         except ImportError:
             return
 
@@ -363,15 +364,16 @@ class WebRTCComponent(Component):
         if not candidate_str:
             return
 
-        sdp_mid = candidate_dict.get("sdpMid", "")
-        sdp_mline_index = candidate_dict.get("sdpMLineIndex", 0)
+        if candidate_str.startswith("candidate:"):
+            candidate_str = candidate_str[len("candidate:"):]
+
+        sdp_mid = candidate_dict.get("sdpMid")
+        sdp_mline_index = candidate_dict.get("sdpMLineIndex")
 
         try:
-            candidate = RTCIceCandidate(
-                candidate=candidate_str,
-                sdpMid=sdp_mid,
-                sdpMLineIndex=sdp_mline_index,
-            )
+            candidate = candidate_from_sdp(candidate_str)
+            candidate.sdpMid = sdp_mid
+            candidate.sdpMLineIndex = sdp_mline_index
             await self._pc.addIceCandidate(candidate)
         except Exception as e:
             print(f"[WebRTC] Failed to add ICE candidate: {e}")
