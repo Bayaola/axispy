@@ -592,6 +592,7 @@ class ScriptEditorWidget(QWidget):
         self._layout.addWidget(self.tabs)
 
         self.current_file_path = None
+        self.project_path = ""
         self._find_bars: dict[int, FindReplaceBar] = {}
 
         # Global shortcuts
@@ -651,12 +652,47 @@ class ScriptEditorWidget(QWidget):
             self._find_bars.pop(id(widget), None)
             widget.setParent(None)
 
+    def _normalize_path(self, path: str) -> str:
+        if not path:
+            return ""
+        if not os.path.isabs(path) and self.project_path:
+            path = os.path.join(self.project_path, path)
+        return os.path.normcase(os.path.abspath(path))
+
     def find_tab_by_path(self, path):
+        norm_target = self._normalize_path(path)
+        if not norm_target:
+            return -1
         for i in range(self.tabs.count()):
             widget = self.tabs.widget(i)
-            if widget and widget.property("file_path") == path:
-                return i
+            if widget:
+                tab_path = widget.property("file_path")
+                if tab_path and self._normalize_path(tab_path) == norm_target:
+                    return i
         return -1
+
+    def reload_file_if_open(self, path: str) -> bool:
+        """Reload an open script tab from disk if *path* is currently open."""
+        idx = self.find_tab_by_path(path)
+        if idx == -1:
+            return False
+        editor = self.tabs.widget(idx)
+        if editor is None or not os.path.exists(path):
+            return False
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+            line, col = editor.getCursorPosition()
+            vscroll = editor.verticalScrollBar().value()
+            editor.setPlainText(content)
+            max_line = max(0, editor.lines() - 1)
+            target_line = min(line, max_line)
+            target_col = min(col, len(editor.text(target_line)))
+            editor.setCursorPosition(target_line, target_col)
+            editor.verticalScrollBar().setValue(vscroll)
+            return True
+        except Exception:
+            return False
 
     # -----------------------------------------------------------------------
     # Find / Replace

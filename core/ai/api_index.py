@@ -7,6 +7,136 @@ def get_engine_api_reference() -> str:
     return _ENGINE_API_REFERENCE
 
 
+def get_compact_api_reference() -> str:
+    """Return a compact core API reference for the system prompt.
+
+    Detailed component/subsystem docs are available on demand via get_api_docs(topic).
+    """
+    return _COMPACT_API_REFERENCE
+
+
+def get_api_docs_topic(topic: str) -> str:
+    """Return detailed API documentation for a specific topic."""
+    t = (topic or "").strip().lower()
+    if t in _API_TOPICS:
+        return _API_TOPICS[t]
+    # Fuzzy match
+    for key, doc in _API_TOPICS.items():
+        if t in key or key in t:
+            return doc
+    available = ", ".join(sorted(_API_TOPICS.keys()))
+    return f"Unknown topic '{topic}'. Available topics: {available}"
+
+
+_COMPACT_API_REFERENCE = (
+    "# AxisPy Engine Core API Reference\n"
+    "ECS built on pygame: Entity -> Components (Transform, SpriteRenderer, etc.) -> Systems -> World -> Scene (`.scn`, prefabs `.pfb`).\n\n"
+    "## Scripting Lifecycle & Injected Helpers\n"
+    "Scripts are Python classes attached via `ScriptComponent`. Import modules normally (`import pygame`, `from core.input import Input`, `from core.components import ...`).\n"
+    "- Lifecycle: `on_start(self)`, `on_update(self, dt)`, `on_collision_enter(self, other, info)` (`info.normal`, `info.penetration`; also used for `is_trigger=True`), `on_collision_exit(self, other)`, `on_destroy(self)`, `on_enable(self)`, `on_disable(self)`.\n"
+    "- Injected on `self`: `self.entity`, `self.logger`, `self.find(name)`, `self.get_children(name)`, `self.destroy()`, `self.hide()`, `self.show()`, `self.process_physics(enabled)`, `self.change_scene(path)`, `self.call_group(group, method, *a, **kw)`, `self.instantiate_prefab(path, parent=None, name=None, x=None, y=None, rotation=None, scale_x=None, scale_y=None)`, `self.spawn_prefab(...)`, `self.start_coroutine(gen)`, `self.stop_coroutines()`, `self.tween(entity, attr_path, target, ...)`, `self.cancel_tweens(entity=None)`.\n"
+    "- Events on `self`: `subscribe_to_event(name, cb, target=None)`, `unsubscribe_from_event(...)`, `emit_global_event(...)`, `emit_local_event(...)`, `emit_global_event_immediate(...)`, `emit_local_event_immediate(...)`.\n\n"
+    "## Core Primitives\n"
+    "- `Vector2(x, y)`: `.magnitude()`, `.normalize()`, `.dot()`, `.distance_to()`, `.lerp()`, `.rotate(deg)`, `Vector2.zero()/one()/up()/down()/left()/right()`.\n"
+    "- `Entity`: `.name`, `.id`, `.layer`, `.groups`, `.tags`, `.parent`, `.children`, `.world`, `.add_component(c)`, `.get_component(T)`, `.get_components(T)`, `.remove_component(T)`, `.add_group(g)`, `.has_group(g)`, `.add_tag(t)`, `.has_tag(t)`, `.hide()`, `.show()`, `.destroy()`.\n"
+    "- `World`: `.create_entity(name)`, `.destroy_entity(e)`, `.get_entity_by_name(n)`, `.get_entities_with(T)`, `.get_entities_in_group(g)`, `.get_system(S)`, `.query().with_component(...).in_group(...).with_tag(...).visible().all()`.\n"
+    "- `Transform(x=0, y=0, rotation=0, scale_x=1, scale_y=1)`: `.position`, `.translate(dx, dy)`.\n"
+    "- `Input`: `Input.get_key(pygame.K_SPACE)`, `Input.get_axis('Horizontal'|'Vertical')`, `Input.get_mouse_button(0)`, `Input.get_game_mouse_position()`. `InputMap.is_pressed/is_just_pressed/is_just_released('action')`.\n\n"
+    "Use the `get_api_docs` tool for detailed component/subsystem docs: "
+    "`physics`, `rendering`, `audio`, `ui`, `steering`, `tilemap`, `lighting`, `coroutines_tweens`, `state_machine`, `networking`, `save_load`, `patterns`.\n"
+)
+
+
+_API_TOPICS = {
+    "physics": (
+        "## Physics & Colliders\n"
+        "- `BoxCollider2D(width=50, height=50, offset_x=0, offset_y=0, is_trigger=False, category_mask=1, collision_mask=0xFFFFFFFF, rotation=0)`\n"
+        "- `CircleCollider2D(radius=25, offset_x=0, offset_y=0, is_trigger=False, category_mask=1, collision_mask=0xFFFFFFFF, rotation=0)`\n"
+        "- `PolygonCollider2D(points=[(-10,-10),(10,-10),(0,10)], offset_x=0, offset_y=0, rotation=0, is_trigger=False)`\n"
+        "- `Rigidbody2D(velocity_x=0, velocity_y=0, mass=1, angular_velocity=0, gravity_scale=1, use_gravity=True, body_type='dynamic'|'static'|'kinematic', restitution=0, friction=0, linear_damping=0, angular_damping=0, freeze_rotation=False)`\n"
+        "  Methods: `.apply_force(fx, fy)`, `.apply_impulse(ix, iy)`, `.apply_torque(t)`, `.apply_angular_impulse(i)`\n"
+        "- `PhysicsSystem` queries (`physics = self.entity.world.get_system(PhysicsSystem)`):\n"
+        "  `physics.overlap_box(center, half_extents)`, `physics.overlap_circle(center, radius)`, `physics.raycast(origin, dir, max_distance=500.0)`, `physics.raycast_first(origin, dir, max_distance=500.0)`."
+    ),
+    "rendering": (
+        "## Rendering, Camera, Animation & Particles\n"
+        "- `SpriteRenderer(color=(255,255,255), width=50, height=50, image_path=None)` -> `.load_image(path)`\n"
+        "- `CameraComponent(active=True, zoom=1.0, rotation=0.0, viewport_x=0, viewport_y=0, viewport_width=1, viewport_height=1, priority=0, follow_target_id='', follow_rotation=True)` -> `.shake(intensity=5.0, duration=0.3, decay='linear'|'exponential')`\n"
+        "- `AnimatorComponent(controller_path=None, play_on_start=True, speed=1.0)` -> `.load_controller(path)`, `.play(state, restart=False)`, `.stop(reset=False)`, `.pause()`, `.resume()`, `.set_trigger(name)`\n"
+        "- `ParticleEmitterComponent(emitting=True, one_shot=False, render_layer='front'|'behind', blend_additive=False, max_particles=512, emission_rate=0, burst_count=..., lifetime_min/max=..., speed_min/max=..., direction_degrees=..., spread_degrees=..., start_color/end_color=(r,g,b,a), shape='circle'|'square'|'pixel')` -> `.start()`, `.stop()`, `.trigger_burst(count=1)`\n"
+        "- `ResourceManager`: `load_image(path)`, `load_sound(path)`, `unload_image(path)`\n"
+        "- `SceneTransition(duration=0.5, color=(0,0,0))` -> `.start_out()`, `.start_in()`"
+    ),
+    "audio": (
+        "## Audio & Timers\n"
+        "- `SoundComponent(file_path='audio/sfx.wav', volume=1.0, loop=False, is_music=False, autoplay=False, spatialize=True, min_distance=0.0, max_distance=600.0, pan_distance=300.0)` -> `.play()`, `.stop()`, `.pause()`, `.unpause()`, `.set_volume(vol)`\n"
+        "- `TimerComponent(duration=1.0, one_shot=True, autostart=False, callback=self.on_timeout)` -> `.start()`, `.stop()`, `.reset()`, `.is_running`, `.is_finished`, `.elapsed`, `.time_left`"
+    ),
+    "ui": (
+        "## UI Components\n"
+        "From `core.components.ui`: `TextRenderer`, `ButtonComponent`, `TextInputComponent`, `SliderComponent`, `ProgressBarComponent`, `CheckBoxComponent`, `ImageRenderer`, `HBoxContainerComponent`, `VBoxContainerComponent`, `GridBoxContainerComponent`.\n"
+        "UISystem invokes callbacks directly on the entity's `ScriptComponent` instance:\n"
+        "- `ButtonComponent` -> `on_click(self)`\n"
+        "- `CheckBoxComponent` -> `on_toggle(self, checked)`\n"
+        "- `SliderComponent` -> `on_value_changed(self, value)`\n"
+        "- `TextInputComponent` -> `on_text_changed(self, text)`, `on_submit(self, text)`"
+    ),
+    "steering": (
+        "## Steering AI Components\n"
+        "From `core.components`: `SteeringAgentComponent(max_speed=150, max_force=300, mass=1, drag=0)`, `SeekBehavior(target_x, target_y, weight=1)`, `FleeBehavior(target_x, target_y, weight=1, panic_distance=200)`, `ArriveBehavior(target_x, target_y, weight=1, slow_radius=100)`, `WanderBehavior(weight=1, circle_distance=60, circle_radius=30, angle_change=30)`, `SeparationBehavior`, `CohesionBehavior`, `AlignmentBehavior`."
+    ),
+    "tilemap": (
+        "## Tilemap\n"
+        "`from core.components import TilemapComponent, Tileset, TileLayer`\n"
+        "`ts = Tileset(image_path='assets/images/tiles.png', tile_width=32, tile_height=32, spacing=0, margin=0)`\n"
+        "`layer = TileLayer(name='Ground', width=20, height=15)` (`0` = empty, `1..N` = 1-based tile frame)\n"
+        "`tm = TilemapComponent(map_width=20, map_height=15, tileset=ts, cell_width=32, cell_height=32, layers=[layer])`\n"
+        "`layer.get(x, y)`, `layer.set(x, y, tile_id)`, `layer.get_world(wx, wy)`, `layer.set_world(wx, wy, tile_id)`."
+    ),
+    "lighting": (
+        "## Lighting Components\n"
+        "`from core.components import PointLight2D, SpotLight2D, LightOccluder2D`\n"
+        "- `PointLight2D(color=(255,255,200), radius=200.0, intensity=1.0, falloff=2.0)`\n"
+        "- `SpotLight2D(color=(255,255,200), radius=300.0, intensity=1.0, falloff=2.0, angle=0.0, cone_angle=45.0, offset_x=0.0, offset_y=0.0)`\n"
+        "- `LightOccluder2D(shape='box'|'circle'|'polygon', width=50.0, height=50.0, radius=25.0, points=None, offset_x=0.0, offset_y=0.0, receive_light=False, receive_shadow=False, rotation=0.0)`"
+    ),
+    "coroutines_tweens": (
+        "## Coroutines & Tweens\n"
+        "- Coroutines: `from core.coroutine_manager import Wait, WaitFrames`; `self.start_coroutine(gen)` yielding `Wait(1.0)` or `WaitFrames(5)`.\n"
+        "- Tweens: `from core.tween import ease_in_out_quad` (also `ease_linear`, `ease_in/out/in_out_quad`, `_cubic`, `_elastic`, `_bounce`, `_back`).\n"
+        "  `self.tween(self.entity, 'transform.x', target=500, duration=2.0, easing=ease_in_out_quad, loops=0, yoyo=False)`.\n"
+        "- ObjectPool: `from core.object_pool import ObjectPool` -> `pool = ObjectPool(world, prefill={'bullet': (fn, 20)})`, `pool.acquire('bullet')`, `pool.release('bullet', obj)`."
+    ),
+    "state_machine": (
+        "## State Machine\n"
+        "`from core.state_machine import StateMachine, State`\n"
+        "Subclass `State` (`on_enter`, `on_update(dt)`, `on_exit`), attach via `self.sm = StateMachine(self.entity)`, `self.sm.add_state('idle', IdleState())`, `self.sm.start('idle')`, `self.sm.update(dt)`, `self.sm.transition_to('run')`."
+    ),
+    "networking": (
+        "## Networking & Multiplayer\n"
+        "- `HTTPClientComponent(base_url, timeout=30.0)` -> `.get(path, tag=...)`, `.post(path, body=..., tag=...)`, `for resp in http.poll(): ...`\n"
+        "- `HTTPRequestComponent(url, method='GET')` -> `.send()`, `.is_done()`, `.status_code`, `.response_body`\n"
+        "- `WebSocketComponent(mode='client'|'server', url='ws://localhost:8765')` -> `.start()`, `.send_json(obj)`, `for sender, msg in ws.poll(): ...`\n"
+        "- `MultiplayerComponent(player_name='Player1', max_players=8)` -> `.host_game(room)`, `.join_game(url, name)`, `.set_ready(True)`, `.start_game()`, `.rpc(method, data)`, `.request_spawn(prefab)`. Events: `mp_player_joined`, `mp_player_left`, `mp_game_started`, `mp_rpc`, `mp_custom`, `mp_spawn`.\n"
+        "- `NetworkIdentityComponent(network_id, owner_id)` -> `.sync_transform`, `.is_mine()`, `.set_var(k, v)`\n"
+        "- `WebRTCComponent(ice_servers, data_channel_label)` -> `.start()`, `.create_offer()`, `.send(msg)`, `.poll()`\n"
+        "- `WebviewComponent(url, title, width, height)` -> `.open()`, `.evaluate_js(js)`, `.poll()`"
+    ),
+    "save_load": (
+        "## Save / Load\n"
+        "`from core.save_manager import SaveManager`\n"
+        "`SaveManager.save(self.entity.world, 'slot1', extra_data={'score': 100})`, `SaveManager.load('slot1')`, `SaveManager.load_extra('slot1')`, `SaveManager.exists('slot1')`, `SaveManager.delete('slot1')`, `SaveManager.list_saves()`."
+    ),
+    "patterns": (
+        "## Common Script Patterns\n"
+        "Platformer: get `Rigidbody2D` in `on_start`, set `self.rb.velocity_x = Input.get_axis('Horizontal') * speed`, jump with `if self.grounded and Input.get_key(pygame.K_SPACE): self.rb.velocity_y = -jump_force`, track `grounded` via `info.normal.y < -0.5` in `on_collision_enter`.\n"
+        "Top-Down: `self.transform.x += Input.get_axis('Horizontal') * speed * dt`.\n"
+        "Spawner: `self.instantiate_prefab('prefabs/enemy.pfb', x=tr.x, y=tr.y)`.\n"
+        "Portal: `if other.has_tag('player'): self.change_scene('scenes/level2.scn')`."
+    ),
+}
+
+
 _ENGINE_API_REFERENCE = (
     "# AxisPy Engine API Reference\n\n"
     "## Architecture\n"

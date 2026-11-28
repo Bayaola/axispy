@@ -274,12 +274,32 @@ ENGINE_TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_api_docs",
+            "description": "Get detailed AxisPy Engine API documentation for a specific topic (physics, rendering, audio, ui, steering, tilemap, lighting, coroutines_tweens, state_machine, networking, save_load, patterns).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "description": "Topic name (e.g. 'physics', 'ui', 'rendering', 'networking').",
+                    },
+                },
+                "required": ["topic"],
+            },
+        },
+    },
 ]
 
 
 # ------------------------------------------------------------------
 # Tool executor
 # ------------------------------------------------------------------
+
+_IGNORED_DIRS = {"__pycache__", "venv", ".venv", "env", "node_modules", "build", "dist"}
+
 
 class ToolExecutor:
     """Executes engine tools using callbacks wired to the editor state."""
@@ -289,6 +309,8 @@ class ToolExecutor:
         self._project_path: str = ""
         self._selected_getter: Optional[Callable] = None
         self._scene_reload_callback: Optional[Callable] = None
+        self._scene_mutator: Optional[Callable] = None
+        self._script_modified_callback: Optional[Callable[[str], None]] = None
         self.action_tracker: Optional[Any] = None  # AIActionTracker instance
 
     def set_scene_getter(self, getter: Callable):
@@ -303,6 +325,29 @@ class ToolExecutor:
     def set_scene_reload_callback(self, callback: Callable):
         """Set callback to trigger scene reload after file edits."""
         self._scene_reload_callback = callback
+
+    def set_scene_mutator(self, callback: Callable[[str, Dict[str, Any]], Dict[str, Any]]):
+        """Set a thread-safe callback for applying live scene mutations on the editor's main thread."""
+        self._scene_mutator = callback
+
+    def set_script_modified_callback(self, callback: Callable[[str], None]):
+        """Set callback invoked with absolute file path after write_script/edit_script."""
+        self._script_modified_callback = callback
+
+    def _safe_project_path(self, rel_path: str) -> Optional[str]:
+        """Resolve *rel_path* inside *self._project_path*, returning None on path traversal."""
+        if not self._project_path or not rel_path:
+            return None
+        if os.path.isabs(rel_path):
+            return None
+        root = os.path.abspath(self._project_path)
+        target = os.path.abspath(os.path.join(root, rel_path))
+        try:
+            if os.path.commonpath([root, target]) != root:
+                return None
+        except ValueError:
+            return None
+        return target
 
     def execute(self, tool_name: str, arguments: Dict[str, Any]) -> str:
         """Execute a tool by name and return the result as a string."""
@@ -369,7 +414,9 @@ class ToolExecutor:
         if not self._project_path:
             return {"error": "No project loaded."}
 
-        full_path = os.path.join(self._project_path, script_path)
+        full_path = self._safe_project_path(script_path)
+        if not full_path:
+            return {"error": f"Invalid script path (outside project): {script_path}"}
         if not os.path.exists(full_path):
             return {"error": f"Script not found: {script_path}"}
         try:
@@ -384,7 +431,7 @@ class ToolExecutor:
             return {"error": "No project loaded."}
         scenes = []
         for root, dirs, files in os.walk(self._project_path):
-            dirs[:] = [d for d in dirs if not d.startswith('.') and d != '__pycache__']
+            dirs[:] = [d for d in dirs if not d.startswith('.') and d not in _IGNORED_DIRS]
             for f in files:
                 if f.lower().endswith(".scn"):
                     rel = os.path.relpath(os.path.join(root, f), self._project_path)
@@ -396,7 +443,7 @@ class ToolExecutor:
             return {"error": "No project loaded."}
         scripts = []
         for root, dirs, files in os.walk(self._project_path):
-            dirs[:] = [d for d in dirs if not d.startswith('.') and d != '__pycache__']
+            dirs[:] = [d for d in dirs if not d.startswith('.') and d not in _IGNORED_DIRS]
             for f in files:
                 if f.endswith(".py") and not f.startswith("__"):
                     rel = os.path.relpath(os.path.join(root, f), self._project_path)
@@ -452,17 +499,29 @@ class ToolExecutor:
             "systems": sorted(systems, key=lambda s: (s["phase"], s["priority"]))
         }
 
+    def _tool_get_api_docs(self, topic: str) -> Dict[str, Any]:
+        """Get detailed AxisPy Engine API documentation for a topic."""
+        from core.ai.api_index import get_api_docs_topic
+        return {"topic": topic, "docs": get_api_docs_topic(topic)}
+
     def _tool_write_script(self, script_path: str, content: str) -> Dict[str, Any]:
         """Create or overwrite a script file."""
         if not self._project_path:
             return {"error": "No project loaded."}
-        full_path = os.path.join(self._project_path, script_path)
+        full_path = self._safe_project_path(script_path)
+        if not full_path:
+            return {"error": f"Invalid script path (outside project): {script_path}"}
         try:
             if self.action_tracker:
                 self.action_tracker.snapshot_file(full_path)
             os.makedirs(os.path.dirname(full_path), exist_ok=True)
             with open(full_path, "w", encoding="utf-8") as f:
                 f.write(content)
+            if self._script_modified_callback:
+                try:
+                    self._script_modified_callback(full_path)
+                except Exception:
+                    pass
             return {"success": True, "path": script_path, "message": f"Script written to {script_path}"}
         except Exception as e:
             return {"error": f"Failed to write script: {e}"}
@@ -471,7 +530,9 @@ class ToolExecutor:
         """Edit an existing script file."""
         if not self._project_path:
             return {"error": "No project loaded."}
-        full_path = os.path.join(self._project_path, script_path)
+        full_path = self._safe_project_path(script_path)
+        if not full_path:
+            return {"error": f"Invalid script path (outside project): {script_path}"}
         if not os.path.exists(full_path):
             return {"error": f"Script not found: {script_path}"}
         try:
@@ -484,6 +545,11 @@ class ToolExecutor:
             content = content.replace(old_text, new_text, 1)
             with open(full_path, "w", encoding="utf-8") as f:
                 f.write(content)
+            if self._script_modified_callback:
+                try:
+                    self._script_modified_callback(full_path)
+                except Exception:
+                    pass
             return {
                 "success": True,
                 "path": script_path,
@@ -500,7 +566,9 @@ class ToolExecutor:
         """Read the raw JSON content of a scene file."""
         if not self._project_path:
             return {"error": "No project loaded."}
-        full_path = os.path.join(self._project_path, scene_path)
+        full_path = self._safe_project_path(scene_path)
+        if not full_path:
+            return {"error": f"Invalid scene path (outside project): {scene_path}"}
         if not os.path.exists(full_path):
             return {"error": f"Scene not found: {scene_path}"}
         try:
@@ -513,7 +581,17 @@ class ToolExecutor:
     def _tool_create_entity(self, entity_name: str, components: Dict[str, Any],
                             layer: str = "Default", groups: List[str] = None,
                             tags: List[str] = None, parent_name: str = None) -> Dict[str, Any]:
-        """Create a new entity by editing the current scene file."""
+        """Create a new entity in the current scene."""
+        if self._scene_mutator:
+            return self._scene_mutator("create_entity", {
+                "entity_name": entity_name,
+                "components": dict(components or {}),
+                "layer": layer,
+                "groups": list(groups) if groups else [],
+                "tags": list(tags) if tags else [],
+                "parent_name": parent_name,
+            })
+
         scene = self._get_scene()
         if not scene:
             return {"error": "No scene loaded."}
@@ -585,6 +663,13 @@ class ToolExecutor:
     def _tool_add_component_to_entity(self, entity_name: str, component_name: str,
                                        component_data: Dict[str, Any]) -> Dict[str, Any]:
         """Add a component to an existing entity."""
+        if self._scene_mutator:
+            return self._scene_mutator("add_component", {
+                "entity_name": entity_name,
+                "component_name": component_name,
+                "component_data": dict(component_data or {}),
+            })
+
         scene = self._get_scene()
         if not scene:
             return {"error": "No scene loaded."}
@@ -628,6 +713,13 @@ class ToolExecutor:
     def _tool_modify_component(self, entity_name: str, component_name: str,
                                property_updates: Dict[str, Any]) -> Dict[str, Any]:
         """Modify properties of an existing component."""
+        if self._scene_mutator:
+            return self._scene_mutator("modify_component", {
+                "entity_name": entity_name,
+                "component_name": component_name,
+                "property_updates": dict(property_updates or {}),
+            })
+
         scene = self._get_scene()
         if not scene:
             return {"error": "No scene loaded."}

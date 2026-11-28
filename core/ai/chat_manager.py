@@ -1,11 +1,13 @@
 """Chat manager that orchestrates AI conversations with engine context."""
 from __future__ import annotations
 
+import inspect
 import json
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from core.ai.api_index import get_engine_api_reference
+from core.ai.api_index import get_compact_api_reference
 from core.ai.context_builder import ContextBuilder
 from core.ai.providers.base import AIProvider
 from core.ai.tools import ENGINE_TOOLS, ToolExecutor
@@ -31,8 +33,8 @@ Rules:
 - When the user asks you to "script" or "create a script", use the `write_script` tool to create the actual .py file directly instead of writing code in the chat.
 - When the user asks you to "create an entity" or "add a component", use the `create_entity` or `add_component_to_entity` tools to edit the scene file directly. This will make changes appear in the hierarchy/inspector panels.
 - Use `modify_component` to change existing component properties on entities.
+- Use `get_api_docs(topic)` when you need detailed component/subsystem signatures (e.g. `physics`, `ui`, `rendering`, `networking`, `tilemap`, `lighting`).
 - Format code in ```python blocks.
-- you have access to tool to find entities, find components, edit components, etc use them!
 """
 
 _TOOL_CALL_MARKER = "__TOOL_CALLS__"
@@ -40,14 +42,17 @@ _TOOL_CALL_MARKER = "__TOOL_CALLS__"
 
 class ChatMessage:
     """A single message in the conversation."""
-    __slots__ = ("role", "content", "timestamp", "tool_call_id", "name")
+    __slots__ = ("role", "content", "timestamp", "tool_call_id", "name", "prompt_index", "tool_summary")
 
-    def __init__(self, role: str, content: str, tool_call_id: str = "", name: str = ""):
+    def __init__(self, role: str, content: str, tool_call_id: str = "", name: str = "",
+                 prompt_index: int = -1, tool_summary: str = ""):
         self.role = role  # "system", "user", "assistant", "tool"
         self.content = content
         self.timestamp = time.time()
         self.tool_call_id = tool_call_id
         self.name = name
+        self.prompt_index = prompt_index
+        self.tool_summary = tool_summary
 
 
 class ChatManager:
@@ -119,7 +124,9 @@ class ChatManager:
                 role=msg.get("role", "user"),
                 content=msg.get("content", ""),
                 tool_call_id=msg.get("tool_call_id", ""),
-                name=msg.get("name", "")
+                name=msg.get("name", ""),
+                prompt_index=msg.get("prompt_index", -1),
+                tool_summary=msg.get("tool_summary", ""),
             ))
 
     def _save_to_active_session(self):
@@ -127,8 +134,15 @@ class ChatManager:
         if not self.session_manager.active_session_id:
             return
         self.session_manager.sessions[self.session_manager.active_session_id].messages = [
-            {"role": m.role, "content": m.content, "timestamp": m.timestamp,
-             "tool_call_id": m.tool_call_id, "name": m.name}
+            {
+                "role": m.role,
+                "content": m.content,
+                "timestamp": m.timestamp,
+                "tool_call_id": m.tool_call_id,
+                "name": m.name,
+                "prompt_index": m.prompt_index,
+                "tool_summary": m.tool_summary,
+            }
             for m in self.history
         ]
         self.session_manager.save()
@@ -167,7 +181,8 @@ class ChatManager:
         """Check if current provider supports tool calling."""
         return self.tools_enabled and hasattr(self.provider, 'chat_with_tools')
 
-    def send_message(self, user_message: str) -> str:
+    def send_message(self, user_message: str, include_context: bool = True,
+                     context_snapshot: Optional[str] = None) -> str:
         """Send a message and get a complete response (blocking)."""
         if not self.provider:
             return "[Error] No AI provider configured. Set your API key in Project Settings > AI."
@@ -175,7 +190,10 @@ class ChatManager:
             return "[Error] AI provider is not available. Check your API key and connection."
 
         self.history.append(ChatMessage("user", user_message))
-        messages = self._build_messages()
+        messages = self._build_messages(
+            include_context=include_context,
+            context_snapshot=context_snapshot,
+        )
 
         try:
             if self._supports_tools():
@@ -241,7 +259,10 @@ class ChatManager:
         self._save_to_active_session()
         return content
 
-    def send_message_stream(self, user_message: str):
+    def send_message_stream(self, user_message: str,
+                            include_context: bool = True,
+                            context_snapshot: Optional[str] = None,
+                            cancel_event: Optional[threading.Event] = None):
         """Send a message and stream the response via callbacks.
         Returns the full response when complete."""
         if not self.provider:
@@ -256,15 +277,22 @@ class ChatManager:
             return err
 
         self._prompt_index += 1
-        self.action_tracker.begin_prompt(self._prompt_index)
+        prompt_idx = self._prompt_index
+        self.action_tracker.begin_prompt(prompt_idx)
 
-        self.history.append(ChatMessage("user", user_message))
-        messages = self._build_messages()
+        self.history.append(ChatMessage("user", user_message, prompt_index=prompt_idx))
+        messages = self._build_messages(
+            include_context=include_context,
+            context_snapshot=context_snapshot,
+        )
         tools = ENGINE_TOOLS if self._supports_tools() else None
 
-        result = self._stream_with_tool_loop(messages, tools)
-        self.action_tracker.end_prompt()
-        return result
+        try:
+            return self._stream_with_tool_loop(
+                messages, tools, prompt_index=prompt_idx, cancel_event=cancel_event
+            )
+        finally:
+            self.action_tracker.end_prompt()
 
     @property
     def current_prompt_index(self) -> int:
@@ -275,15 +303,60 @@ class ChatManager:
         """Revert all file changes from a specific prompt."""
         return self.action_tracker.revert(prompt_index)
 
-    def _stream_with_tool_loop(self, messages: List[Dict], tools: Optional[List[Dict]]) -> str:
+    def _call_chat_stream(self, messages: List[Dict], tools: Optional[List[Dict]],
+                          cancel_event: Optional[threading.Event]):
+        """Invoke provider.chat_stream, passing cancel_event only if supported."""
+        stream_kwargs: Dict[str, Any] = {"tools": tools}
+        try:
+            sig = inspect.signature(self.provider.chat_stream)
+            if "cancel_event" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                stream_kwargs["cancel_event"] = cancel_event
+        except (TypeError, ValueError):
+            pass
+        return self.provider.chat_stream(messages, **stream_kwargs)
+
+    @staticmethod
+    def _summarize_tool_step(fn_name: str, fn_args: Dict[str, Any], tool_result: str) -> str:
+        """Create a compact one-line summary of a tool call for cross-turn memory."""
+        target = (
+            fn_args.get("script_path")
+            or fn_args.get("entity_name")
+            or fn_args.get("scene_path")
+            or fn_args.get("topic")
+            or ""
+        )
+        status = "ok"
+        try:
+            parsed = json.loads(tool_result)
+            if isinstance(parsed, dict) and parsed.get("error"):
+                status = f"error: {parsed['error']}"
+        except Exception:
+            pass
+        return f"{fn_name}({target}) -> {status}" if target else f"{fn_name}() -> {status}"
+
+    def _stream_with_tool_loop(self, messages: List[Dict], tools: Optional[List[Dict]],
+                               prompt_index: int = -1,
+                               cancel_event: Optional[threading.Event] = None) -> str:
         """Stream response, handle tool calls if present, loop back."""
+        full_response: List[str] = []
+        tool_summaries: List[str] = []
+        modifying_tools = {"write_script", "edit_script", "create_entity",
+                           "add_component_to_entity", "modify_component"}
+
         for step in range(self.MAX_TOOL_STEPS):
+            if cancel_event and cancel_event.is_set():
+                break
+
             full_response = []
             tool_calls_json = None
 
             try:
-                for chunk in self.provider.chat_stream(messages, tools=tools):
-                    # Check for tool call marker from OpenRouter provider
+                for chunk in self._call_chat_stream(messages, tools, cancel_event):
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    # Check for tool call marker from providers
                     if _TOOL_CALL_MARKER in chunk:
                         marker_idx = chunk.index(_TOOL_CALL_MARKER)
                         text_before = chunk[:marker_idx]
@@ -309,9 +382,24 @@ class ChatManager:
 
             content = "".join(full_response)
 
+            if cancel_event and cancel_event.is_set():
+                if content:
+                    self.history.append(ChatMessage(
+                        "assistant", content, prompt_index=prompt_index,
+                        tool_summary="; ".join(tool_summaries),
+                    ))
+                    self._trim_history()
+                    self._save_to_active_session()
+                if self._on_complete:
+                    self._on_complete(content)
+                return content
+
             if not tool_calls_json:
                 # No tool calls — final response
-                self.history.append(ChatMessage("assistant", content))
+                self.history.append(ChatMessage(
+                    "assistant", content, prompt_index=prompt_index,
+                    tool_summary="; ".join(tool_summaries),
+                ))
                 self._trim_history()
                 self._save_to_active_session()
                 if self._on_complete:
@@ -324,6 +412,8 @@ class ChatManager:
             messages.append(assistant_msg)
 
             for tc in tool_calls_json:
+                if cancel_event and cancel_event.is_set():
+                    break
                 fn = tc.get("function", {})
                 fn_name = fn.get("name", "")
                 try:
@@ -338,9 +428,12 @@ class ChatManager:
 
                 # Notify UI about tool execution
                 if self._on_chunk:
-                    self._on_chunk(f"\n🔧 *Using tool: {fn_name}*\n")
+                    self._on_chunk(f"\n🔧 `Using tool: {fn_name}`\n")
 
                 tool_result = self.tool_executor.execute(fn_name, fn_args)
+                tool_summaries.append(self._summarize_tool_step(fn_name, fn_args, tool_result))
+                if fn_name in modifying_tools:
+                    self.context_builder.invalidate_cache()
 
                 if self._on_tool_result:
                     self._on_tool_result(fn_name, tool_result)
@@ -348,37 +441,50 @@ class ChatManager:
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc_id,
+                    "name": fn_name,
                     "content": tool_result,
                 })
 
-        # Max steps exhausted — return last content
+        # Max steps exhausted or cancelled during tool loop
         complete = "".join(full_response) if full_response else ""
-        self.history.append(ChatMessage("assistant", complete))
+        self.history.append(ChatMessage(
+            "assistant", complete, prompt_index=prompt_index,
+            tool_summary="; ".join(tool_summaries),
+        ))
         self._trim_history()
         self._save_to_active_session()
         if self._on_complete:
             self._on_complete(complete)
         return complete
 
-    def _build_messages(self) -> List[Dict[str, str]]:
-        """Build the message list with system prompt, context, and history."""
+    def _build_messages(self, include_context: bool = True,
+                        context_snapshot: Optional[str] = None) -> List[Dict[str, str]]:
+        """Build the message list with compact system prompt, context, and history."""
         messages = []
 
-        # System prompt with engine API reference
-        api_ref = get_engine_api_reference()
+        # Static system prompt + compact engine API reference first (prompt-cache friendly)
+        api_ref = get_compact_api_reference()
         system_content = _SYSTEM_PROMPT + "\n\n" + api_ref
 
-        # Add project context
-        project_context = self.context_builder.build_context()
-        if project_context:
-            system_content += "\n\n# User's Current Project Context\n" + project_context
+        # Append dynamic project context when enabled
+        if include_context:
+            project_context = (
+                context_snapshot
+                if context_snapshot is not None
+                else self.context_builder.build_context()
+            )
+            if project_context:
+                system_content += "\n\n# User's Current Project Context\n" + project_context
 
         messages.append({"role": "system", "content": system_content})
 
-        # Conversation history
+        # Conversation history (with compact tool memory on assistant turns)
         for msg in self.history[-self.max_history:]:
             if msg.role in ("user", "assistant"):
-                messages.append({"role": msg.role, "content": msg.content})
+                content = msg.content
+                if msg.role == "assistant" and msg.tool_summary:
+                    content = f"{content}\n\n[Tools used: {msg.tool_summary}]"
+                messages.append({"role": msg.role, "content": content})
 
         return messages
 

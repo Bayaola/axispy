@@ -3,24 +3,41 @@ from __future__ import annotations
 
 import os
 import json
+import time
 from typing import Any, Dict, List, Optional
 
 from core.logger import get_logger
 
 _logger = get_logger("ai.context")
 
+_IGNORED_DIRS = {"__pycache__", "venv", ".venv", "env", "node_modules", "build", "dist"}
+
 
 class ContextBuilder:
     """Collects project structure, scene info, and user scripts to provide
     rich context to the AI assistant."""
 
+    STRUCTURE_CACHE_TTL = 5.0  # seconds
+
     def __init__(self):
         self.project_path: str = ""
         self._scene_getter = None  # callable that returns current Scene
         self._selected_getter = None  # callable that returns selected entities
+        self._structure_cache: Optional[str] = None
+        self._structure_cache_time: float = 0.0
+        self._structure_cache_path: str = ""
 
     def set_project_path(self, path: str):
-        self.project_path = path or ""
+        new_path = path or ""
+        if new_path != self.project_path:
+            self.invalidate_cache()
+        self.project_path = new_path
+
+    def invalidate_cache(self):
+        """Invalidate cached project structure."""
+        self._structure_cache = None
+        self._structure_cache_time = 0.0
+        self._structure_cache_path = ""
 
     def set_scene_getter(self, getter):
         """Set a callable that returns the current Scene object."""
@@ -29,6 +46,10 @@ class ContextBuilder:
     def set_selected_entities_getter(self, getter):
         """Set a callable that returns the list of selected entities."""
         self._selected_getter = getter
+
+    def snapshot_context(self) -> str:
+        """Capture context on the caller's thread (e.g. Qt main thread) for safe background use."""
+        return self.build_context()
 
     def build_context(self) -> str:
         """Build a context string describing the user's project and current state."""
@@ -64,6 +85,14 @@ class ContextBuilder:
         if not self.project_path or not os.path.isdir(self.project_path):
             return ""
 
+        now = time.monotonic()
+        if (
+            self._structure_cache is not None
+            and self._structure_cache_path == self.project_path
+            and (now - self._structure_cache_time) < self.STRUCTURE_CACHE_TTL
+        ):
+            return self._structure_cache
+
         lines = []
         scenes = []
         scripts = []
@@ -71,8 +100,11 @@ class ContextBuilder:
         assets = []
 
         for root, dirs, files in os.walk(self.project_path):
-            # Skip hidden dirs and __pycache__
-            dirs[:] = [d for d in dirs if not d.startswith('.') and d != '__pycache__']
+            # Skip hidden dirs and non-project directories
+            dirs[:] = [
+                d for d in dirs
+                if not d.startswith('.') and d not in _IGNORED_DIRS
+            ]
             rel_root = os.path.relpath(root, self.project_path)
 
             for f in files:
@@ -99,7 +131,11 @@ class ContextBuilder:
         if assets:
             lines.append(f"**Assets:** {len(assets)} files (images, audio, etc.)")
 
-        return "\n".join(lines)
+        result = "\n".join(lines)
+        self._structure_cache = result
+        self._structure_cache_time = now
+        self._structure_cache_path = self.project_path
+        return result
 
     def _get_scene_context(self) -> str:
         if not self._scene_getter:

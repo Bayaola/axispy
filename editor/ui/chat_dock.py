@@ -96,15 +96,23 @@ def _markdown_to_html(text: str, is_dark: bool = True) -> str:
     
     # Escape HTML first
     text = html.escape(text)
+    # Protect inline `code` spans before bold/italic rules so snake_case inside code isn't touched
+    code_color = '#e6c07b' if is_dark else '#c7254e'
+    code_spans = []
+
+    def _save_code_span(m):
+        code_spans.append(
+            f'<code style="background:rgba(255,255,255,0.1);color:{code_color};padding:1px 4px;border-radius:3px;font-family:Consolas,monospace;">{m.group(1)}</code>'
+        )
+        return f"\x00CODE{len(code_spans) - 1}\x00"
+
+    text = re.sub(r'`([^`]+)`', _save_code_span, text)
     # Convert **bold** and __bold__
     text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
-    text = re.sub(r'__(.+?)__', r'<b>\1</b>', text)
-    # Convert *italic* and _italic_
+    text = re.sub(r'(?<!\w)__(.+?)__(?!\w)', r'<b>\1</b>', text)
+    # Convert *italic* and _italic_ (word-boundary guarded so snake_case stays intact)
     text = re.sub(r'\*(.+?)\*', r'<i>\1</i>', text)
-    text = re.sub(r'_(.+?)_', r'<i>\1</i>', text)
-    # Convert `code` spans
-    code_color = '#e6c07b' if is_dark else '#c7254e'
-    text = re.sub(r'`([^`]+)`', rf'<code style="background:rgba(255,255,255,0.1);color:{code_color};padding:1px 4px;border-radius:3px;font-family:Consolas,monospace;">\1</code>', text)
+    text = re.sub(r'(?<!\w)_(.+?)_(?!\w)', r'<i>\1</i>', text)
     # Convert [text](url) links
     text = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', r'<a href="\2">\1</a>', text)
     # Convert ### headings
@@ -115,6 +123,9 @@ def _markdown_to_html(text: str, is_dark: bool = True) -> str:
     text = re.sub(r'^\s*[-\*] (.+)$', r'• \1<br/>', text, flags=re.MULTILINE)
     # Preserve line breaks
     text = text.replace('\n', '<br/>')
+
+    for i, span_html in enumerate(code_spans):
+        text = text.replace(f"\x00CODE{i}\x00", span_html)
     
     # Restore tables (unescaped)
     for i, table_html in enumerate(table_html_list):
@@ -146,16 +157,25 @@ def _format_inline_markdown(text: str) -> str:
     import html
     # Escape HTML first
     text = html.escape(text)
+    code_spans = []
+
+    def _save_code_span(m):
+        code_spans.append(
+            f'<code style="background:rgba(255,255,255,0.15);color:#e6c07b;padding:1px 4px;border-radius:3px;font-family:Consolas,monospace;font-size:12px;">{m.group(1)}</code>'
+        )
+        return f"\x00CODE{len(code_spans) - 1}\x00"
+
+    text = re.sub(r'`([^`]+)`', _save_code_span, text)
     # Convert **bold** and __bold__
     text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
-    text = re.sub(r'__(.+?)__', r'<b>\1</b>', text)
+    text = re.sub(r'(?<!\w)__(.+?)__(?!\w)', r'<b>\1</b>', text)
     # Convert *italic* and _italic_
     text = re.sub(r'\*(.+?)\*', r'<i>\1</i>', text)
-    text = re.sub(r'_(.+?)_', r'<i>\1</i>', text)
-    # Convert `code` spans
-    text = re.sub(r'`([^`]+)`', r'<code style="background:rgba(255,255,255,0.15);color:#e6c07b;padding:1px 4px;border-radius:3px;font-family:Consolas,monospace;font-size:12px;">\1</code>', text)
+    text = re.sub(r'(?<!\w)_(.+?)_(?!\w)', r'<i>\1</i>', text)
     # Convert [text](url) links
     text = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', r'<a href="\2" style="color:#7ab3ef;text-decoration:underline;">\1</a>', text)
+    for i, span_html in enumerate(code_spans):
+        text = text.replace(f"\x00CODE{i}\x00", span_html)
     return text
 
 
@@ -463,6 +483,7 @@ class ChatMessageWidget(QFrame):
         self.content = content
         self.prompt_index = prompt_index
         self._revert_btn = None
+        self._stream_label: QLabel | None = None
 
         is_dark = QApplication.palette().color(QPalette.ColorRole.Window).lightness() < 128
 
@@ -707,9 +728,34 @@ class ChatMessageWidget(QFrame):
         anim.finished.connect(toast.deleteLater)
         anim.start()
 
-    def update_content(self, content: str):
-        """Replace content (used during streaming)."""
+    def update_streaming_text(self, content: str):
+        """Incrementally update a single streaming label without rebuilding widgets."""
         self.content = content
+        layout = self.layout()
+        is_dark = QApplication.palette().color(QPalette.ColorRole.Window).lightness() < 128
+        fg = "#e0e0e0" if is_dark else "#1a1a1a"
+
+        if self._stream_label is None:
+            # Clear placeholder "..." label once and create a single reusable streaming QLabel
+            while layout.count() > 1:
+                item = layout.takeAt(1)
+                widget = item.widget()
+                if widget and not isinstance(widget, DiffWidget):
+                    widget.deleteLater()
+            lbl = QLabel()
+            lbl.setWordWrap(True)
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
+            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            lbl.setStyleSheet(f"QLabel {{ color: {fg}; font-size: 13px; }}")
+            layout.addWidget(lbl)
+            self._stream_label = lbl
+
+        self._stream_label.setText(content)
+
+    def update_content(self, content: str):
+        """Replace content with full formatted markdown, tables, and highlighted code blocks."""
+        self.content = content
+        self._stream_label = None
         layout = self.layout()
 
         # Preserve DiffWidgets before clearing
@@ -753,6 +799,12 @@ class ChatDock(QDockWidget):
     """Dockable AI chat panel for the editor."""
 
     message_received = pyqtSignal(str)
+    _chunk_signal = pyqtSignal(str)
+    _complete_signal = pyqtSignal(str)
+    _error_signal = pyqtSignal(str)
+    _diff_signal = pyqtSignal(str, str, str)
+    _model_status_signal = pyqtSignal(bool, str)
+    _session_changed_signal = pyqtSignal()
 
     def __init__(self, chat_manager, parent=None):
         super().__init__("AI Assistant", parent)
@@ -761,12 +813,21 @@ class ChatDock(QDockWidget):
         self._streaming = False
         self._stream_widget: ChatMessageWidget | None = None
         self._stream_text = ""
+        self._chunk_lock = threading.Lock()
         self._pending_chunks: list[str] = []
+        self._cancel_event = threading.Event()
         self._chunk_timer = QTimer(self)
         self._chunk_timer.setInterval(50)
         self._chunk_timer.timeout.connect(self._flush_chunks)
         self._current_prompt_index = -1
         self._stream_had_actions = False
+
+        self._chunk_signal.connect(self._enqueue_chunk, Qt.ConnectionType.QueuedConnection)
+        self._complete_signal.connect(self._handle_stream_complete, Qt.ConnectionType.QueuedConnection)
+        self._error_signal.connect(self._handle_stream_error, Qt.ConnectionType.QueuedConnection)
+        self._diff_signal.connect(self._inject_diff_widget, Qt.ConnectionType.QueuedConnection)
+        self._model_status_signal.connect(self._apply_model_label, Qt.ConnectionType.QueuedConnection)
+        self._session_changed_signal.connect(self.refresh_sessions, Qt.ConnectionType.QueuedConnection)
 
         self._setup_ui()
 
@@ -907,6 +968,21 @@ class ChatDock(QDockWidget):
         bottom_row.addWidget(self._context_check)
         bottom_row.addStretch()
 
+        self._stop_btn = QPushButton("Stop")
+        self._stop_btn.setIcon(qta.icon("fa5s.stop", color="#ff6b6b"))
+        self._stop_btn.setFixedHeight(30)
+        self._stop_btn.setStyleSheet("""
+            QPushButton {
+                background: #5a2a2a; color: white;
+                border: none; border-radius: 4px; padding: 4px 12px;
+                font-weight: bold;
+            }
+            QPushButton:hover { background: #7a3a3a; }
+        """)
+        self._stop_btn.clicked.connect(self._on_stop)
+        self._stop_btn.hide()
+        bottom_row.addWidget(self._stop_btn)
+
         self._send_btn = QPushButton("Send")
         self._send_btn.setIcon(qta.icon("fa5s.paper-plane", color="#7ab3ef"))
         self._send_btn.setFixedHeight(30)
@@ -944,8 +1020,26 @@ class ChatDock(QDockWidget):
         return super().eventFilter(obj, event)
 
     def update_model_label(self):
-        if self.chat_manager.provider and self.chat_manager.provider.is_available():
-            self._model_label.setText(f"Model: {self.chat_manager.provider.model_name()}")
+        provider = self.chat_manager.provider
+        if not provider:
+            self._apply_model_label(False, "")
+            return
+        model_name = provider.model_name()
+        self._model_label.setText(f"Checking: {model_name}...")
+        self._model_label.setStyleSheet("color: #888; font-size: 11px;")
+
+        def _check():
+            try:
+                avail = bool(provider.is_available())
+            except Exception:
+                avail = False
+            self._model_status_signal.emit(avail, model_name)
+
+        threading.Thread(target=_check, daemon=True).start()
+
+    def _apply_model_label(self, available: bool, model_name: str):
+        if available and model_name:
+            self._model_label.setText(f"Model: {model_name}")
             self._model_label.setStyleSheet("color: #7ab3ef; font-size: 11px;")
         else:
             self._model_label.setText("No AI provider configured")
@@ -954,6 +1048,13 @@ class ChatDock(QDockWidget):
     # ------------------------------------------------------------------
     # Send / receive
     # ------------------------------------------------------------------
+
+    def _on_stop(self):
+        """Request cancellation of the active stream."""
+        if self._streaming:
+            self._cancel_event.set()
+            self._stop_btn.setEnabled(False)
+            self._send_btn.setText("● Stopping...")
 
     def _on_send(self):
         if self._streaming:
@@ -966,17 +1067,23 @@ class ChatDock(QDockWidget):
         self._input_edit.clear()
         self._add_message("user", text)
 
-        # Disable context if toggled off
-        original_context = self.chat_manager.context_builder
-        if not self._context_check.isChecked():
-            self.chat_manager.context_builder = type(original_context)()
+        include_context = self._context_check.isChecked()
+        context_snapshot = (
+            self.chat_manager.context_builder.snapshot_context()
+            if include_context
+            else ""
+        )
 
         # Start streaming in a background thread
         self._streaming = True
+        self._cancel_event.clear()
         self._send_btn.setEnabled(False)
         self._send_btn.setText("● Thinking...")
+        self._stop_btn.setEnabled(True)
+        self._stop_btn.show()
         self._stream_text = ""
-        self._pending_chunks = []
+        with self._chunk_lock:
+            self._pending_chunks = []
         self._stream_had_actions = False
 
         # Create placeholder assistant message with prompt index
@@ -987,35 +1094,48 @@ class ChatDock(QDockWidget):
             on_chunk=self._on_stream_chunk,
             on_complete=self._on_stream_complete,
             on_error=self._on_stream_error,
-            on_session_changed=self.refresh_sessions,
+            on_session_changed=self._session_changed_signal.emit,
             on_tool_result=self._on_tool_result,
         )
 
         def _run():
             try:
-                self.chat_manager.send_message_stream(text)
+                self.chat_manager.send_message_stream(
+                    text,
+                    include_context=include_context,
+                    context_snapshot=context_snapshot,
+                    cancel_event=self._cancel_event,
+                )
             except Exception as e:
-                self._pending_chunks.append(f"\n[Error] {e}")
+                self._error_signal.emit(f"\n[Error] {e}")
 
         thread = threading.Thread(target=_run, daemon=True)
         thread.start()
         self._chunk_timer.start()
 
-        # Restore context builder
-        if not self._context_check.isChecked():
-            self.chat_manager.context_builder = original_context
-
     def _on_stream_chunk(self, chunk: str):
-        """Called from background thread — append to pending list."""
-        self._pending_chunks.append(chunk)
+        """Called from background thread — forward via queued signal."""
+        self._chunk_signal.emit(chunk)
+
+    def _enqueue_chunk(self, chunk: str):
+        with self._chunk_lock:
+            self._pending_chunks.append(chunk)
 
     def _on_stream_complete(self, full_text: str):
         """Called from background thread when streaming is done."""
-        self._pending_chunks.append(None)  # Sentinel
+        self._complete_signal.emit(full_text)
 
     def _on_stream_error(self, error: str):
-        self._pending_chunks.append(error)
-        self._pending_chunks.append(None)
+        self._error_signal.emit(error)
+
+    def _handle_stream_complete(self, full_text: str):
+        self._flush_chunks()
+        self._finish_streaming()
+
+    def _handle_stream_error(self, error: str):
+        self._flush_chunks()
+        self._stream_text += error
+        self._finish_streaming()
 
     def _on_tool_result(self, tool_name: str, result: str):
         """Called when a tool execution completes — show diff for script edits."""
@@ -1037,49 +1157,44 @@ class ChatDock(QDockWidget):
             old_text = diff.get("old_text", "")
             new_text = diff.get("new_text", "")
             path = data.get("path", "")
+            self._diff_signal.emit(path, old_text, new_text)
 
-            # Store diff data and schedule widget creation on main thread
-            self._pending_diff = (path, old_text, new_text)
-            QTimer.singleShot(0, self._inject_diff_widget)
-
-    def _inject_diff_widget(self):
+    def _inject_diff_widget(self, path: str, old_text: str, new_text: str):
         """Create and inject a DiffWidget into the current stream widget (main thread)."""
-        diff_data = getattr(self, '_pending_diff', None)
-        if diff_data and self._stream_widget:
-            path, old_text, new_text = diff_data
+        if self._stream_widget:
             self._stream_widget.inject_diff_widget(path, old_text, new_text)
             self._scroll_to_bottom()
-        self._pending_diff = None
 
     def _flush_chunks(self):
-        """Called by QTimer on the main thread — apply pending chunks to UI."""
-        if not self._pending_chunks:
-            return
+        """Called by QTimer on the main thread — apply pending chunks incrementally."""
+        with self._chunk_lock:
+            if not self._pending_chunks:
+                return
+            chunks = self._pending_chunks
+            self._pending_chunks = []
 
-        chunks = list(self._pending_chunks)
-        self._pending_chunks.clear()
-        done = False
-
-        for chunk in chunks:
-            if chunk is None:
-                done = True
-                break
-            self._stream_text += chunk
+        self._stream_text += "".join(chunks)
 
         if self._stream_widget:
-            self._stream_widget.update_content(self._stream_text)
+            self._stream_widget.update_streaming_text(self._stream_text)
 
         self._scroll_to_bottom()
 
-        if done:
-            self._chunk_timer.stop()
-            self._streaming = False
-            self._send_btn.setEnabled(True)
-            self._send_btn.setText("Send")
-            # Show revert button if this prompt had file-modifying actions
-            if self._stream_had_actions and self._stream_widget:
+    def _finish_streaming(self):
+        """Finalize streaming UI and render full markdown/code blocks once."""
+        self._chunk_timer.stop()
+        if self._stream_widget:
+            final_text = self._stream_text or ("*(Cancelled)*" if self._cancel_event.is_set() else "")
+            self._stream_widget.update_content(final_text)
+            if self._stream_had_actions:
                 self._stream_widget.show_revert_button()
-            self._stream_widget = None
+        self._streaming = False
+        self._send_btn.setEnabled(True)
+        self._send_btn.setText("Send")
+        self._stop_btn.hide()
+        self._stop_btn.setEnabled(True)
+        self._stream_widget = None
+        self._scroll_to_bottom()
 
     # ------------------------------------------------------------------
     # Message display
@@ -1136,15 +1251,20 @@ class ChatDock(QDockWidget):
                     w.mark_reverted()
                     break
 
-        # Reload scene if any scene files were reverted
+        # Reload scene or open scripts if reverted
         scene_reload_cb = self.chat_manager.tool_executor._scene_reload_callback
-        if scene_reload_cb:
-            for path, status in results.items():
-                if status == "restored" and path.lower().endswith((".scn", ".scene")):
-                    try:
-                        scene_reload_cb(path)
-                    except Exception:
-                        pass
+        script_reload_cb = self.chat_manager.tool_executor._script_modified_callback
+        for path, status in results.items():
+            if status == "restored" and scene_reload_cb and path.lower().endswith((".scn", ".scene")):
+                try:
+                    scene_reload_cb(path)
+                except Exception:
+                    pass
+            elif status == "restored" and script_reload_cb and path.lower().endswith(".py"):
+                try:
+                    script_reload_cb(path)
+                except Exception:
+                    pass
 
         # Show confirmation toast on the reverted message widget
         for i in range(self._messages_layout.count()):
@@ -1234,9 +1354,15 @@ class ChatDock(QDockWidget):
         
         has_messages = False
         # Load from history
+        tracker = self.chat_manager.action_tracker
         for msg in self.chat_manager.history:
             if msg.role in ("user", "assistant"):
-                self._add_message(msg.role, msg.content)
+                p_idx = getattr(msg, "prompt_index", -1)
+                w = self._add_message(msg.role, msg.content, prompt_index=p_idx)
+                if msg.role == "assistant" and p_idx >= 0 and tracker.has_actions(p_idx):
+                    w.show_revert_button()
+                    if tracker.is_reverted(p_idx):
+                        w.mark_reverted()
                 has_messages = True
 
         if has_messages:

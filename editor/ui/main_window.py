@@ -1,6 +1,6 @@
 from PyQt6.QtWidgets import QMainWindow, QToolBar, QFileDialog, QMessageBox, QTabWidget, QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QDockWidget, QScrollArea, QFrame, QWidget, QSizePolicy
 from PyQt6.QtGui import QAction, QKeySequence, QIcon, QPixmap, QPainter, QColor, QFont
-from PyQt6.QtCore import Qt, QRect, QTimer
+from PyQt6.QtCore import Qt, QRect, QTimer, QObject, pyqtSignal, QThread
 import qtawesome as qta
 from editor.ui.engine_settings import theme_icon_color
 import os
@@ -38,6 +38,28 @@ from core.components import Transform, TilemapComponent
 
 
 
+class _AISceneBridge(QObject):
+    """Thread-safe bridge for AI tool scene reloads, script reloads, and live scene mutations."""
+    reload_requested = pyqtSignal(str)
+    mutate_requested = pyqtSignal(str, dict, object)
+    script_modified = pyqtSignal(str)
+
+    def __init__(self, main_window: "MainWindow"):
+        super().__init__(main_window)
+        self._main_window = main_window
+        self.reload_requested.connect(main_window._reload_scene_from_ai, Qt.ConnectionType.QueuedConnection)
+        self.mutate_requested.connect(main_window._apply_ai_scene_mutation, Qt.ConnectionType.BlockingQueuedConnection)
+        self.script_modified.connect(main_window._on_ai_script_modified, Qt.ConnectionType.QueuedConnection)
+
+    def mutate(self, op: str, payload: dict) -> dict:
+        result_box: dict = {}
+        if QThread.currentThread() == self.thread():
+            self._main_window._apply_ai_scene_mutation(op, payload, result_box)
+        else:
+            self.mutate_requested.emit(op, payload, result_box)
+        return result_box.get("result", {"error": "Scene mutation failed."})
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -50,6 +72,7 @@ class MainWindow(QMainWindow):
         self.plugin_manager = PluginManager()
         self.plugin_manager.load_all_plugins()
         self._logger = get_logger("editor")
+        self._ai_scene_bridge = _AISceneBridge(self)
 
         # Initialize core scene
         self.scene = Scene()
@@ -388,6 +411,8 @@ class MainWindow(QMainWindow):
         
     
     def open_script(self, path):
+        if path and not os.path.isabs(path) and self.project_path:
+            path = os.path.join(self.project_path, path)
         self.script_editor.open_file(path)
         self.central_tabs.setCurrentWidget(self.script_editor)
 
@@ -664,6 +689,7 @@ class MainWindow(QMainWindow):
         """Create and set the AI provider from project config."""
         # First: ensure sessions are loaded (before any callbacks are set)
         if self.project_path:
+            self.script_editor.project_path = self.project_path
             self.chat_manager.set_project_path(self.project_path)
             # Wire context and tool executor
             self.chat_manager.context_builder.set_project_path(self.project_path)
@@ -720,7 +746,9 @@ class MainWindow(QMainWindow):
         self.chat_manager.tool_executor.set_selected_entities_getter(
             lambda: self.inspector_dock.current_entities if hasattr(self.inspector_dock, 'current_entities') else []
         )
-        self.chat_manager.tool_executor.set_scene_reload_callback(self._reload_scene_from_ai)
+        self.chat_manager.tool_executor.set_scene_reload_callback(self._ai_scene_bridge.reload_requested.emit)
+        self.chat_manager.tool_executor.set_scene_mutator(self._ai_scene_bridge.mutate)
+        self.chat_manager.tool_executor.set_script_modified_callback(self._ai_scene_bridge.script_modified.emit)
 
         self.chat_dock.update_model_label()
 
@@ -761,6 +789,136 @@ class MainWindow(QMainWindow):
             else:
                 print(f"Failed to auto-load scene: {e}")
             return False
+
+    def _apply_ai_scene_mutation(self, op: str, payload: dict, result_box: dict):
+        """Apply an AI entity/component mutation directly to the live in-memory Scene on the GUI thread."""
+        try:
+            if not self.scene or not self.scene.world:
+                result_box["result"] = {"error": "No scene loaded."}
+                return
+
+            world = self.scene.world
+
+            if op == "create_entity":
+                entity_name = payload.get("entity_name", "")
+                if not entity_name:
+                    result_box["result"] = {"error": "Entity name is required."}
+                    return
+                if world.get_entity_by_name(entity_name):
+                    result_box["result"] = {"error": f"Entity '{entity_name}' already exists."}
+                    return
+
+                parent = None
+                parent_name = payload.get("parent_name")
+                if parent_name:
+                    parent = world.get_entity_by_name(parent_name)
+                    if not parent:
+                        result_box["result"] = {"error": f"Parent entity '{parent_name}' not found."}
+                        return
+
+                entity = world.create_entity(entity_name)
+                entity.layer = payload.get("layer", "Default") or "Default"
+                for g in payload.get("groups") or []:
+                    entity.add_group(g)
+                for t in payload.get("tags") or []:
+                    entity.add_tag(t)
+                if parent is not None:
+                    parent.add_child(entity)
+
+                comps = dict(payload.get("components") or {})
+                SceneSerializer._deserialize_entity_components(entity, comps, ensure_transform=True)
+                self.hierarchy_dock.refresh()
+                self.viewport.mark_dirty()
+                result_box["result"] = {
+                    "success": True,
+                    "entity_name": entity.name,
+                    "id": entity.id,
+                    "message": f"Entity '{entity.name}' created in live scene.",
+                }
+                return
+
+            if op == "add_component":
+                entity_name = payload.get("entity_name", "")
+                comp_name = payload.get("component_name", "")
+                comp_data = dict(payload.get("component_data") or {})
+                entity = world.get_entity_by_name(entity_name)
+                if not entity:
+                    result_box["result"] = {"error": f"Entity '{entity_name}' not found."}
+                    return
+                SceneSerializer._deserialize_entity_components(
+                    entity, {comp_name: comp_data}, ensure_transform=False
+                )
+                self.hierarchy_dock.refresh()
+                if entity in self.inspector_dock.current_entities:
+                    self.inspector_dock.set_entities(list(self.inspector_dock.current_entities))
+                elif not self.inspector_dock.current_entities:
+                    self.inspector_dock.set_entities([entity])
+                self.viewport.mark_dirty()
+                result_box["result"] = {
+                    "success": True,
+                    "message": f"Component '{comp_name}' added to '{entity_name}'.",
+                }
+                return
+
+            if op == "modify_component":
+                entity_name = payload.get("entity_name", "")
+                comp_name = payload.get("component_name", "")
+                updates = dict(payload.get("property_updates") or {})
+                entity = world.get_entity_by_name(entity_name)
+                if not entity:
+                    result_box["result"] = {"error": f"Entity '{entity_name}' not found."}
+                    return
+                target_comp = None
+                for comp_type, comp in entity.components.items():
+                    if comp_type.__name__ == comp_name:
+                        target_comp = comp
+                        break
+                if target_comp is None:
+                    result_box["result"] = {"error": f"Component '{comp_name}' not found on '{entity_name}'."}
+                    return
+                from core.vector import Vector2
+                for key, value in updates.items():
+                    current_val = getattr(target_comp, key, None)
+                    if isinstance(current_val, tuple) and isinstance(value, list):
+                        value = tuple(value)
+                    elif isinstance(current_val, Vector2):
+                        if isinstance(value, (list, tuple)) and len(value) >= 2:
+                            value = Vector2(value[0], value[1])
+                        elif isinstance(value, dict):
+                            value = Vector2(value.get("x", current_val.x), value.get("y", current_val.y))
+                    setattr(target_comp, key, value)
+                if entity in self.inspector_dock.current_entities:
+                    self.inspector_dock.set_entities(list(self.inspector_dock.current_entities))
+                    self.inspector_dock.refresh_values()
+                elif not self.inspector_dock.current_entities:
+                    self.inspector_dock.set_entities([entity])
+                self.viewport.mark_dirty()
+                result_box["result"] = {
+                    "success": True,
+                    "message": f"Component '{comp_name}' on '{entity_name}' modified.",
+                }
+                return
+
+            result_box["result"] = {"error": f"Unknown scene mutation: {op}"}
+        except Exception as e:
+            result_box["result"] = {"error": f"Failed to mutate scene: {e}"}
+
+    def _on_ai_script_modified(self, file_path: str):
+        """Reload open script tab when AI writes, edits, or reverts a script."""
+        if hasattr(self, "script_editor") and self.script_editor:
+            self.script_editor.reload_file_if_open(file_path)
+        # Invalidate cached script mtimes in current scene so next run picks up edits
+        if self.scene and self.scene.world:
+            norm_mod = os.path.normcase(os.path.abspath(file_path))
+            from core.components import ScriptComponent
+            for entity in self.scene.world.entities:
+                sc = entity.get_component(ScriptComponent)
+                if sc and getattr(sc, "script_path", None):
+                    sc_path = sc.script_path
+                    if not os.path.isabs(sc_path) and self.project_path:
+                        sc_path = os.path.join(self.project_path, sc_path)
+                    if os.path.normcase(os.path.abspath(sc_path)) == norm_mod:
+                        sc._loaded_mtime = 0
 
     def _reload_scene_from_ai(self, file_path: str):
         """Reload scene after AI tool has edited the scene file."""
