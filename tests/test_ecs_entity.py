@@ -361,3 +361,206 @@ class TestTransformDoubleBuffering:
 
         mid = world.get_interpolated_transform(mover, 0.5)
         assert mid[0] == pytest.approx(45.0)
+
+
+class TestLazyTransformPropagation:
+    """Verify lazy Transform propagation matches eager math without redundant walks."""
+
+    @staticmethod
+    def _eager_reference_step(state, op, arg):
+        import math
+        cx, cy, rot, sx, sy = state["c"]
+        gx, gy, grot, gsx, gsy = state["g"]
+        px, py, prot, psx, psy = state["p"]
+
+        def apply_to_desc(dx, dy, d_rot, srx, sry, piv_x, piv_y, x, y, r, lsx, lsy):
+            vx = (x - piv_x) * srx
+            vy = (y - piv_y) * sry
+            if d_rot != 0:
+                rad = math.radians(d_rot)
+                ca, sa = math.cos(rad), math.sin(rad)
+                vx, vy = vx * ca - vy * sa, vx * sa + vy * ca
+            nx = piv_x + dx + vx
+            ny = piv_y + dy + vy
+            nr = (r + d_rot) % 360 if d_rot != 0 else r
+            nsx = lsx * srx if srx != 1.0 else lsx
+            nsy = lsy * sry if sry != 1.0 else lsy
+            return nx, ny, nr, nsx, nsy
+
+        if op == "x":
+            dx, dy, ox = arg - px, 0.0, px
+            px = arg
+            dx_rot, srx, sry, piv_x, piv_y = 0.0, 1.0, 1.0, ox, py
+        elif op == "y":
+            dx, dy, oy = 0.0, arg - py, py
+            py = arg
+            dx_rot, srx, sry, piv_x, piv_y = 0.0, 1.0, 1.0, px, oy
+        elif op == "rot":
+            dx, dy = 0.0, 0.0
+            dx_rot = arg - prot
+            prot = arg % 360
+            srx, sry, piv_x, piv_y = 1.0, 1.0, px, py
+        elif op == "sx":
+            dx, dy, dx_rot = 0.0, 0.0, 0.0
+            srx = arg / psx if psx != 0 else 1.0
+            sry = 1.0
+            psx = arg
+            piv_x, piv_y = px, py
+        elif op == "sy":
+            dx, dy, dx_rot = 0.0, 0.0, 0.0
+            srx = 1.0
+            sry = arg / psy if psy != 0 else 1.0
+            psy = arg
+            piv_x, piv_y = px, py
+        elif op == "translate":
+            dx, dy = arg
+            piv_x, piv_y = px, py
+            px += dx
+            py += dy
+            dx_rot, srx, sry = 0.0, 1.0, 1.0
+        state["p"] = (px, py, prot, psx, psy)
+        ocx, ocy = cx, cy
+        cx, cy, rot, sx, sy = apply_to_desc(
+            dx, dy, dx_rot, srx, sry, piv_x, piv_y, cx, cy, rot, sx, sy
+        )
+        state["c"] = (cx, cy, rot, sx, sy)
+        gx, gy, grot, gsx, gsy = apply_to_desc(
+            cx - ocx, cy - ocy, dx_rot, srx, sry, ocx, ocy, gx, gy, grot, gsx, gsy
+        )
+        state["g"] = (gx, gy, grot, gsx, gsy)
+
+    def test_lazy_deferral_and_exact_equivalence_through_hierarchy(self, world, monkeypatch):
+        import math
+        from core.components import Transform
+
+        Transform._pending_count = 0
+        parent = world.create_entity("Parent")
+        child = world.create_entity("Child")
+        grand = world.create_entity("Grand")
+        sibling = world.create_entity("Sibling")
+        sibling_child = world.create_entity("SiblingChild")
+
+        pt = parent.add_component(Transform(10.0, -5.0, rotation=15.0, scale_x=1.5, scale_y=2.0))
+        ct = child.add_component(Transform(25.0, 10.0, rotation=30.0, scale_x=0.5, scale_y=1.2))
+        gt = grand.add_component(Transform(40.0, -12.0, rotation=270.0, scale_x=2.0, scale_y=0.75))
+        st = sibling.add_component(Transform(-5.0, 14.0, rotation=45.0, scale_x=1.0, scale_y=1.0))
+        sct = sibling_child.add_component(Transform(-15.0, 20.0, rotation=10.0, scale_x=1.0, scale_y=1.0))
+
+        parent.add_child(child)
+        parent.add_child(sibling)
+        child.add_child(grand)
+        sibling.add_child(sibling_child)
+
+        flush_calls = []
+        orig_flush = Transform._flush_children
+
+        def tracked_flush(tr_self):
+            flush_calls.append(tr_self.entity.name if tr_self.entity else None)
+            return orig_flush(tr_self)
+
+        monkeypatch.setattr(Transform, "_flush_children", tracked_flush)
+
+        # Reference eager state
+        ref = {
+            "p": (10.0, -5.0, 15.0, 1.5, 2.0),
+            "c": (25.0, 10.0, 30.0, 0.5, 1.2),
+            "g": (40.0, -12.0, 270.0, 2.0, 0.75),
+        }
+        ops = [
+            ("x", 35.0),
+            ("y", 42.0),
+            ("rot", 105.0),
+            ("sx", 3.0),
+            ("sy", 1.0),
+            ("translate", (-12.5, 7.25)),
+            ("rot", 220.0),
+            ("sx", 1.25),
+            ("y", -8.0),
+        ]
+        # Mutate parent many times — zero child flushes should occur yet
+        for op, arg in ops:
+            self._eager_reference_step(ref, op, arg)
+            if op == "x":
+                pt.x = arg
+            elif op == "y":
+                pt.y = arg
+            elif op == "rot":
+                pt.rotation = arg
+            elif op == "sx":
+                pt.scale_x = arg
+            elif op == "sy":
+                pt.scale_y = arg
+            elif op == "translate":
+                pt.translate(*arg)
+
+        # Even reading parent itself does not flush children
+        assert pt.x == pytest.approx(ref["p"][0])
+        assert pt.y == pytest.approx(ref["p"][1])
+        assert flush_calls == []
+        assert Transform._pending_count == 1
+
+        # Reading grandchild flushes Parent -> Child -> Grand, but NOT SiblingChild
+        assert gt.x == pytest.approx(ref["g"][0], abs=1e-6)
+        assert gt.y == pytest.approx(ref["g"][1], abs=1e-6)
+        assert gt.rotation == pytest.approx(ref["g"][2], abs=1e-6)
+        assert gt.scale_x == pytest.approx(ref["g"][3], abs=1e-6)
+        assert gt.scale_y == pytest.approx(ref["g"][4], abs=1e-6)
+
+        assert ct.x == pytest.approx(ref["c"][0], abs=1e-6)
+        assert ct.y == pytest.approx(ref["c"][1], abs=1e-6)
+        assert ct.rotation == pytest.approx(ref["c"][2], abs=1e-6)
+        assert ct.scale_x == pytest.approx(ref["c"][3], abs=1e-6)
+        assert ct.scale_y == pytest.approx(ref["c"][4], abs=1e-6)
+
+        assert flush_calls == ["Parent", "Child"]
+        # Sibling received Parent's flush and queued pending for SiblingChild
+        assert Transform._pending_count == 1
+        _ = sct.x
+        assert Transform._pending_count == 0
+
+    def test_interleaved_parent_child_mutation_and_reparenting(self, world):
+        from core.components import Transform
+
+        Transform._pending_count = 0
+        p = world.create_entity("P")
+        c = world.create_entity("C")
+        g = world.create_entity("G")
+        late = world.create_entity("Late")
+
+        pt = p.add_component(Transform(0.0, 0.0))
+        ct = c.add_component(Transform(10.0, 0.0))
+        gt = g.add_component(Transform(20.0, 0.0))
+        lt = late.add_component(Transform(5.0, 5.0))
+
+        p.add_child(c)
+        c.add_child(g)
+
+        # Rotate parent 90 deg -> child should move to (0, 10), grand to (0, 20)
+        pt.rotation = 90.0
+        # Mutate child before anyone reads grand -> must preserve P-then-C order!
+        ct.x += 5.0  # C moves from (0, 10) to (5, 10); G moves from (0, 20) to (5, 20)
+
+        assert ct.x == pytest.approx(5.0, abs=1e-6)
+        assert ct.y == pytest.approx(10.0, abs=1e-6)
+        assert gt.x == pytest.approx(5.0, abs=1e-6)
+        assert gt.y == pytest.approx(20.0, abs=1e-6)
+
+        # Pending move before add_child must NOT affect newly added child
+        pt.x = 100.0
+        p.add_child(late)
+        assert lt.x == pytest.approx(5.0, abs=1e-6)
+        assert ct.x == pytest.approx(105.0, abs=1e-6)
+
+        # Pending move before remove_child MUST flush to outgoing child, then detach
+        pt.y = 50.0
+        p.remove_child(late)
+        assert lt.y == pytest.approx(55.0, abs=1e-6)
+        pt.y = 500.0
+        assert lt.y == pytest.approx(55.0, abs=1e-6)
+
+        p.destroy()
+        c.destroy()
+        g.destroy()
+        late.destroy()
+        assert Transform._pending_count == 0
+

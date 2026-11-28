@@ -24,21 +24,21 @@ from core.vector import Vector2
 from core.resources import ResourceManager
 from core.scene_transition import SceneTransition
 from core.logger import get_logger
+from core.gpu_renderer import GPURenderer
 
 # Check if running in editor mode
 EDITOR_MODE = os.environ.get("AXISPY_EDITOR_MODE") == "1"
 
 _player_logger = get_logger("player")
 
-# In production builds, we don't want console output to interfere
-if not EDITOR_MODE:
-    # Suppress logger output in production
+
+def _configure_runtime_logging():
+    """Configure logger verbosity when running the standalone player."""
     import core.logger
-    core.logger.set_min_level(core.logger.LogLevels.ERROR)
-else:
-    # In editor mode, enable all logging levels
-    import core.logger
-    core.logger.set_min_level(core.logger.LogLevels.DEBUG)
+    if EDITOR_MODE:
+        core.logger.set_min_level(core.logger.LogLevels.DEBUG)
+    else:
+        core.logger.set_min_level(core.logger.LogLevels.ERROR)
 
 def editor_print(*args, **kwargs):
     """Print function that only outputs when running in editor mode."""
@@ -48,9 +48,11 @@ def editor_print(*args, **kwargs):
 class RuntimePlayer:
     """Encapsulates the runtime game loop, systems, and scene management."""
 
-    def __init__(self, scene_path: str | None = None, web_mode: bool = False):
+    def __init__(self, scene_path: str | None = None, web_mode: bool = False, gpu_acceleration: bool | None = None):
         self.scene_path = scene_path
         self.web_mode = web_mode
+        self.gpu_acceleration = gpu_acceleration
+        self.gpu_renderer: GPURenderer | None = None
         self.project_dir = ""
         self.project_config: dict = {}
 
@@ -158,6 +160,8 @@ class RuntimePlayer:
                 self.stretch_mode = str(stretch_cfg.get("mode", "fit")).lower()
                 self.stretch_aspect = str(stretch_cfg.get("aspect", "keep")).lower()
                 self.stretch_scale = str(stretch_cfg.get("scale", "fractional")).lower()
+                if self.gpu_acceleration is None and "gpu_acceleration" in display:
+                    self.gpu_acceleration = bool(display.get("gpu_acceleration"))
                 game_name = config.get("game_name")
                 if game_name:
                     self.window_title = str(game_name)
@@ -194,17 +198,56 @@ class RuntimePlayer:
         audio_buffer = 4096
         pygame.mixer.pre_init(44100, -16, 2, audio_buffer)
 
+    def _should_use_gpu(self) -> bool:
+        if self.web_mode or not GPURenderer.is_available():
+            return False
+        if self.gpu_acceleration is not None:
+            return bool(self.gpu_acceleration)
+        if os.environ.get("SDL_VIDEODRIVER", "").lower() == "dummy":
+            return False
+        return True
+
+    def _display_size(self) -> tuple[int, int]:
+        if self.gpu_renderer is not None and self.screen is None:
+            return self.gpu_renderer.window_size
+        if self.screen is not None:
+            return self.screen.get_size()
+        return (self.window_width, self.window_height)
+
     def _init_display(self):
         pygame.init()
+        icon_surface = None
+        if self.game_icon_path and os.path.exists(self.game_icon_path):
+            try:
+                icon_surface = pygame.image.load(self.game_icon_path)
+            except Exception as e:
+                _player_logger.warning("Failed to load game icon", path=self.game_icon_path, error=str(e))
+
+        if self._should_use_gpu():
+            try:
+                self.gpu_renderer = GPURenderer.create(
+                    width=self.window_width,
+                    height=self.window_height,
+                    title=self.window_title,
+                    resizable=self.window_resizable,
+                    fullscreen=self.window_fullscreen,
+                    smooth=True,
+                    icon_surface=icon_surface,
+                )
+                return
+            except Exception as e:
+                _player_logger.warning("GPU renderer initialization failed, falling back to software", error=str(e))
+                self.gpu_renderer = None
+
         self.flags = 0
         if self.window_resizable:
             self.flags |= pygame.RESIZABLE
         if self.window_fullscreen:
             self.flags |= pygame.FULLSCREEN
         self.screen = pygame.display.set_mode((self.window_width, self.window_height), self.flags)
-        if self.game_icon_path and os.path.exists(self.game_icon_path):
+        if icon_surface is not None:
             try:
-                pygame.display.set_icon(pygame.image.load(self.game_icon_path))
+                pygame.display.set_icon(icon_surface)
             except Exception as e:
                 _player_logger.warning("Failed to set game icon", path=self.game_icon_path, error=str(e))
         pygame.display.set_caption(self.window_title)
@@ -222,9 +265,14 @@ class RuntimePlayer:
         self.event_dispatch_system = EventDispatchSystem()
 
         self.use_virtual_surface = self.stretch_mode != "disabled"
-        self.render_surface = pygame.Surface((self.design_width, self.design_height)) if self.use_virtual_surface else self.screen
+        if self.gpu_renderer is not None:
+            surf_w, surf_h = (self.design_width, self.design_height) if self.use_virtual_surface else self._display_size()
+            self.render_surface = pygame.Surface((max(1, surf_w), max(1, surf_h)))
+        else:
+            self.render_surface = pygame.Surface((self.design_width, self.design_height)) if self.use_virtual_surface else self.screen
         self.render_system = RenderSystem(self.render_surface)
         self.render_system.design_size = (self.design_width, self.design_height)
+        self.render_system.set_gpu_renderer(self.gpu_renderer)
         if self.web_mode:
             self.render_system.smooth_present = False
         self.lighting_system = LightingSystem(self.render_surface, self.project_config)
@@ -375,7 +423,7 @@ class RuntimePlayer:
     # ------------------------------------------------------------------
 
     def update_presentation_rect(self):
-        screen_w, screen_h = self.screen.get_size()
+        screen_w, screen_h = self._display_size()
         if not self.use_virtual_surface:
             self.presentation_rect = pygame.Rect(0, 0, screen_w, screen_h)
             return
@@ -435,6 +483,21 @@ class RuntimePlayer:
         return self.render_system.screen_to_world(mapped[0], mapped[1], entities=self.scene.world.entities)
 
     def present_frame(self):
+        if self.gpu_renderer is not None:
+            if self.use_virtual_surface:
+                dst = self.presentation_rect
+            else:
+                w, h = self._display_size()
+                dst = pygame.Rect(0, 0, w, h)
+            if dst.width <= 0 or dst.height <= 0:
+                return
+            self.gpu_renderer.present_surface(
+                self.render_surface,
+                dst,
+                clear_color=(0, 0, 0, 255),
+                smooth=self.render_system.smooth_present,
+            )
+            return
         if not self.use_virtual_surface:
             return
         if self.presentation_rect.width <= 0 or self.presentation_rect.height <= 0:
@@ -709,7 +772,8 @@ class RuntimePlayer:
         clock = pygame.time.Clock()
         last_tick_ms = pygame.time.get_ticks()
 
-        self.presentation_rect = pygame.Rect(0, 0, self.screen.get_width(), self.screen.get_height())
+        disp_w, disp_h = self._display_size()
+        self.presentation_rect = pygame.Rect(0, 0, disp_w, disp_h)
         self.update_presentation_rect()
         Input.set_mouse_mapper(self.window_to_render)
         self.scene.world.sync_interpolation_state()
@@ -750,9 +814,25 @@ class RuntimePlayer:
                 if event.type == pygame.QUIT:
                     self.running = False
                 elif event.type == pygame.VIDEORESIZE and self.window_resizable:
-                    self.screen = pygame.display.set_mode((event.w, event.h), self.flags)
+                    if self.gpu_renderer is None:
+                        self.screen = pygame.display.set_mode((event.w, event.h), self.flags)
+                        if not self.use_virtual_surface:
+                            self.render_system.surface = self.screen
+                    elif not self.use_virtual_surface:
+                        rw, rh = self._display_size()
+                        self.render_surface = pygame.Surface((rw, rh))
+                        self.render_system.surface = self.render_surface
+                        self.lighting_system.surface = self.render_surface
+                    self.update_presentation_rect()
+                elif event.type in (
+                    getattr(pygame, "WINDOWSIZECHANGED", -1),
+                    getattr(pygame, "WINDOWRESIZED", -1),
+                ) and self.gpu_renderer is not None and self.window_resizable:
                     if not self.use_virtual_surface:
-                        self.render_system.surface = self.screen
+                        rw, rh = self._display_size()
+                        self.render_surface = pygame.Surface((rw, rh))
+                        self.render_system.surface = self.render_surface
+                        self.lighting_system.surface = self.render_surface
                     self.update_presentation_rect()
 
             requested_scene_name = getattr(self.scene.world, "_requested_scene_name", "")
@@ -802,17 +882,22 @@ class RuntimePlayer:
             DebugOverlay.update(frame_dt, self.scene.world)
             DebugOverlay.draw(self.render_system.surface)
             self.present_frame()
-            pygame.display.flip()
+            if self.gpu_renderer is None:
+                pygame.display.flip()
             if self.web_mode:
                 await asyncio.sleep(0)
             
         self._teardown_scene()
+        if self.gpu_renderer is not None:
+            self.gpu_renderer.close()
+            self.gpu_renderer = None
         pygame.quit()
         if not self.web_mode:
             sys.exit()
 
 
 async def _run(scene_path=None, web_mode: bool = False):
+    _configure_runtime_logging()
     player = RuntimePlayer(scene_path, web_mode)
     await player.run()
 

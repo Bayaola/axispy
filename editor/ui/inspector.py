@@ -31,59 +31,19 @@ from core.resources import ResourceManager
 import os
 import qtawesome as qta
 from editor.ui.engine_settings import theme_icon_color
-
-class UndoableDoubleSpinBox(QDoubleSpinBox):
-    focused = pyqtSignal()
-    
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-    
-    def focusInEvent(self, event):
-        self.focused.emit()
-        super().focusInEvent(event)
-    
-    def wheelEvent(self, event):
-        if not self.hasFocus():
-            event.ignore()
-            return
-        super().wheelEvent(event)
-    
-    def keyPressEvent(self, event):
-        super().keyPressEvent(event)
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            self.clearFocus()
-
-class UndoableLineEdit(QLineEdit):
-    focused = pyqtSignal()
-    
-    def focusInEvent(self, event):
-        self.focused.emit()
-        super().focusInEvent(event)
-
-class NoScrollSpinBox(QSpinBox):
-    """QSpinBox that ignores wheel events when not focused"""
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-    
-    def wheelEvent(self, event):
-        if not self.hasFocus():
-            event.ignore()
-            return
-        super().wheelEvent(event)
-
-class NoScrollComboBox(QComboBox):
-    """QComboBox that ignores wheel events when not focused"""
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-    
-    def wheelEvent(self, event):
-        if not self.hasFocus():
-            event.ignore()
-            return
-        super().wheelEvent(event)
+from editor.ui.component_editor import (
+    BoolField,
+    ColorField,
+    ComboField,
+    ComponentEditor,
+    FloatField,
+    IntField,
+    NoScrollComboBox,
+    NoScrollSpinBox,
+    TextField,
+    UndoableDoubleSpinBox,
+    UndoableLineEdit,
+)
 
 class AnimationClipEditorDialog(QDialog):
     def __init__(self, project_dir, default_mode="spritesheet", default_clip_name="", parent=None):
@@ -2531,960 +2491,98 @@ class {class_name}:
         
         self._add_component_section("SoundComponent", SoundComponent, len(sounds), group)
 
+    def _build_schema_ui(self, title, comp_type, components, fields):
+        if not isinstance(components, list):
+            components = [components]
+        editor = ComponentEditor(components, comp_type, owner_widget=self)
+        group = editor.build(fields)
+        self._add_component_section(title, comp_type, len(components), group)
+        return editor
+
     def add_websocket_ui(self, websockets_list):
-        if not isinstance(websockets_list, list):
-            websockets_list = [websockets_list]
-
-        group = QWidget()
-        form = QFormLayout(group)
-
-        # Mode combo
-        modes = ["client", "server"]
-        mode_vals = [ws.mode for ws in websockets_list]
-        mode_combo = QComboBox()
-        mode_combo.addItems(modes)
-
-        first_mode = mode_vals[0]
-        mixed_mode = any(m != first_mode for m in mode_vals)
-        if not mixed_mode:
-            mode_combo.setCurrentText(first_mode)
-        else:
-            mode_combo.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_mode_change(text):
-            mode_combo.setStyleSheet("")
-            old_vals = [ws.mode for ws in websockets_list]
-            for ws in websockets_list:
-                ws.mode = text
-            mw = mode_combo.window()
-            if hasattr(mw, 'undo_manager'):
-                cmd = PropertyChangeCommand([ws.entity for ws in websockets_list], WebSocketComponent, "mode", old_vals, text)
-                mw.undo_manager.push(cmd)
-        mode_combo.currentTextChanged.connect(on_mode_change)
-        form.addRow("Mode", mode_combo)
-
-        # Host
-        host_vals = [ws.host for ws in websockets_list]
-        host_edit = UndoableLineEdit()
-        first_host = host_vals[0]
-        mixed_host = any(h != first_host for h in host_vals)
-        host_edit.setText(first_host)
-        if mixed_host:
-            host_edit.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        old_hosts = []
-        def on_host_focus():
-            nonlocal old_hosts
-            old_hosts = [ws.host for ws in websockets_list]
-        host_edit.focused.connect(on_host_focus)
-
-        def on_host_edit():
-            host_edit.setStyleSheet("")
-            new_host = host_edit.text()
-            for ws in websockets_list:
-                ws.host = new_host
-            mw = host_edit.window()
-            if hasattr(mw, 'undo_manager') and old_hosts:
-                cmd = PropertyChangeCommand([ws.entity for ws in websockets_list], WebSocketComponent, "host", old_hosts, new_host)
-                mw.undo_manager.push(cmd)
-        host_edit.editingFinished.connect(on_host_edit)
-        form.addRow("Host", host_edit)
-
-        # Port
-        port_vals = [ws.port for ws in websockets_list]
-        port_spin = QSpinBox()
-        port_spin.setRange(1, 65535)
-        first_port = port_vals[0]
-        mixed_port = any(p != first_port for p in port_vals)
-        port_spin.setValue(first_port)
-        if mixed_port:
-            port_spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_port_change(val):
-            port_spin.setStyleSheet("")
-            old_vals = [ws.port for ws in websockets_list]
-            for ws in websockets_list:
-                ws.port = val
-            mw = port_spin.window()
-            if hasattr(mw, 'undo_manager'):
-                cmd = PropertyChangeCommand([ws.entity for ws in websockets_list], WebSocketComponent, "port", old_vals, val)
-                mw.undo_manager.push(cmd)
-        port_spin.valueChanged.connect(on_port_change)
-        form.addRow("Port", port_spin)
-
-        # URL (for client mode)
-        url_vals = [ws.url for ws in websockets_list]
-        url_edit = UndoableLineEdit()
-        first_url = url_vals[0]
-        mixed_url = any(u != first_url for u in url_vals)
-        url_edit.setText(first_url)
-        url_edit.setPlaceholderText("ws://host:port (optional, overrides host/port)")
-        if mixed_url:
-            url_edit.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        old_urls = []
-        def on_url_focus():
-            nonlocal old_urls
-            old_urls = [ws.url for ws in websockets_list]
-        url_edit.focused.connect(on_url_focus)
-
-        def on_url_edit():
-            url_edit.setStyleSheet("")
-            new_url = url_edit.text()
-            for ws in websockets_list:
-                ws.url = new_url
-            mw = url_edit.window()
-            if hasattr(mw, 'undo_manager') and old_urls:
-                cmd = PropertyChangeCommand([ws.entity for ws in websockets_list], WebSocketComponent, "url", old_urls, new_url)
-                mw.undo_manager.push(cmd)
-        url_edit.editingFinished.connect(on_url_edit)
-        form.addRow("URL", url_edit)
-
-        # Autostart checkbox
-        autostart_vals = [ws.autostart for ws in websockets_list]
-        autostart_chk = QCheckBox()
-        first_auto = autostart_vals[0]
-        mixed_auto = any(a != first_auto for a in autostart_vals)
-        if mixed_auto:
-            autostart_chk.setTristate(True)
-            autostart_chk.setCheckState(Qt.CheckState.PartiallyChecked)
-        else:
-            autostart_chk.setChecked(first_auto)
-
-        def on_autostart_change(state):
-            is_checked = (state == Qt.CheckState.Checked.value or state == 2)
-            autostart_chk.setTristate(False)
-            old_vals = [ws.autostart for ws in websockets_list]
-            for ws in websockets_list:
-                ws.autostart = is_checked
-            mw = autostart_chk.window()
-            if hasattr(mw, 'undo_manager'):
-                cmd = PropertyChangeCommand([ws.entity for ws in websockets_list], WebSocketComponent, "autostart", old_vals, is_checked)
-                mw.undo_manager.push(cmd)
-        autostart_chk.stateChanged.connect(on_autostart_change)
-        form.addRow("Autostart", autostart_chk)
-
-        # Max Queue Size
-        queue_vals = [ws.max_queue_size for ws in websockets_list]
-        queue_spin = QSpinBox()
-        queue_spin.setRange(1, 100000)
-        first_queue = queue_vals[0]
-        mixed_queue = any(q != first_queue for q in queue_vals)
-        queue_spin.setValue(first_queue)
-        if mixed_queue:
-            queue_spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_queue_change(val):
-            queue_spin.setStyleSheet("")
-            old_vals = [ws.max_queue_size for ws in websockets_list]
-            for ws in websockets_list:
-                ws.max_queue_size = val
-            mw = queue_spin.window()
-            if hasattr(mw, 'undo_manager'):
-                cmd = PropertyChangeCommand([ws.entity for ws in websockets_list], WebSocketComponent, "max_queue_size", old_vals, val)
-                mw.undo_manager.push(cmd)
-        queue_spin.valueChanged.connect(on_queue_change)
-        form.addRow("Max Queue Size", queue_spin)
-
-        self._add_component_section("WebSocketComponent", WebSocketComponent, len(websockets_list), group)
+        self._build_schema_ui("WebSocketComponent", WebSocketComponent, websockets_list, (
+            ComboField("mode", "Mode", ["client", "server"]),
+            TextField("host", "Host"),
+            IntField("port", "Port", 1, 65535),
+            TextField("url", "URL", placeholder="ws://host:port (optional, overrides host/port)"),
+            BoolField("autostart", "Autostart"),
+            IntField("max_queue_size", "Max Queue Size", 1, 100000),
+        ))
 
     def add_http_client_ui(self, clients):
-        if not isinstance(clients, list):
-            clients = [clients]
-
-        group = QWidget()
-        form = QFormLayout(group)
-
-        # Base URL
-        url_vals = [c.base_url for c in clients]
-        url_edit = UndoableLineEdit()
-        first_url = url_vals[0]
-        url_edit.setText(first_url)
-        url_edit.setPlaceholderText("https://api.example.com")
-        if any(u != first_url for u in url_vals):
-            url_edit.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        old_urls = []
-        def on_url_focus():
-            nonlocal old_urls
-            old_urls = [c.base_url for c in clients]
-        url_edit.focused.connect(on_url_focus)
-
-        def on_url_edit():
-            url_edit.setStyleSheet("")
-            new_url = url_edit.text()
-            for c in clients:
-                c.base_url = new_url
-            mw = url_edit.window()
-            if hasattr(mw, 'undo_manager') and old_urls:
-                cmd = PropertyChangeCommand([c.entity for c in clients], HTTPClientComponent, "base_url", old_urls, new_url)
-                mw.undo_manager.push(cmd)
-        url_edit.editingFinished.connect(on_url_edit)
-        form.addRow("Base URL", url_edit)
-
-        # Timeout
-        timeout_vals = [c.timeout for c in clients]
-        timeout_spin = UndoableDoubleSpinBox()
-        timeout_spin.setRange(1.0, 300.0)
-        timeout_spin.setSingleStep(1.0)
-        timeout_spin.setDecimals(1)
-        first_timeout = timeout_vals[0]
-        timeout_spin.setValue(first_timeout)
-        if any(abs(t - first_timeout) > 0.01 for t in timeout_vals):
-            timeout_spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_timeout_change(val):
-            timeout_spin.setStyleSheet("")
-            for c in clients:
-                c.timeout = val
-        timeout_spin.valueChanged.connect(on_timeout_change)
-        form.addRow("Timeout (s)", timeout_spin)
-
-        # Max Concurrent
-        conc_vals = [c.max_concurrent for c in clients]
-        conc_spin = QSpinBox()
-        conc_spin.setRange(1, 32)
-        first_conc = conc_vals[0]
-        conc_spin.setValue(first_conc)
-        if any(v != first_conc for v in conc_vals):
-            conc_spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_conc_change(val):
-            conc_spin.setStyleSheet("")
-            for c in clients:
-                c.max_concurrent = val
-        conc_spin.valueChanged.connect(on_conc_change)
-        form.addRow("Max Concurrent", conc_spin)
-
-        self._add_component_section("HTTPClientComponent", HTTPClientComponent, len(clients), group)
+        self._build_schema_ui("HTTPClientComponent", HTTPClientComponent, clients, (
+            TextField("base_url", "Base URL", placeholder="https://api.example.com"),
+            FloatField("timeout", "Timeout (s)", 1.0, 300.0, 1.0, decimals=1, tolerance=0.01),
+            IntField("max_concurrent", "Max Concurrent", 1, 32),
+        ))
 
     def add_http_request_ui(self, requests_list):
-        if not isinstance(requests_list, list):
-            requests_list = [requests_list]
-
-        group = QWidget()
-        form = QFormLayout(group)
-
-        # URL
-        url_vals = [r.url for r in requests_list]
-        url_edit = UndoableLineEdit()
-        first_url = url_vals[0]
-        url_edit.setText(first_url)
-        url_edit.setPlaceholderText("https://api.example.com/endpoint")
-        if any(u != first_url for u in url_vals):
-            url_edit.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        old_urls = []
-        def on_url_focus():
-            nonlocal old_urls
-            old_urls = [r.url for r in requests_list]
-        url_edit.focused.connect(on_url_focus)
-
-        def on_url_edit():
-            url_edit.setStyleSheet("")
-            new_url = url_edit.text()
-            for r in requests_list:
-                r.url = new_url
-            mw = url_edit.window()
-            if hasattr(mw, 'undo_manager') and old_urls:
-                cmd = PropertyChangeCommand([r.entity for r in requests_list], HTTPRequestComponent, "url", old_urls, new_url)
-                mw.undo_manager.push(cmd)
-        url_edit.editingFinished.connect(on_url_edit)
-        form.addRow("URL", url_edit)
-
-        # Method combo
-        methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
-        method_vals = [r.method for r in requests_list]
-        method_combo = QComboBox()
-        method_combo.addItems(methods)
-        first_method = method_vals[0]
-        if any(m != first_method for m in method_vals):
-            method_combo.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-        else:
-            method_combo.setCurrentText(first_method)
-
-        def on_method_change(text):
-            method_combo.setStyleSheet("")
-            old_vals = [r.method for r in requests_list]
-            for r in requests_list:
-                r.method = text
-            mw = method_combo.window()
-            if hasattr(mw, 'undo_manager'):
-                cmd = PropertyChangeCommand([r.entity for r in requests_list], HTTPRequestComponent, "method", old_vals, text)
-                mw.undo_manager.push(cmd)
-        method_combo.currentTextChanged.connect(on_method_change)
-        form.addRow("Method", method_combo)
-
-        # Request Body
-        body_vals = [r.request_body for r in requests_list]
-        body_edit = UndoableLineEdit()
-        first_body = body_vals[0]
-        body_edit.setText(first_body)
-        body_edit.setPlaceholderText('{"key": "value"}')
-        if any(b != first_body for b in body_vals):
-            body_edit.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        old_bodies = []
-        def on_body_focus():
-            nonlocal old_bodies
-            old_bodies = [r.request_body for r in requests_list]
-        body_edit.focused.connect(on_body_focus)
-
-        def on_body_edit():
-            body_edit.setStyleSheet("")
-            new_body = body_edit.text()
-            for r in requests_list:
-                r.request_body = new_body
-            mw = body_edit.window()
-            if hasattr(mw, 'undo_manager') and old_bodies:
-                cmd = PropertyChangeCommand([r.entity for r in requests_list], HTTPRequestComponent, "request_body", old_bodies, new_body)
-                mw.undo_manager.push(cmd)
-        body_edit.editingFinished.connect(on_body_edit)
-        form.addRow("Request Body", body_edit)
-
-        # Content Type
-        ct_vals = [r.content_type for r in requests_list]
-        ct_edit = UndoableLineEdit()
-        first_ct = ct_vals[0]
-        ct_edit.setText(first_ct)
-        if any(c != first_ct for c in ct_vals):
-            ct_edit.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        old_cts = []
-        def on_ct_focus():
-            nonlocal old_cts
-            old_cts = [r.content_type for r in requests_list]
-        ct_edit.focused.connect(on_ct_focus)
-
-        def on_ct_edit():
-            ct_edit.setStyleSheet("")
-            new_ct = ct_edit.text()
-            for r in requests_list:
-                r.content_type = new_ct
-            mw = ct_edit.window()
-            if hasattr(mw, 'undo_manager') and old_cts:
-                cmd = PropertyChangeCommand([r.entity for r in requests_list], HTTPRequestComponent, "content_type", old_cts, new_ct)
-                mw.undo_manager.push(cmd)
-        ct_edit.editingFinished.connect(on_ct_edit)
-        form.addRow("Content Type", ct_edit)
-
-        # Timeout
-        timeout_vals = [r.timeout for r in requests_list]
-        timeout_spin = UndoableDoubleSpinBox()
-        timeout_spin.setRange(1.0, 300.0)
-        timeout_spin.setSingleStep(1.0)
-        timeout_spin.setDecimals(1)
-        first_timeout = timeout_vals[0]
-        timeout_spin.setValue(first_timeout)
-        if any(abs(t - first_timeout) > 0.01 for t in timeout_vals):
-            timeout_spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_timeout_change(val):
-            timeout_spin.setStyleSheet("")
-            for r in requests_list:
-                r.timeout = val
-        timeout_spin.valueChanged.connect(on_timeout_change)
-        form.addRow("Timeout (s)", timeout_spin)
-
-        # Send on Start checkbox
-        sos_vals = [r.send_on_start for r in requests_list]
-        sos_chk = QCheckBox()
-        first_sos = sos_vals[0]
-        mixed_sos = any(s != first_sos for s in sos_vals)
-        if mixed_sos:
-            sos_chk.setTristate(True)
-            sos_chk.setCheckState(Qt.CheckState.PartiallyChecked)
-        else:
-            sos_chk.setChecked(first_sos)
-
-        def on_sos_change(state):
-            is_checked = (state == Qt.CheckState.Checked.value or state == 2)
-            sos_chk.setTristate(False)
-            old_vals = [r.send_on_start for r in requests_list]
-            for r in requests_list:
-                r.send_on_start = is_checked
-            mw = sos_chk.window()
-            if hasattr(mw, 'undo_manager'):
-                cmd = PropertyChangeCommand([r.entity for r in requests_list], HTTPRequestComponent, "send_on_start", old_vals, is_checked)
-                mw.undo_manager.push(cmd)
-        sos_chk.stateChanged.connect(on_sos_change)
-        form.addRow("Send on Start", sos_chk)
-
-        self._add_component_section("HTTPRequestComponent", HTTPRequestComponent, len(requests_list), group)
+        self._build_schema_ui("HTTPRequestComponent", HTTPRequestComponent, requests_list, (
+            TextField("url", "URL", placeholder="https://api.example.com/endpoint"),
+            ComboField("method", "Method", ["GET", "POST", "PUT", "DELETE", "PATCH"]),
+            TextField("request_body", "Request Body", placeholder='{"key": "value"}'),
+            TextField("content_type", "Content Type"),
+            FloatField("timeout", "Timeout (s)", 1.0, 300.0, 1.0, decimals=1, tolerance=0.01),
+            BoolField("send_on_start", "Send on Start"),
+        ))
 
     def add_webview_ui(self, webviews):
-        if not isinstance(webviews, list):
-            webviews = [webviews]
-
-        group = QWidget()
-        form = QFormLayout(group)
-
-        # URL
-        url_vals = [wv.url for wv in webviews]
-        url_edit = UndoableLineEdit()
-        first_url = url_vals[0]
-        url_edit.setText(first_url)
-        url_edit.setPlaceholderText("https://example.com")
-        if any(u != first_url for u in url_vals):
-            url_edit.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        old_urls = []
-        def on_url_focus():
-            nonlocal old_urls
-            old_urls = [wv.url for wv in webviews]
-        url_edit.focused.connect(on_url_focus)
-
-        def on_url_edit():
-            url_edit.setStyleSheet("")
-            new_url = url_edit.text()
-            for wv in webviews:
-                wv.url = new_url
-            mw = url_edit.window()
-            if hasattr(mw, 'undo_manager') and old_urls:
-                cmd = PropertyChangeCommand([wv.entity for wv in webviews], WebviewComponent, "url", old_urls, new_url)
-                mw.undo_manager.push(cmd)
-        url_edit.editingFinished.connect(on_url_edit)
-        form.addRow("URL", url_edit)
-
-        # Title
-        title_vals = [wv.title for wv in webviews]
-        title_edit = UndoableLineEdit()
-        first_title = title_vals[0]
-        title_edit.setText(first_title)
-        if any(t != first_title for t in title_vals):
-            title_edit.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        old_titles = []
-        def on_title_focus():
-            nonlocal old_titles
-            old_titles = [wv.title for wv in webviews]
-        title_edit.focused.connect(on_title_focus)
-
-        def on_title_edit():
-            title_edit.setStyleSheet("")
-            new_title = title_edit.text()
-            for wv in webviews:
-                wv.title = new_title
-            mw = title_edit.window()
-            if hasattr(mw, 'undo_manager') and old_titles:
-                cmd = PropertyChangeCommand([wv.entity for wv in webviews], WebviewComponent, "title", old_titles, new_title)
-                mw.undo_manager.push(cmd)
-        title_edit.editingFinished.connect(on_title_edit)
-        form.addRow("Title", title_edit)
-
-        # Width
-        width_vals = [wv.width for wv in webviews]
-        width_spin = QSpinBox()
-        width_spin.setRange(100, 4096)
-        first_w = width_vals[0]
-        width_spin.setValue(first_w)
-        if any(w != first_w for w in width_vals):
-            width_spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_width_change(val):
-            width_spin.setStyleSheet("")
-            for wv in webviews:
-                wv.width = val
-        width_spin.valueChanged.connect(on_width_change)
-        form.addRow("Width", width_spin)
-
-        # Height
-        height_vals = [wv.height for wv in webviews]
-        height_spin = QSpinBox()
-        height_spin.setRange(100, 4096)
-        first_h = height_vals[0]
-        height_spin.setValue(first_h)
-        if any(h != first_h for h in height_vals):
-            height_spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_height_change(val):
-            height_spin.setStyleSheet("")
-            for wv in webviews:
-                wv.height = val
-        height_spin.valueChanged.connect(on_height_change)
-        form.addRow("Height", height_spin)
-
-        # Checkboxes
-        def create_checkbox(attr, label):
-            vals = [getattr(wv, attr) for wv in webviews]
-            chk = QCheckBox()
-            first_val = vals[0]
-            mixed = any(v != first_val for v in vals)
-            if mixed:
-                chk.setTristate(True)
-                chk.setCheckState(Qt.CheckState.PartiallyChecked)
-            else:
-                chk.setChecked(first_val)
-
-            def on_chk_change(state):
-                is_checked = (state == Qt.CheckState.Checked.value or state == 2)
-                chk.setTristate(False)
-                old_vals = [getattr(wv, attr) for wv in webviews]
-                for wv in webviews:
-                    setattr(wv, attr, is_checked)
-                mw = chk.window()
-                if hasattr(mw, 'undo_manager'):
-                    cmd = PropertyChangeCommand([wv.entity for wv in webviews], WebviewComponent, attr, old_vals, is_checked)
-                    mw.undo_manager.push(cmd)
-            chk.stateChanged.connect(on_chk_change)
-            form.addRow(label, chk)
-
-        create_checkbox("resizable", "Resizable")
-        create_checkbox("frameless", "Frameless")
-        create_checkbox("autoopen", "Auto Open")
-
-        self._add_component_section("WebviewComponent", WebviewComponent, len(webviews), group)
+        self._build_schema_ui("WebviewComponent", WebviewComponent, webviews, (
+            TextField("url", "URL", placeholder="https://example.com"),
+            TextField("title", "Title"),
+            IntField("width", "Width", 100, 4096),
+            IntField("height", "Height", 100, 4096),
+            BoolField("resizable", "Resizable"),
+            BoolField("frameless", "Frameless"),
+            BoolField("autoopen", "Auto Open"),
+        ))
 
     def add_webrtc_ui(self, rtc_list):
-        if not isinstance(rtc_list, list):
-            rtc_list = [rtc_list]
-
-        group = QWidget()
-        form = QFormLayout(group)
-
-        # ICE Servers
-        ice_vals = [r.ice_servers for r in rtc_list]
-        ice_edit = UndoableLineEdit()
-        first_ice = ice_vals[0]
-        ice_edit.setText(first_ice)
-        ice_edit.setPlaceholderText("stun:stun.l.google.com:19302")
-        if any(v != first_ice for v in ice_vals):
-            ice_edit.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        old_ices = []
-        def on_ice_focus():
-            nonlocal old_ices
-            old_ices = [r.ice_servers for r in rtc_list]
-        ice_edit.focused.connect(on_ice_focus)
-
-        def on_ice_edit():
-            ice_edit.setStyleSheet("")
-            new_val = ice_edit.text()
-            for r in rtc_list:
-                r.ice_servers = new_val
-            mw = ice_edit.window()
-            if hasattr(mw, 'undo_manager') and old_ices:
-                cmd = PropertyChangeCommand([r.entity for r in rtc_list], WebRTCComponent, "ice_servers", old_ices, new_val)
-                mw.undo_manager.push(cmd)
-        ice_edit.editingFinished.connect(on_ice_edit)
-        form.addRow("ICE Servers", ice_edit)
-
-        # Data Channel Label
-        label_vals = [r.data_channel_label for r in rtc_list]
-        label_edit = UndoableLineEdit()
-        first_label = label_vals[0]
-        label_edit.setText(first_label)
-        if any(v != first_label for v in label_vals):
-            label_edit.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        old_labels = []
-        def on_label_focus():
-            nonlocal old_labels
-            old_labels = [r.data_channel_label for r in rtc_list]
-        label_edit.focused.connect(on_label_focus)
-
-        def on_label_edit():
-            label_edit.setStyleSheet("")
-            new_val = label_edit.text()
-            for r in rtc_list:
-                r.data_channel_label = new_val
-            mw = label_edit.window()
-            if hasattr(mw, 'undo_manager') and old_labels:
-                cmd = PropertyChangeCommand([r.entity for r in rtc_list], WebRTCComponent, "data_channel_label", old_labels, new_val)
-                mw.undo_manager.push(cmd)
-        label_edit.editingFinished.connect(on_label_edit)
-        form.addRow("Channel Label", label_edit)
-
-        # Max Retransmits
-        retrans_vals = [r.max_retransmits for r in rtc_list]
-        retrans_spin = QSpinBox()
-        retrans_spin.setRange(-1, 65535)
-        retrans_spin.setSpecialValueText("Unlimited (-1)")
-        first_retrans = retrans_vals[0]
-        retrans_spin.setValue(first_retrans)
-        if any(v != first_retrans for v in retrans_vals):
-            retrans_spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_retrans_change(val):
-            retrans_spin.setStyleSheet("")
-            old_vals = [r.max_retransmits for r in rtc_list]
-            for r in rtc_list:
-                r.max_retransmits = val
-            mw = retrans_spin.window()
-            if hasattr(mw, 'undo_manager'):
-                cmd = PropertyChangeCommand([r.entity for r in rtc_list], WebRTCComponent, "max_retransmits", old_vals, val)
-                mw.undo_manager.push(cmd)
-        retrans_spin.valueChanged.connect(on_retrans_change)
-        form.addRow("Max Retransmits", retrans_spin)
-
-        # Max Queue Size
-        queue_vals = [r.max_queue_size for r in rtc_list]
-        queue_spin = QSpinBox()
-        queue_spin.setRange(1, 100000)
-        first_queue = queue_vals[0]
-        queue_spin.setValue(first_queue)
-        if any(v != first_queue for v in queue_vals):
-            queue_spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_queue_change(val):
-            queue_spin.setStyleSheet("")
-            old_vals = [r.max_queue_size for r in rtc_list]
-            for r in rtc_list:
-                r.max_queue_size = val
-            mw = queue_spin.window()
-            if hasattr(mw, 'undo_manager'):
-                cmd = PropertyChangeCommand([r.entity for r in rtc_list], WebRTCComponent, "max_queue_size", old_vals, val)
-                mw.undo_manager.push(cmd)
-        queue_spin.valueChanged.connect(on_queue_change)
-        form.addRow("Max Queue Size", queue_spin)
-
-        # Checkboxes
-        def create_checkbox(attr, label):
-            vals = [getattr(r, attr) for r in rtc_list]
-            chk = QCheckBox()
-            first_val = vals[0]
-            mixed = any(v != first_val for v in vals)
-            if mixed:
-                chk.setTristate(True)
-                chk.setCheckState(Qt.CheckState.PartiallyChecked)
-            else:
-                chk.setChecked(first_val)
-
-            def on_chk_change(state):
-                is_checked = (state == Qt.CheckState.Checked.value or state == 2)
-                chk.setTristate(False)
-                old_vals = [getattr(r, attr) for r in rtc_list]
-                for r in rtc_list:
-                    setattr(r, attr, is_checked)
-                mw = chk.window()
-                if hasattr(mw, 'undo_manager'):
-                    cmd = PropertyChangeCommand([r.entity for r in rtc_list], WebRTCComponent, attr, old_vals, is_checked)
-                    mw.undo_manager.push(cmd)
-            chk.stateChanged.connect(on_chk_change)
-            form.addRow(label, chk)
-
-        create_checkbox("ordered", "Ordered")
-        create_checkbox("autostart", "Autostart")
-
-        self._add_component_section("WebRTCComponent", WebRTCComponent, len(rtc_list), group)
+        self._build_schema_ui("WebRTCComponent", WebRTCComponent, rtc_list, (
+            TextField("ice_servers", "ICE Servers", placeholder="stun:stun.l.google.com:19302"),
+            TextField("data_channel_label", "Channel Label"),
+            IntField("max_retransmits", "Max Retransmits", -1, 65535, special_value_text="Unlimited (-1)"),
+            IntField("max_queue_size", "Max Queue Size", 1, 100000),
+            BoolField("ordered", "Ordered"),
+            BoolField("autostart", "Autostart"),
+        ))
 
     def add_multiplayer_ui(self, mp_list):
-        if not isinstance(mp_list, list):
-            mp_list = [mp_list]
-
-        group = QWidget()
-        form = QFormLayout(group)
-
-        # Player Name
-        name_vals = [m.player_name for m in mp_list]
-        name_edit = UndoableLineEdit()
-        first_name = name_vals[0]
-        name_edit.setText(first_name)
-        name_edit.setPlaceholderText("Player")
-        if any(v != first_name for v in name_vals):
-            name_edit.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        old_names = []
-        def on_name_focus():
-            nonlocal old_names
-            old_names = [m.player_name for m in mp_list]
-        name_edit.focused.connect(on_name_focus)
-
-        def on_name_edit():
-            name_edit.setStyleSheet("")
-            new_val = name_edit.text()
-            for m in mp_list:
-                m.player_name = new_val
-            mw = name_edit.window()
-            if hasattr(mw, 'undo_manager') and old_names:
-                cmd = PropertyChangeCommand([m.entity for m in mp_list], MultiplayerComponent, "player_name", old_names, new_val)
-                mw.undo_manager.push(cmd)
-        name_edit.editingFinished.connect(on_name_edit)
-        form.addRow("Player Name", name_edit)
-
-        # Max Players
-        max_vals = [m.max_players for m in mp_list]
-        max_spin = QSpinBox()
-        max_spin.setRange(2, 64)
-        first_max = max_vals[0]
-        max_spin.setValue(first_max)
-        if any(v != first_max for v in max_vals):
-            max_spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_max_change(val):
-            max_spin.setStyleSheet("")
-            for m in mp_list:
-                m.max_players = val
-        max_spin.valueChanged.connect(on_max_change)
-        form.addRow("Max Players", max_spin)
-
-        # Sync Rate
-        sync_vals = [m.sync_rate for m in mp_list]
-        sync_spin = UndoableDoubleSpinBox()
-        sync_spin.setRange(1.0, 120.0)
-        sync_spin.setSingleStep(1.0)
-        sync_spin.setDecimals(1)
-        first_sync = sync_vals[0]
-        sync_spin.setValue(first_sync)
-        if any(abs(v - first_sync) > 0.01 for v in sync_vals):
-            sync_spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_sync_change(val):
-            sync_spin.setStyleSheet("")
-            for m in mp_list:
-                m.sync_rate = val
-        sync_spin.valueChanged.connect(on_sync_change)
-        form.addRow("Sync Rate (Hz)", sync_spin)
-
-        # Port
-        port_vals = [m.port for m in mp_list]
-        port_spin = QSpinBox()
-        port_spin.setRange(1, 65535)
-        first_port = port_vals[0]
-        port_spin.setValue(first_port)
-        if any(v != first_port for v in port_vals):
-            port_spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_port_change(val):
-            port_spin.setStyleSheet("")
-            for m in mp_list:
-                m.port = val
-        port_spin.valueChanged.connect(on_port_change)
-        form.addRow("Port", port_spin)
-
-        self._add_component_section("MultiplayerComponent", MultiplayerComponent, len(mp_list), group)
+        self._build_schema_ui("MultiplayerComponent", MultiplayerComponent, mp_list, (
+            TextField("player_name", "Player Name", placeholder="Player"),
+            IntField("max_players", "Max Players", 2, 64),
+            FloatField("sync_rate", "Sync Rate (Hz)", 1.0, 120.0, 1.0, decimals=1, tolerance=0.01),
+            IntField("port", "Port", 1, 65535),
+        ))
 
     def add_network_identity_ui(self, nid_list):
-        if not isinstance(nid_list, list):
-            nid_list = [nid_list]
-
-        group = QWidget()
-        form = QFormLayout(group)
-
-        # Network ID
-        id_vals = [n.network_id for n in nid_list]
-        id_edit = UndoableLineEdit()
-        first_id = id_vals[0]
-        id_edit.setText(first_id)
-        id_edit.setPlaceholderText("Auto-assigned at runtime")
-        if any(v != first_id for v in id_vals):
-            id_edit.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        old_ids = []
-        def on_id_focus():
-            nonlocal old_ids
-            old_ids = [n.network_id for n in nid_list]
-        id_edit.focused.connect(on_id_focus)
-
-        def on_id_edit():
-            id_edit.setStyleSheet("")
-            new_val = id_edit.text()
-            for n in nid_list:
-                n.network_id = new_val
-            mw = id_edit.window()
-            if hasattr(mw, 'undo_manager') and old_ids:
-                cmd = PropertyChangeCommand([n.entity for n in nid_list], NetworkIdentityComponent, "network_id", old_ids, new_val)
-                mw.undo_manager.push(cmd)
-        id_edit.editingFinished.connect(on_id_edit)
-        form.addRow("Network ID", id_edit)
-
-        # Owner ID
-        owner_vals = [n.owner_id for n in nid_list]
-        owner_edit = UndoableLineEdit()
-        first_owner = owner_vals[0]
-        owner_edit.setText(first_owner)
-        owner_edit.setPlaceholderText("Assigned by host at runtime")
-        if any(v != first_owner for v in owner_vals):
-            owner_edit.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        old_owners = []
-        def on_owner_focus():
-            nonlocal old_owners
-            old_owners = [n.owner_id for n in nid_list]
-        owner_edit.focused.connect(on_owner_focus)
-
-        def on_owner_edit():
-            owner_edit.setStyleSheet("")
-            new_val = owner_edit.text()
-            for n in nid_list:
-                n.owner_id = new_val
-            mw = owner_edit.window()
-            if hasattr(mw, 'undo_manager') and old_owners:
-                cmd = PropertyChangeCommand([n.entity for n in nid_list], NetworkIdentityComponent, "owner_id", old_owners, new_val)
-                mw.undo_manager.push(cmd)
-        owner_edit.editingFinished.connect(on_owner_edit)
-        form.addRow("Owner ID", owner_edit)
-
-        # Sync Interval
-        interval_vals = [n.sync_interval for n in nid_list]
-        interval_spin = UndoableDoubleSpinBox()
-        interval_spin.setRange(0.01, 5.0)
-        interval_spin.setSingleStep(0.01)
-        interval_spin.setDecimals(3)
-        first_interval = interval_vals[0]
-        interval_spin.setValue(first_interval)
-        if any(abs(v - first_interval) > 0.001 for v in interval_vals):
-            interval_spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-        def on_interval_change(val):
-            interval_spin.setStyleSheet("")
-            for n in nid_list:
-                n.sync_interval = val
-        interval_spin.valueChanged.connect(on_interval_change)
-        form.addRow("Sync Interval (s)", interval_spin)
-
-        # Checkboxes
-        def create_checkbox(attr, label):
-            vals = [getattr(n, attr) for n in nid_list]
-            chk = QCheckBox()
-            first_val = vals[0]
-            mixed = any(v != first_val for v in vals)
-            if mixed:
-                chk.setTristate(True)
-                chk.setCheckState(Qt.CheckState.PartiallyChecked)
-            else:
-                chk.setChecked(first_val)
-
-            def on_chk_change(state):
-                is_checked = (state == Qt.CheckState.Checked.value or state == 2)
-                chk.setTristate(False)
-                old_vals = [getattr(n, attr) for n in nid_list]
-                for n in nid_list:
-                    setattr(n, attr, is_checked)
-                mw = chk.window()
-                if hasattr(mw, 'undo_manager'):
-                    cmd = PropertyChangeCommand([n.entity for n in nid_list], NetworkIdentityComponent, attr, old_vals, is_checked)
-                    mw.undo_manager.push(cmd)
-            chk.stateChanged.connect(on_chk_change)
-            form.addRow(label, chk)
-
-        create_checkbox("sync_transform", "Sync Transform")
-        create_checkbox("interpolate", "Interpolate")
-
-        self._add_component_section("NetworkIdentityComponent", NetworkIdentityComponent, len(nid_list), group)
+        self._build_schema_ui("NetworkIdentityComponent", NetworkIdentityComponent, nid_list, (
+            TextField("network_id", "Network ID", placeholder="Auto-assigned at runtime"),
+            TextField("owner_id", "Owner ID", placeholder="Assigned by host at runtime"),
+            FloatField("sync_interval", "Sync Interval (s)", 0.01, 5.0, 0.01, decimals=3, tolerance=0.001),
+            BoolField("sync_transform", "Sync Transform"),
+            BoolField("interpolate", "Interpolate"),
+        ))
 
     def add_rigidbody_ui(self, rigidbodies):
-        if not isinstance(rigidbodies, list):
-            rigidbodies = [rigidbodies]
-
-        group = QWidget()
-        form = QFormLayout(group)
-
-        def create_spin(attr, min_val, max_val, step=0.1):
-            values = [getattr(rb, attr) for rb in rigidbodies]
-            spin = UndoableDoubleSpinBox()
-            spin.setRange(min_val, max_val)
-            spin.setSingleStep(step)
-
-            first = values[0]
-            mixed = any(abs(v - first) > 0.0001 for v in values)
-            old_values = []
-
-            def on_focus():
-                nonlocal old_values
-                old_values = [getattr(rb, attr) for rb in rigidbodies]
-
-            spin.focused.connect(on_focus)
-
-            if mixed:
-                spin.setValue(first)
-                spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-            else:
-                spin.setValue(first)
-
-            def on_change(val):
-                spin.setStyleSheet("")
-                for rb in rigidbodies:
-                    setattr(rb, attr, val)
-
-            spin.valueChanged.connect(on_change)
-
-            def on_commit():
-                mw = spin.window()
-                if hasattr(mw, 'undo_manager') and old_values:
-                    cmd = PropertyChangeCommand([rb.entity for rb in rigidbodies], Rigidbody2D, attr, old_values, spin.value())
-                    mw.undo_manager.push(cmd)
-
-            spin.editingFinished.connect(on_commit)
-            return spin
-
-        def create_checkbox(attr, label_text):
-            values = [getattr(rb, attr) for rb in rigidbodies]
-            chk = QCheckBox()
-            first = values[0]
-            mixed = any(v != first for v in values)
-
-            if mixed:
-                chk.setTristate(True)
-                chk.setCheckState(Qt.CheckState.PartiallyChecked)
-            else:
-                chk.setChecked(first)
-
-            def on_change(state):
-                is_checked = state == Qt.CheckState.Checked.value
-                chk.setTristate(False)
-                old_values = [getattr(rb, attr) for rb in rigidbodies]
-                for rb in rigidbodies:
-                    setattr(rb, attr, is_checked)
-                mw = chk.window()
-                if hasattr(mw, 'undo_manager'):
-                    cmd = PropertyChangeCommand([rb.entity for rb in rigidbodies], Rigidbody2D, attr, old_values, is_checked)
-                    mw.undo_manager.push(cmd)
-
-            chk.stateChanged.connect(on_change)
-            form.addRow(label_text, chk)
-
-        def create_body_type_combo():
-            values = [rb.body_type for rb in rigidbodies]
-            first = values[0]
-            mixed = any(v != first for v in values)
-            combo = NoScrollComboBox()
-            combo.addItem("Dynamic", Rigidbody2D.BODY_TYPE_DYNAMIC)
-            combo.addItem("Kinematic", Rigidbody2D.BODY_TYPE_KINEMATIC)
-            combo.addItem("Static", Rigidbody2D.BODY_TYPE_STATIC)
-            combo.setCurrentIndex(max(0, combo.findData(first)))
-
-            if mixed:
-                combo.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-
-            def on_change(_index):
-                combo.setStyleSheet("")
-                new_value = combo.currentData()
-                old_values = [rb.body_type for rb in rigidbodies]
-                for rb in rigidbodies:
-                    rb.body_type = new_value
-                mw = combo.window()
-                if hasattr(mw, 'undo_manager'):
-                    cmd = PropertyChangeCommand([rb.entity for rb in rigidbodies], Rigidbody2D, "body_type", old_values, new_value)
-                    mw.undo_manager.push(cmd)
-
-            combo.currentIndexChanged.connect(on_change)
-            form.addRow("Body Type", combo)
-
-        vx_spin = create_spin("velocity_x", -10000.0, 10000.0, 10.0)
-        vy_spin = create_spin("velocity_y", -10000.0, 10000.0, 10.0)
-        mass_spin = create_spin("mass", 0.0001, 100000.0, 0.1)
-        angular_velocity_spin = create_spin("angular_velocity", -10000.0, 10000.0, 1.0)
-        gravity_spin = create_spin("gravity_scale", -10.0, 10.0, 0.1)
-        elasticity_spin = create_spin("elasticity", 0.0, 1.0, 0.05)
-        friction_spin = create_spin("friction", 0.0, 5.0, 0.05)
-        damping_spin = create_spin("linear_damping", 0.0, 50.0, 0.1)
-        angular_damping_spin = create_spin("angular_damping", 0.0, 50.0, 0.1)
-
-        form.addRow("Velocity X", vx_spin)
-        form.addRow("Velocity Y", vy_spin)
-        form.addRow("Mass", mass_spin)
-        form.addRow("Angular Velocity", angular_velocity_spin)
-        form.addRow("Gravity Scale", gravity_spin)
-        form.addRow("Elasticity", elasticity_spin)
-        form.addRow("Friction", friction_spin)
-        form.addRow("Linear Damping", damping_spin)
-        form.addRow("Angular Damping", angular_damping_spin)
-        create_body_type_combo()
-        create_checkbox("use_gravity", "Use Gravity")
-        create_checkbox("freeze_rotation", "Freeze Rotation")
-
-        self._add_component_section("Rigidbody2D", Rigidbody2D, len(rigidbodies), group)
+        self._build_schema_ui("Rigidbody2D", Rigidbody2D, rigidbodies, (
+            FloatField("velocity_x", "Velocity X", -10000.0, 10000.0, 10.0),
+            FloatField("velocity_y", "Velocity Y", -10000.0, 10000.0, 10.0),
+            FloatField("mass", "Mass", 0.0001, 100000.0, 0.1),
+            FloatField("angular_velocity", "Angular Velocity", -10000.0, 10000.0, 1.0),
+            FloatField("gravity_scale", "Gravity Scale", -10.0, 10.0, 0.1),
+            FloatField("elasticity", "Elasticity", 0.0, 1.0, 0.05),
+            FloatField("friction", "Friction", 0.0, 5.0, 0.05),
+            FloatField("linear_damping", "Linear Damping", 0.0, 50.0, 0.1),
+            FloatField("angular_damping", "Angular Damping", 0.0, 50.0, 0.1),
+            ComboField("body_type", "Body Type", [
+                ("Dynamic", Rigidbody2D.BODY_TYPE_DYNAMIC),
+                ("Kinematic", Rigidbody2D.BODY_TYPE_KINEMATIC),
+                ("Static", Rigidbody2D.BODY_TYPE_STATIC),
+            ]),
+            BoolField("use_gravity", "Use Gravity"),
+            BoolField("freeze_rotation", "Freeze Rotation"),
+        ))
 
     def add_box_collider_ui(self, colliders):
         if not isinstance(colliders, list):
@@ -4197,78 +3295,57 @@ class {class_name}:
             QMessageBox.information(self, "Info", f"Controller Editor not implemented yet.\nPath: {path}")
 
     def add_particle_emitter_ui(self, emitters):
-        if not isinstance(emitters, list):
-            emitters = [emitters]
-
-        group = QWidget()
-        form = QFormLayout(group)
-
-        def create_combo(attr, options):
-            combo = NoScrollComboBox()
-            for label, value in options:
-                combo.addItem(label, value)
-            first = getattr(emitters[0], attr)
-            combo.setCurrentIndex(max(0, combo.findData(first)))
-
-            def on_change(_index):
-                self._apply_value(emitters, attr, combo.currentData())
-
-            combo.currentIndexChanged.connect(on_change)
-            return combo
-
-        form.addRow("Emitting", self._create_check(emitters, "emitting"))
-        form.addRow("One Shot", self._create_check(emitters, "one_shot"))
-        form.addRow("Local Space", self._create_check(emitters, "local_space"))
-        form.addRow("Render Layer", create_combo("render_layer", [
-            ("Behind", ParticleEmitterComponent.LAYER_BEHIND),
-            ("Front", ParticleEmitterComponent.LAYER_FRONT),
-        ]))
-        form.addRow("Additive Blend", self._create_check(emitters, "blend_additive"))
-        form.addRow("Shape", create_combo("shape", [
-            ("Circle", ParticleEmitterComponent.SHAPE_CIRCLE),
-            ("Square", ParticleEmitterComponent.SHAPE_SQUARE),
-            ("Pixel", ParticleEmitterComponent.SHAPE_PIXEL),
-        ]))
-
-        form.addRow("Max Particles", self._create_spin(emitters, "max_particles", 1, 100000, 1, True))
-        form.addRow("Emission Rate", self._create_spin(emitters, "emission_rate", 0.0, 100000.0, 1.0))
-        form.addRow("Burst Count", self._create_spin(emitters, "burst_count", 0, 100000, 1, True))
-        form.addRow("Burst Interval", self._create_spin(emitters, "burst_interval", 0.01, 3600.0, 0.01))
-        form.addRow("Lifetime Min", self._create_spin(emitters, "lifetime_min", 0.01, 3600.0, 0.01))
-        form.addRow("Lifetime Max", self._create_spin(emitters, "lifetime_max", 0.01, 3600.0, 0.01))
-        form.addRow("Speed Min", self._create_spin(emitters, "speed_min", -100000.0, 100000.0, 1.0))
-        form.addRow("Speed Max", self._create_spin(emitters, "speed_max", -100000.0, 100000.0, 1.0))
-        form.addRow("Direction", self._create_spin(emitters, "direction_degrees", -3600.0, 3600.0, 1.0))
-        form.addRow("Spread", self._create_spin(emitters, "spread_degrees", 0.0, 360.0, 1.0))
-        form.addRow("Gravity X", self._create_spin(emitters, "gravity_x", -100000.0, 100000.0, 1.0))
-        form.addRow("Gravity Y", self._create_spin(emitters, "gravity_y", -100000.0, 100000.0, 1.0))
-        form.addRow("Damping", self._create_spin(emitters, "damping", 0.0, 1000.0, 0.01))
-        form.addRow("Radial Offset Min", self._create_spin(emitters, "radial_offset_min", 0.0, 100000.0, 0.1))
-        form.addRow("Radial Offset Max", self._create_spin(emitters, "radial_offset_max", 0.0, 100000.0, 0.1))
-        form.addRow("Angular Velocity Min", self._create_spin(emitters, "angular_velocity_min", -100000.0, 100000.0, 1.0))
-        form.addRow("Angular Velocity Max", self._create_spin(emitters, "angular_velocity_max", -100000.0, 100000.0, 1.0))
-        form.addRow("Start Size Min", self._create_spin(emitters, "start_size_min", 0.1, 10000.0, 0.1))
-        form.addRow("Start Size Max", self._create_spin(emitters, "start_size_max", 0.1, 10000.0, 0.1))
-        form.addRow("End Size Min", self._create_spin(emitters, "end_size_min", 0.0, 10000.0, 0.1))
-        form.addRow("End Size Max", self._create_spin(emitters, "end_size_max", 0.0, 10000.0, 0.1))
-        form.addRow("Start Color", self._create_color_edit(emitters, "start_color"))
-        form.addRow("End Color", self._create_color_edit(emitters, "end_color"))
-        form.addRow("Emitter Lifetime", self._create_spin(emitters, "emitter_lifetime", -1.0, 3600.0, 0.1))
-
-        self._add_component_section("ParticleEmitterComponent", ParticleEmitterComponent, len(emitters), group)
+        self._build_schema_ui("ParticleEmitterComponent", ParticleEmitterComponent, emitters, (
+            BoolField("emitting", "Emitting"),
+            BoolField("one_shot", "One Shot"),
+            BoolField("local_space", "Local Space"),
+            ComboField("render_layer", "Render Layer", [
+                ("Behind", ParticleEmitterComponent.LAYER_BEHIND),
+                ("Front", ParticleEmitterComponent.LAYER_FRONT),
+            ]),
+            BoolField("blend_additive", "Additive Blend"),
+            ComboField("shape", "Shape", [
+                ("Circle", ParticleEmitterComponent.SHAPE_CIRCLE),
+                ("Square", ParticleEmitterComponent.SHAPE_SQUARE),
+                ("Pixel", ParticleEmitterComponent.SHAPE_PIXEL),
+            ]),
+            FloatField("max_particles", "Max Particles", 1, 100000, 1.0, as_int=True),
+            FloatField("emission_rate", "Emission Rate", 0.0, 100000.0, 1.0),
+            FloatField("burst_count", "Burst Count", 0, 100000, 1.0, as_int=True),
+            FloatField("burst_interval", "Burst Interval", 0.01, 3600.0, 0.01),
+            FloatField("lifetime_min", "Lifetime Min", 0.01, 3600.0, 0.01),
+            FloatField("lifetime_max", "Lifetime Max", 0.01, 3600.0, 0.01),
+            FloatField("speed_min", "Speed Min", -100000.0, 100000.0, 1.0),
+            FloatField("speed_max", "Speed Max", -100000.0, 100000.0, 1.0),
+            FloatField("direction_degrees", "Direction", -3600.0, 3600.0, 1.0),
+            FloatField("spread_degrees", "Spread", 0.0, 360.0, 1.0),
+            FloatField("gravity_x", "Gravity X", -100000.0, 100000.0, 1.0),
+            FloatField("gravity_y", "Gravity Y", -100000.0, 100000.0, 1.0),
+            FloatField("damping", "Damping", 0.0, 1000.0, 0.01),
+            FloatField("radial_offset_min", "Radial Offset Min", 0.0, 100000.0, 0.1),
+            FloatField("radial_offset_max", "Radial Offset Max", 0.0, 100000.0, 0.1),
+            FloatField("angular_velocity_min", "Angular Velocity Min", -100000.0, 100000.0, 1.0),
+            FloatField("angular_velocity_max", "Angular Velocity Max", -100000.0, 100000.0, 1.0),
+            FloatField("start_size_min", "Start Size Min", 0.1, 10000.0, 0.1),
+            FloatField("start_size_max", "Start Size Max", 0.1, 10000.0, 0.1),
+            FloatField("end_size_min", "End Size Min", 0.0, 10000.0, 0.1),
+            FloatField("end_size_max", "End Size Max", 0.0, 10000.0, 0.1),
+            ColorField("start_color", "Start Color"),
+            ColorField("end_color", "End Color"),
+            FloatField("emitter_lifetime", "Emitter Lifetime", -1.0, 3600.0, 0.1),
+        ))
 
     def add_timer_ui(self, timers):
         if not isinstance(timers, list):
             timers = [timers]
 
-        group = QWidget()
-        form = QFormLayout(group)
+        editor = ComponentEditor(timers, TimerComponent, owner_widget=self)
+        group = editor.build((
+            FloatField("duration", "Duration", 0.0, 3600.0, 0.1),
+            BoolField("one_shot", "One Shot"),
+            BoolField("_running", "Autostart"),
+        ))
 
-        form.addRow("Duration", self._create_spin(timers, "duration", 0.0, 3600.0, 0.1))
-        form.addRow("One Shot", self._create_check(timers, "one_shot"))
-        form.addRow("Autostart", self._create_check(timers, "_running"))
-
-        # Read-only status labels
         status_label = QLabel()
         elapsed_label = QLabel()
 
@@ -4286,154 +3363,86 @@ class {class_name}:
             elapsed_label.setText(f"{first.elapsed:.2f}s / {first.duration:.2f}s")
 
         update_status()
-        form.addRow("Status", status_label)
-        form.addRow("Elapsed", elapsed_label)
-
+        editor.form.addRow("Status", status_label)
+        editor.form.addRow("Elapsed", elapsed_label)
         self.update_callbacks.append(update_status)
 
         self._add_component_section("TimerComponent", TimerComponent, len(timers), group)
 
     def _apply_value(self, components, attr, value):
-        old_values = [getattr(c, attr) for c in components]
-        for c in components:
-            setattr(c, attr, value)
-            
-        mw = self.window()
-        if hasattr(mw, 'undo_manager'):
-             cmd = PropertyChangeCommand([c.entity for c in components], type(components[0]), attr, old_values, value)
-             mw.undo_manager.push(cmd)
+        ComponentEditor(components, owner_widget=self).apply_value(attr, value)
 
     def _create_spin(self, components, attr, min_val, max_val, step=1.0, is_int=False):
-        vals = [getattr(c, attr) for c in components]
-        spin = UndoableDoubleSpinBox()
-        spin.setRange(min_val, max_val)
-        spin.setSingleStep(step)
-        spin.setValue(vals[0])
-        
-        def on_change():
-            v = spin.value()
-            if is_int: v = int(v)
-            self._apply_value(components, attr, v)
-            
-        spin.editingFinished.connect(on_change)
-        return spin
-        
+        return ComponentEditor(components, owner_widget=self).create_float_spin(
+            attr, min_val, max_val, step=step, as_int=is_int
+        )
+
     def _create_text(self, components, attr):
-        vals = [getattr(c, attr) for c in components]
-        edit = UndoableLineEdit(str(vals[0]))
-        def on_change():
-            self._apply_value(components, attr, edit.text())
-        edit.editingFinished.connect(on_change)
-        return edit
-        
+        return ComponentEditor(components, owner_widget=self).create_text(attr)
+
     def _create_check(self, components, attr):
-        vals = [getattr(c, attr) for c in components]
-        chk = QCheckBox()
-        chk.setChecked(bool(vals[0]))
-        def on_change(state):
-            self._apply_value(components, attr, state == 2) # 2 is Checked
-        chk.stateChanged.connect(on_change)
-        return chk
+        return ComponentEditor(components, owner_widget=self).create_check(attr)
 
     def _create_color_edit(self, components, attr):
-        vals = [getattr(c, attr) for c in components]
-        # vals are tuples/lists of (r, g, b) or (r, g, b, a)
-        first_val = vals[0]
-        
-        # Helper to convert tuple/list to QColor
-        def to_qcolor(c):
-            if len(c) >= 3:
-                return QColor(int(c[0]), int(c[1]), int(c[2]), int(c[3]) if len(c) > 3 else 255)
-            return QColor(255, 255, 255)
-
-        btn = QPushButton()
-        btn.setFlat(True)
-        btn.setAutoFillBackground(True)
-        
-        def update_btn_style(color_tuple):
-            c = to_qcolor(color_tuple)
-            # Determine contrasting text color (black or white)
-            luminance = (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) / 255
-            text_color = "black" if luminance > 0.5 else "white"
-            btn.setStyleSheet(f"background-color: {c.name()}; border: 1px solid #555; color: {text_color};")
-            btn.setText(f"{c.name()}")
-
-        update_btn_style(first_val)
-
-        def on_click():
-            initial = to_qcolor(vals[0])
-            color = QColorDialog.getColor(initial, self, "Select Color", QColorDialog.ColorDialogOption.ShowAlphaChannel)
-            if color.isValid():
-                new_val = (color.red(), color.green(), color.blue(), color.alpha())
-                self._apply_value(components, attr, new_val)
-                update_btn_style(new_val)
-        
-        btn.clicked.connect(on_click)
-        return btn
+        return ComponentEditor(components, owner_widget=self).create_color_edit(attr)
 
     def add_text_renderer_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Text", self._create_text(components, "text"))
-        form.addRow("Font Size", self._create_spin(components, "font_size", 1, 500, 1, True))
-        form.addRow("Color", self._create_color_edit(components, "color"))
-        self._add_component_section("TextRenderer", TextRenderer, len(components), group)
+        self._build_schema_ui("TextRenderer", TextRenderer, components, (
+            TextField("text", "Text"),
+            FloatField("font_size", "Font Size", 1, 500, 1.0, as_int=True),
+            ColorField("color", "Color"),
+        ))
 
     def add_button_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Text", self._create_text(components, "text"))
-        form.addRow("Width", self._create_spin(components, "width", 0, 10000))
-        form.addRow("Height", self._create_spin(components, "height", 0, 10000))
-        form.addRow("Normal Color", self._create_color_edit(components, "normal_color"))
-        form.addRow("Hover Color", self._create_color_edit(components, "hover_color"))
-        form.addRow("Pressed Color", self._create_color_edit(components, "pressed_color"))
-        form.addRow("Text Color", self._create_color_edit(components, "text_color"))
-        self._add_component_section("ButtonComponent", ButtonComponent, len(components), group)
+        self._build_schema_ui("ButtonComponent", ButtonComponent, components, (
+            TextField("text", "Text"),
+            FloatField("width", "Width", 0, 10000),
+            FloatField("height", "Height", 0, 10000),
+            ColorField("normal_color", "Normal Color"),
+            ColorField("hover_color", "Hover Color"),
+            ColorField("pressed_color", "Pressed Color"),
+            ColorField("text_color", "Text Color"),
+        ))
 
     def add_text_input_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Text", self._create_text(components, "text"))
-        form.addRow("Placeholder", self._create_text(components, "placeholder"))
-        form.addRow("Width", self._create_spin(components, "width", 0, 10000))
-        form.addRow("Height", self._create_spin(components, "height", 0, 10000))
-        form.addRow("Text Color", self._create_color_edit(components, "text_color"))
-        form.addRow("Background Color", self._create_color_edit(components, "bg_color"))
-        self._add_component_section("TextInputComponent", TextInputComponent, len(components), group)
+        self._build_schema_ui("TextInputComponent", TextInputComponent, components, (
+            TextField("text", "Text"),
+            TextField("placeholder", "Placeholder"),
+            FloatField("width", "Width", 0, 10000),
+            FloatField("height", "Height", 0, 10000),
+            ColorField("text_color", "Text Color"),
+            ColorField("bg_color", "Background Color"),
+        ))
 
     def add_slider_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Value", self._create_spin(components, "value", -10000, 10000))
-        form.addRow("Min Value", self._create_spin(components, "min_value", -10000, 10000))
-        form.addRow("Max Value", self._create_spin(components, "max_value", -10000, 10000))
-        form.addRow("Width", self._create_spin(components, "width", 0, 10000))
-        form.addRow("Height", self._create_spin(components, "height", 0, 10000))
-        form.addRow("Track Color", self._create_color_edit(components, "track_color"))
-        form.addRow("Handle Color", self._create_color_edit(components, "handle_color"))
-        self._add_component_section("SliderComponent", SliderComponent, len(components), group)
+        self._build_schema_ui("SliderComponent", SliderComponent, components, (
+            FloatField("value", "Value", -10000, 10000),
+            FloatField("min_value", "Min Value", -10000, 10000),
+            FloatField("max_value", "Max Value", -10000, 10000),
+            FloatField("width", "Width", 0, 10000),
+            FloatField("height", "Height", 0, 10000),
+            ColorField("track_color", "Track Color"),
+            ColorField("handle_color", "Handle Color"),
+        ))
 
     def add_progress_bar_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Value", self._create_spin(components, "value", -10000, 10000))
-        form.addRow("Min Value", self._create_spin(components, "min_value", -10000, 10000))
-        form.addRow("Max Value", self._create_spin(components, "max_value", -10000, 10000))
-        form.addRow("Width", self._create_spin(components, "width", 0, 10000))
-        form.addRow("Height", self._create_spin(components, "height", 0, 10000))
-        form.addRow("Background Color", self._create_color_edit(components, "bg_color"))
-        form.addRow("Fill Color", self._create_color_edit(components, "fill_color"))
-        self._add_component_section("ProgressBarComponent", ProgressBarComponent, len(components), group)
+        self._build_schema_ui("ProgressBarComponent", ProgressBarComponent, components, (
+            FloatField("value", "Value", -10000, 10000),
+            FloatField("min_value", "Min Value", -10000, 10000),
+            FloatField("max_value", "Max Value", -10000, 10000),
+            FloatField("width", "Width", 0, 10000),
+            FloatField("height", "Height", 0, 10000),
+            ColorField("bg_color", "Background Color"),
+            ColorField("fill_color", "Fill Color"),
+        ))
 
     def add_checkbox_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Checked", self._create_check(components, "checked"))
-        form.addRow("Size", self._create_spin(components, "size", 0, 1000))
-        form.addRow("Checked Color", self._create_color_edit(components, "checked_color"))
-        form.addRow("Unchecked Color", self._create_color_edit(components, "unchecked_color"))
-        self._add_component_section("CheckBoxComponent", CheckBoxComponent, len(components), group)
+        self._build_schema_ui("CheckBoxComponent", CheckBoxComponent, components, (
+            BoolField("checked", "Checked"),
+            FloatField("size", "Size", 0, 1000),
+            ColorField("checked_color", "Checked Color"),
+            ColorField("unchecked_color", "Unchecked Color"),
+        ))
 
     def add_ui_image_ui(self, components):
         group = QWidget()
@@ -4476,24 +3485,21 @@ class {class_name}:
         self._add_component_section("ImageRenderer (UI)", ImageRenderer, len(components), group)
 
     def add_hbox_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Spacing", self._create_spin(components, "spacing", 0, 1000))
-        self._add_component_section("HBoxContainer", HBoxContainerComponent, len(components), group)
+        self._build_schema_ui("HBoxContainer", HBoxContainerComponent, components, (
+            FloatField("spacing", "Spacing", 0, 1000),
+        ))
 
     def add_vbox_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Spacing", self._create_spin(components, "spacing", 0, 1000))
-        self._add_component_section("VBoxContainer", VBoxContainerComponent, len(components), group)
+        self._build_schema_ui("VBoxContainer", VBoxContainerComponent, components, (
+            FloatField("spacing", "Spacing", 0, 1000),
+        ))
 
     def add_gridbox_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Columns", self._create_spin(components, "columns", 1, 100, 1, True))
-        form.addRow("H Spacing", self._create_spin(components, "spacing_x", 0, 1000))
-        form.addRow("V Spacing", self._create_spin(components, "spacing_y", 0, 1000))
-        self._add_component_section("GridBoxContainer", GridBoxContainerComponent, len(components), group)
+        self._build_schema_ui("GridBoxContainer", GridBoxContainerComponent, components, (
+            FloatField("columns", "Columns", 1, 100, 1.0, as_int=True),
+            FloatField("spacing_x", "H Spacing", 0, 1000),
+            FloatField("spacing_y", "V Spacing", 0, 1000),
+        ))
 
     def add_tilemap_ui(self, components):
         from editor.ui.tilemap_editor import TilemapComponentUI
@@ -4505,112 +3511,92 @@ class {class_name}:
     # -- Steering AI Inspector UIs -------------------------------------------
 
     def add_steering_agent_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Max Speed", self._create_spin(components, "max_speed", 0, 10000, 10))
-        form.addRow("Max Force", self._create_spin(components, "max_force", 0, 10000, 10))
-        form.addRow("Mass", self._create_spin(components, "mass", 0.01, 1000, 0.1))
-        form.addRow("Drag", self._create_spin(components, "drag", 0, 100, 0.1))
-        self._add_component_section("SteeringAgentComponent", SteeringAgentComponent, len(components), group)
+        self._build_schema_ui("SteeringAgentComponent", SteeringAgentComponent, components, (
+            FloatField("max_speed", "Max Speed", 0, 10000, 10),
+            FloatField("max_force", "Max Force", 0, 10000, 10),
+            FloatField("mass", "Mass", 0.01, 1000, 0.1),
+            FloatField("drag", "Drag", 0, 100, 0.1),
+        ))
 
     def add_seek_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Enabled", self._create_check(components, "enabled"))
-        form.addRow("Target X", self._create_spin(components, "target_x", -100000, 100000, 1))
-        form.addRow("Target Y", self._create_spin(components, "target_y", -100000, 100000, 1))
-        form.addRow("Weight", self._create_spin(components, "weight", 0, 100, 0.1))
-        self._add_component_section("SeekBehavior", SeekBehavior, len(components), group)
+        self._build_schema_ui("SeekBehavior", SeekBehavior, components, (
+            BoolField("enabled", "Enabled"),
+            FloatField("target_x", "Target X", -100000, 100000, 1),
+            FloatField("target_y", "Target Y", -100000, 100000, 1),
+            FloatField("weight", "Weight", 0, 100, 0.1),
+        ))
 
     def add_flee_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Enabled", self._create_check(components, "enabled"))
-        form.addRow("Target X", self._create_spin(components, "target_x", -100000, 100000, 1))
-        form.addRow("Target Y", self._create_spin(components, "target_y", -100000, 100000, 1))
-        form.addRow("Weight", self._create_spin(components, "weight", 0, 100, 0.1))
-        form.addRow("Panic Distance", self._create_spin(components, "panic_distance", 0, 10000, 10))
-        self._add_component_section("FleeBehavior", FleeBehavior, len(components), group)
+        self._build_schema_ui("FleeBehavior", FleeBehavior, components, (
+            BoolField("enabled", "Enabled"),
+            FloatField("target_x", "Target X", -100000, 100000, 1),
+            FloatField("target_y", "Target Y", -100000, 100000, 1),
+            FloatField("weight", "Weight", 0, 100, 0.1),
+            FloatField("panic_distance", "Panic Distance", 0, 10000, 10),
+        ))
 
     def add_arrive_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Enabled", self._create_check(components, "enabled"))
-        form.addRow("Target X", self._create_spin(components, "target_x", -100000, 100000, 1))
-        form.addRow("Target Y", self._create_spin(components, "target_y", -100000, 100000, 1))
-        form.addRow("Weight", self._create_spin(components, "weight", 0, 100, 0.1))
-        form.addRow("Slow Radius", self._create_spin(components, "slow_radius", 1, 10000, 10))
-        self._add_component_section("ArriveBehavior", ArriveBehavior, len(components), group)
+        self._build_schema_ui("ArriveBehavior", ArriveBehavior, components, (
+            BoolField("enabled", "Enabled"),
+            FloatField("target_x", "Target X", -100000, 100000, 1),
+            FloatField("target_y", "Target Y", -100000, 100000, 1),
+            FloatField("weight", "Weight", 0, 100, 0.1),
+            FloatField("slow_radius", "Slow Radius", 1, 10000, 10),
+        ))
 
     def add_wander_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Enabled", self._create_check(components, "enabled"))
-        form.addRow("Weight", self._create_spin(components, "weight", 0, 100, 0.1))
-        form.addRow("Circle Distance", self._create_spin(components, "circle_distance", 0, 1000, 1))
-        form.addRow("Circle Radius", self._create_spin(components, "circle_radius", 0, 1000, 1))
-        form.addRow("Angle Change", self._create_spin(components, "angle_change", 0, 360, 1))
-        self._add_component_section("WanderBehavior", WanderBehavior, len(components), group)
+        self._build_schema_ui("WanderBehavior", WanderBehavior, components, (
+            BoolField("enabled", "Enabled"),
+            FloatField("weight", "Weight", 0, 100, 0.1),
+            FloatField("circle_distance", "Circle Distance", 0, 1000, 1),
+            FloatField("circle_radius", "Circle Radius", 0, 1000, 1),
+            FloatField("angle_change", "Angle Change", 0, 360, 1),
+        ))
 
     def add_separation_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Enabled", self._create_check(components, "enabled"))
-        form.addRow("Weight", self._create_spin(components, "weight", 0, 100, 0.1))
-        form.addRow("Neighbor Radius", self._create_spin(components, "neighbor_radius", 0, 10000, 10))
-        self._add_component_section("SeparationBehavior", SeparationBehavior, len(components), group)
+        self._build_schema_ui("SeparationBehavior", SeparationBehavior, components, (
+            BoolField("enabled", "Enabled"),
+            FloatField("weight", "Weight", 0, 100, 0.1),
+            FloatField("neighbor_radius", "Neighbor Radius", 0, 10000, 10),
+        ))
 
     def add_cohesion_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Enabled", self._create_check(components, "enabled"))
-        form.addRow("Weight", self._create_spin(components, "weight", 0, 100, 0.1))
-        form.addRow("Neighbor Radius", self._create_spin(components, "neighbor_radius", 0, 10000, 10))
-        self._add_component_section("CohesionBehavior", CohesionBehavior, len(components), group)
+        self._build_schema_ui("CohesionBehavior", CohesionBehavior, components, (
+            BoolField("enabled", "Enabled"),
+            FloatField("weight", "Weight", 0, 100, 0.1),
+            FloatField("neighbor_radius", "Neighbor Radius", 0, 10000, 10),
+        ))
 
     def add_alignment_ui(self, components):
-        group = QWidget()
-        form = QFormLayout(group)
-        form.addRow("Enabled", self._create_check(components, "enabled"))
-        form.addRow("Weight", self._create_spin(components, "weight", 0, 100, 0.1))
-        form.addRow("Neighbor Radius", self._create_spin(components, "neighbor_radius", 0, 10000, 10))
-        self._add_component_section("AlignmentBehavior", AlignmentBehavior, len(components), group)
+        self._build_schema_ui("AlignmentBehavior", AlignmentBehavior, components, (
+            BoolField("enabled", "Enabled"),
+            FloatField("weight", "Weight", 0, 100, 0.1),
+            FloatField("neighbor_radius", "Neighbor Radius", 0, 10000, 10),
+        ))
 
     # ------------------------------------------------------------------
     # Lighting component UIs
     # ------------------------------------------------------------------
 
     def add_point_light_ui(self, components):
-        if not isinstance(components, list):
-            components = [components]
-
-        group = QWidget()
-        form = QFormLayout(group)
-
-        form.addRow("Radius", self._create_spin(components, "radius", 1.0, 10000.0, 10.0))
-        form.addRow("Intensity", self._create_spin(components, "intensity", 0.0, 10.0, 0.05))
-        form.addRow("Falloff", self._create_spin(components, "falloff", 0.1, 10.0, 0.1))
-        form.addRow("Color", self._create_color_edit(components, "color"))
-
-        self._add_component_section("PointLight2D", PointLight2D, len(components), group)
+        self._build_schema_ui("PointLight2D", PointLight2D, components, (
+            FloatField("radius", "Radius", 1.0, 10000.0, 10.0),
+            FloatField("intensity", "Intensity", 0.0, 10.0, 0.05),
+            FloatField("falloff", "Falloff", 0.1, 10.0, 0.1),
+            ColorField("color", "Color"),
+        ))
 
     def add_spot_light_ui(self, components):
-        if not isinstance(components, list):
-            components = [components]
-
-        group = QWidget()
-        form = QFormLayout(group)
-
-        form.addRow("Radius", self._create_spin(components, "radius", 1.0, 10000.0, 10.0))
-        form.addRow("Intensity", self._create_spin(components, "intensity", 0.0, 10.0, 0.05))
-        form.addRow("Falloff", self._create_spin(components, "falloff", 0.1, 10.0, 0.1))
-        form.addRow("Angle", self._create_spin(components, "angle", -360.0, 360.0, 5.0))
-        form.addRow("Cone Angle", self._create_spin(components, "cone_angle", 1.0, 180.0, 5.0))
-        form.addRow("Offset X", self._create_spin(components, "offset_x", -10000.0, 10000.0, 1.0))
-        form.addRow("Offset Y", self._create_spin(components, "offset_y", -10000.0, 10000.0, 1.0))
-        form.addRow("Color", self._create_color_edit(components, "color"))
-
-        self._add_component_section("SpotLight2D", SpotLight2D, len(components), group)
+        self._build_schema_ui("SpotLight2D", SpotLight2D, components, (
+            FloatField("radius", "Radius", 1.0, 10000.0, 10.0),
+            FloatField("intensity", "Intensity", 0.0, 10.0, 0.05),
+            FloatField("falloff", "Falloff", 0.1, 10.0, 0.1),
+            FloatField("angle", "Angle", -360.0, 360.0, 5.0),
+            FloatField("cone_angle", "Cone Angle", 1.0, 180.0, 5.0),
+            FloatField("offset_x", "Offset X", -10000.0, 10000.0, 1.0),
+            FloatField("offset_y", "Offset Y", -10000.0, 10000.0, 1.0),
+            ColorField("color", "Color"),
+        ))
 
     def add_light_occluder_ui(self, components):
         if not isinstance(components, list):

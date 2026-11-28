@@ -99,17 +99,35 @@ class Entity:
     def remove_component(self, component_type: Type[Component]):
         if component_type in self.components:
             component = self.components[component_type]
+            if hasattr(component, "flush"):
+                component.flush(recursive=False)
             del self.components[component_type]
             if self.world:
                 self.world._notify_component_destroy(self, component)
                 self.world.on_component_removed(self, component)
 
+    def _flush_pending_transform(self, recursive: bool = False):
+        for component in self.components.values():
+            if getattr(component, "_pending_prop", False) or (
+                getattr(component, "_sync_from_ancestors", None) is not None
+            ):
+                flush = getattr(component, "flush", None)
+                if callable(flush):
+                    flush(recursive=recursive)
+                break
+
     def add_child(self, child: 'Entity'):
+        self._flush_pending_transform(recursive=False)
+        if child.parent is not None:
+            child._flush_pending_transform(recursive=False)
         child.parent = self
         self.children.append(child)
 
     def remove_child(self, child: 'Entity'):
         try:
+            if child in self.children:
+                self._flush_pending_transform(recursive=False)
+                child._flush_pending_transform(recursive=False)
             self.children.remove(child)
             child.parent = None
         except ValueError:

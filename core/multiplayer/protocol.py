@@ -6,6 +6,9 @@ import json
 import time
 
 
+MAX_MESSAGE_BYTES = 256 * 1024
+
+
 class MessageType:
     # Connection
     JOIN_REQUEST = "join_request"
@@ -52,14 +55,27 @@ def encode_message(msg_type: str, data: dict = None, sender_id: str = "") -> str
 
 
 def decode_message(raw: str) -> dict | None:
-    """Decode a JSON string to a multiplayer message dict."""
+    """Decode a JSON string to a validated multiplayer message dict."""
+    if not isinstance(raw, str) or len(raw.encode("utf-8", errors="ignore")) > MAX_MESSAGE_BYTES:
+        return None
     try:
         msg = json.loads(raw)
+        if not isinstance(msg, dict):
+            return None
+        msg_type = msg.get("t", "")
+        if not isinstance(msg_type, str) or not msg_type:
+            return None
+        sender = msg.get("from", "")
+        if not isinstance(sender, str):
+            sender = ""
+        data = msg.get("d", {})
+        if not isinstance(data, dict):
+            data = {}
         return {
-            "type": msg.get("t", ""),
+            "type": msg_type,
             "timestamp": msg.get("ts", 0),
-            "sender": msg.get("from", ""),
-            "data": msg.get("d", {}),
+            "sender": sender,
+            "data": data,
         }
     except (json.JSONDecodeError, TypeError, AttributeError):
         return None

@@ -42,6 +42,11 @@ class RenderSystem(System):
         self._sprite_scale_cache: OrderedDict[tuple, pygame.Surface] = OrderedDict()
         self._sprite_scale_cache_max: int = 512
         self.smooth_present = True
+        self.gpu_renderer = None
+
+    def set_gpu_renderer(self, gpu_renderer) -> None:
+        """Attach (or detach) an SDL2 GPURenderer backend."""
+        self.gpu_renderer = gpu_renderer
 
     def _get_font(self, font_path, font_size: int) -> pygame.font.Font:
         """Return a cached pygame.font.Font for the given path and size."""
@@ -582,6 +587,97 @@ class RenderSystem(System):
             self.surface.blits(_blit_sequence, doreturn=False)
         self._render_particles_layer(camera_view, entities, ParticleEmitterComponent.LAYER_FRONT)
         self.surface.set_clip(clip_backup)
+
+    def render_sprites_gpu(self, camera_view: dict, entities: list[Entity], gpu_renderer=None) -> int:
+        """Draw frustum-culled sprites for *camera_view* directly on the SDL2 GPU backend."""
+        gpu = gpu_renderer if gpu_renderer is not None else self.gpu_renderer
+        if gpu is None:
+            return 0
+        viewport = camera_view["viewport"]
+        if viewport.width <= 0 or viewport.height <= 0:
+            return 0
+
+        sorted_entities = self._get_sorted_entities(entities)
+        cam_zoom = camera_view["zoom"]
+        vp_cx = viewport.x + viewport.width * 0.5
+        vp_cy = viewport.y + viewport.height * 0.5
+        cam_rotation = camera_view["rotation"]
+        theta = math.radians(cam_rotation)
+        cos_t = math.cos(theta)
+        sin_t = math.sin(theta)
+        cam_x = camera_view["x"]
+        cam_y = camera_view["y"]
+
+        drawn = 0
+        for entity in sorted_entities:
+            if not entity.is_visible():
+                continue
+            comps = entity.components
+            transform = comps.get(Transform)
+            if not transform:
+                continue
+            sprite = comps.get(SpriteRenderer)
+            animator = comps.get(AnimatorComponent)
+            if not sprite and not animator:
+                continue
+
+            transform_values = self._get_entity_transform_values(entity, transform)
+            if transform_values is None:
+                continue
+
+            dx = transform_values[0] - cam_x
+            dy = transform_values[1] - cam_y
+            scr_x = vp_cx + ((dx * cos_t) + (dy * sin_t)) * cam_zoom
+            scr_y = vp_cy + ((-dx * sin_t) + (dy * cos_t)) * cam_zoom
+
+            image_to_draw = None
+            width = 0.0
+            height = 0.0
+            if animator:
+                frame = animator.get_current_frame()
+                if frame is not None:
+                    image_to_draw = frame
+                    width = frame.get_width() * abs(transform_values[3])
+                    height = frame.get_height() * abs(transform_values[4])
+            if image_to_draw is None and sprite:
+                image_to_draw = sprite.image
+                width = sprite.width
+                height = sprite.height
+            if image_to_draw is None:
+                continue
+
+            scaled_w = int(width * cam_zoom)
+            scaled_h = int(height * cam_zoom)
+            if scaled_w <= 0 or scaled_h <= 0:
+                continue
+
+            half_sprite = max(scaled_w, scaled_h) * 0.75
+            if (
+                scr_x + half_sprite < viewport.x
+                or scr_x - half_sprite > viewport.x + viewport.width
+                or scr_y + half_sprite < viewport.y
+                or scr_y - half_sprite > viewport.y + viewport.height
+            ):
+                continue
+
+            dest_rect = pygame.Rect(
+                int(scr_x - scaled_w * 0.5),
+                int(scr_y - scaled_h * 0.5),
+                scaled_w,
+                scaled_h,
+            )
+            flip_x = transform_values[3] < 0
+            flip_y = transform_values[4] < 0
+            relative_rotation = transform_values[2] - cam_rotation
+            if gpu.draw_sprite(
+                image_to_draw,
+                dest_rect,
+                angle=relative_rotation,
+                flip_x=flip_x,
+                flip_y=flip_y,
+            ):
+                drawn += 1
+        return drawn
 
     def _render_tilemap_entity(self, entity: Entity, transform: Transform, tilemap: TilemapComponent, camera_view: dict, blit_sequence: list | None = None):
         frames = tilemap.get_tileset_frames()

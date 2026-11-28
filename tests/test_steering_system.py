@@ -247,3 +247,52 @@ class TestSteeringSystemIntegration:
         entity = steering_world.create_entity("NoTransform")
         entity.add_component(SteeringAgentComponent())
         steering_world.update(0.1)  # Should not crash
+
+    def test_spatial_hash_filters_distant_neighbors_and_matches_exact_flocking(self, steering_world, monkeypatch):
+        from core.systems.steering_system import SteeringSystem
+
+        seen_candidate_counts = []
+        orig_sep = SteeringSystem._separation
+
+        def spy_sep(self_entity, pos, candidate_data, neighbor_radius):
+            seen_candidate_counts.append(len(candidate_data))
+            return orig_sep(self_entity, pos, candidate_data, neighbor_radius)
+
+        monkeypatch.setattr(SteeringSystem, "_separation", staticmethod(spy_sep))
+
+        # Local cluster at origin + one flockmate with Cohesion+Alignment+Separation
+        a1 = _make_agent(steering_world, x=0.0, y=0.0)
+        a1.get_component(SteeringAgentComponent)._velocity = Vector2(20.0, 0.0)
+        a1.add_component(SeparationBehavior(weight=1.0, neighbor_radius=50.0))
+        a1.add_component(CohesionBehavior(weight=1.0, neighbor_radius=60.0))
+        a1.add_component(AlignmentBehavior(weight=1.0, neighbor_radius=60.0))
+
+        a2 = _make_agent(steering_world, x=20.0, y=0.0)
+        a2.get_component(SteeringAgentComponent)._velocity = Vector2(0.0, 40.0)
+
+        # Distant cluster far outside spatial window
+        for i in range(25):
+            far = _make_agent(steering_world, x=5000.0 + i * 20.0, y=5000.0)
+            far.add_component(SeparationBehavior(weight=1.0, neighbor_radius=50.0))
+
+        steering_world.update(0.1)
+
+        # a1 only evaluated nearby cell candidates (2), not all 27 agents in the world
+        assert seen_candidate_counts[0] < 10
+        assert a1.get_component(SteeringAgentComponent)._velocity.y > 0.0  # Aligned with a2
+
+        # Exact equivalence against isolated 2-agent world without distant agents
+        ref_world = steering_world.__class__()
+        ref_world.add_system(SteeringSystem())
+        r1 = _make_agent(ref_world, x=0.0, y=0.0)
+        r1.get_component(SteeringAgentComponent)._velocity = Vector2(20.0, 0.0)
+        r1.add_component(SeparationBehavior(weight=1.0, neighbor_radius=50.0))
+        r1.add_component(CohesionBehavior(weight=1.0, neighbor_radius=60.0))
+        r1.add_component(AlignmentBehavior(weight=1.0, neighbor_radius=60.0))
+        r2 = _make_agent(ref_world, x=20.0, y=0.0)
+        r2.get_component(SteeringAgentComponent)._velocity = Vector2(0.0, 40.0)
+        ref_world.update(0.1)
+
+        assert a1.get_component(Transform).x == pytest.approx(r1.get_component(Transform).x)
+        assert a1.get_component(Transform).y == pytest.approx(r1.get_component(Transform).y)
+

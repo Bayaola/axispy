@@ -68,18 +68,34 @@ class MultiplayerComponent(Component):
     MODE_HOST = "host"
     MODE_CLIENT = "client"
 
+    _HOST_ONLY_MESSAGES = frozenset({
+        MessageType.JOIN_ACCEPTED,
+        MessageType.JOIN_REJECTED,
+        MessageType.PLAYER_JOINED,
+        MessageType.PLAYER_LEFT,
+        MessageType.LOBBY_STATE,
+        MessageType.GAME_START,
+        MessageType.SPAWN_ENTITY,
+        MessageType.DESPAWN_ENTITY,
+        MessageType.OWNERSHIP_TRANSFER,
+    })
+
     def __init__(
         self,
         player_name: str = "Player",
         max_players: int = 8,
         sync_rate: float = 20.0,
         port: int = 8765,
+        allow_client_rpc_relay: bool = False,
+        allow_client_custom_relay: bool = False,
     ):
         self.entity = None
         self.player_name = str(player_name or "Player")
         self.max_players = max(2, int(max_players))
         self.sync_rate = max(1.0, float(sync_rate))
         self.port = max(1, min(65535, int(port)))
+        self.allow_client_rpc_relay = bool(allow_client_rpc_relay)
+        self.allow_client_custom_relay = bool(allow_client_custom_relay)
 
         # Runtime state (not serialized)
         self._mode: str = ""
@@ -90,6 +106,7 @@ class MultiplayerComponent(Component):
         self._sync_timer = 0.0
         self._sync_interval = 1.0 / self.sync_rate
         self._rpc_handlers: dict[str, callable] = {}
+        self._relayed_rpc_methods: set[str] = set()
         self._pending_events: list[tuple] = []
 
     # ------------------------------------------------------------------
@@ -266,6 +283,11 @@ class MultiplayerComponent(Component):
         """Register an RPC handler function."""
         self._rpc_handlers[method_name] = handler
 
+    def register_relay_rpc(self, method_name: str):
+        """Allow the host to relay client-sent RPCs for *method_name*."""
+        if method_name and not method_name.startswith("_mp_"):
+            self._relayed_rpc_methods.add(method_name)
+
     def rpc(self, method: str, data: dict = None):
         """Send an RPC to all players (including self)."""
         msg = encode_message(MessageType.RPC_CALL, {
@@ -358,6 +380,9 @@ class MultiplayerComponent(Component):
 
     def request_despawn(self, entity_net_id: str):
         """Host only: Despawn a networked entity."""
+        if self._mode != self.MODE_HOST:
+            _mp_logger.warning("Rejected non-host request_despawn call", net_id=entity_net_id)
+            return
         msg = encode_message(MessageType.DESPAWN_ENTITY, {
             "net_id": entity_net_id,
         }, self._local_player_id)
@@ -426,11 +451,64 @@ class MultiplayerComponent(Component):
                 self._connected = False
                 self._emit("mp_disconnected", {"reason": event_data.get("reason", "")})
 
+    def _resolve_host_sender(self, raw_sender) -> Player | None:
+        """Resolve an authenticated Player from a transport-level client_id on the host."""
+        if self._mode != self.MODE_HOST or not self._room:
+            return None
+        if not isinstance(raw_sender, int) or raw_sender <= 0:
+            return None
+        return self._room.get_player_by_client(raw_sender)
+
+    def _find_network_identity(self, net_id: str):
+        """Find a NetworkIdentityComponent by network_id in the attached world."""
+        if not net_id or not self.entity or not self.entity.world:
+            return None
+        from core.components.network_identity import NetworkIdentityComponent
+        for ent in self.entity.world.get_entities_with(NetworkIdentityComponent):
+            nid = ent.get_component(NetworkIdentityComponent)
+            if nid and nid.network_id == net_id:
+                return nid
+        return None
+
     def _handle_message(self, msg: dict, sender):
-        """Route a decoded multiplayer message."""
-        msg_type = msg["type"]
-        data = msg["data"]
+        """Route a decoded multiplayer message with server-authoritative checks."""
+        if not isinstance(msg, dict):
+            return
+        msg_type = msg.get("type", "")
+        data = msg.get("data", {})
+        if not isinstance(data, dict):
+            data = {}
         sender_id = msg.get("sender", "")
+
+        if self._mode == self.MODE_HOST:
+            if msg_type == MessageType.JOIN_REQUEST:
+                self._on_join_request(data, sender)
+                return
+            if msg_type in self._HOST_ONLY_MESSAGES:
+                _mp_logger.warning(
+                    "Host rejected authoritative message from client",
+                    msg_type=msg_type,
+                    raw_sender=sender,
+                )
+                return
+            auth_player = self._resolve_host_sender(sender)
+            if auth_player is None:
+                _mp_logger.warning(
+                    "Host dropped unauthenticated message",
+                    msg_type=msg_type,
+                    raw_sender=sender,
+                )
+                return
+            # Derive sender strictly from authenticated transport client_id
+            sender_id = auth_player.id
+        elif self._mode == self.MODE_CLIENT:
+            # Clients only accept server-originated protocol messages
+            if sender not in ("server", "", None):
+                _mp_logger.warning("Client ignored message from non-server sender", sender=sender)
+                return
+            auth_player = None
+        else:
+            auth_player = None
 
         if msg_type == MessageType.JOIN_REQUEST:
             self._on_join_request(data, sender)
@@ -445,31 +523,49 @@ class MultiplayerComponent(Component):
         elif msg_type == MessageType.LOBBY_STATE:
             self._on_lobby_state(data)
         elif msg_type == MessageType.PLAYER_READY:
-            self._on_player_ready(data)
+            self._on_player_ready(data, auth_player=auth_player)
         elif msg_type == MessageType.GAME_START:
             if self._room:
                 self._room.started = True
             self._emit("mp_game_started", data)
         elif msg_type == MessageType.STATE_UPDATE:
-            self._emit("mp_state_sync", data)
+            self._on_state_update(data, auth_player=auth_player)
         elif msg_type == MessageType.SPAWN_ENTITY:
             self._emit("mp_spawn", data)
         elif msg_type == MessageType.DESPAWN_ENTITY:
             self._emit("mp_despawn", data)
+        elif msg_type == MessageType.OWNERSHIP_TRANSFER:
+            nid = self._find_network_identity(data.get("net_id", ""))
+            if nid is not None:
+                nid.owner_id = str(data.get("new_owner", ""))
         elif msg_type == MessageType.RPC_CALL:
-            self._on_rpc_call(data, sender_id, sender)
+            self._on_rpc_call(data, sender_id, sender, auth_player=auth_player)
         elif msg_type == MessageType.CUSTOM:
-            self._emit("mp_custom", {
-                "channel": data.get("channel", ""),
-                "payload": data.get("payload", {}),
+            clean_custom = {
+                "channel": str(data.get("channel", "")),
+                "payload": data.get("payload", {}) if isinstance(data.get("payload", {}), dict) else {},
                 "sender": sender_id,
-            })
+            }
+            if self._mode == self.MODE_HOST and self.allow_client_custom_relay and auth_player is not None:
+                relay = encode_message(
+                    MessageType.CUSTOM,
+                    {"channel": clean_custom["channel"], "payload": clean_custom["payload"]},
+                    sender_id,
+                )
+                self._broadcast(relay, exclude_client=auth_player.client_id)
+            self._emit("mp_custom", clean_custom)
         elif msg_type == MessageType.PING:
             pong = encode_message(MessageType.PONG, {"ts": data.get("ts", 0)}, self._local_player_id)
-            self._send(pong)
+            if self._mode == self.MODE_HOST and auth_player is not None:
+                from core.components.websocket import WebSocketComponent
+                ws = self.entity.get_component(WebSocketComponent) if self.entity else None
+                if ws:
+                    ws.send_to(auth_player.client_id, pong)
+            else:
+                self._send(pong)
         elif msg_type == MessageType.PONG:
             if self._room:
-                player = self._room.get_player(sender_id)
+                player = auth_player if auth_player is not None else self._room.get_player(sender_id)
                 if player:
                     player.latency_ms = (time.time() - data.get("ts", 0)) * 1000
         elif msg_type == MessageType.DISCONNECT:
@@ -480,21 +576,43 @@ class MultiplayerComponent(Component):
     # ------------------------------------------------------------------
 
     def _on_join_request(self, data: dict, client_sender):
-        """Host: handle a client's join request."""
+        """Host: handle a client's join request with ID deduplication."""
         if self._mode != self.MODE_HOST or not self._room:
             return
 
-        player_id = data.get("player_id", "")
-        player_name = data.get("player_name", "Player")
-        client_id = client_sender if isinstance(client_sender, int) else 0
+        from core.components.websocket import WebSocketComponent
+        ws = self.entity.get_component(WebSocketComponent) if self.entity else None
+        client_id = client_sender if isinstance(client_sender, int) and client_sender > 0 else 0
+        if not client_id:
+            _mp_logger.warning("Rejected join request without valid client_id", client_sender=client_sender)
+            return
+
+        if self._room.get_player_by_client(client_id) is not None:
+            _mp_logger.warning("Ignored duplicate join request from connected client", client_id=client_id)
+            return
 
         if self._room.is_full():
             reject = encode_message(MessageType.JOIN_REJECTED, {"reason": "Room is full"})
-            from core.components.websocket import WebSocketComponent
-            ws = self.entity.get_component(WebSocketComponent) if self.entity else None
-            if ws and client_id:
+            if ws:
                 ws.send_to(client_id, reject)
             return
+
+        requested_id = data.get("player_id", "")
+        if (
+            not isinstance(requested_id, str)
+            or not requested_id.strip()
+            or len(requested_id) > 64
+            or requested_id in self._room.players
+            or requested_id == self._local_player_id
+        ):
+            player_id = str(uuid.uuid4())[:8]
+            while player_id in self._room.players:
+                player_id = str(uuid.uuid4())[:8]
+        else:
+            player_id = requested_id
+
+        raw_name = data.get("player_name", "Player")
+        player_name = (str(raw_name).strip() or "Player")[:32]
 
         new_player = Player(
             player_id=player_id,
@@ -508,10 +626,8 @@ class MultiplayerComponent(Component):
         accept = encode_message(MessageType.JOIN_ACCEPTED, {
             "player_id": player_id,
             "room": self._room.to_dict(),
-        })
-        from core.components.websocket import WebSocketComponent
-        ws = self.entity.get_component(WebSocketComponent) if self.entity else None
-        if ws and client_id:
+        }, self._local_player_id)
+        if ws:
             ws.send_to(client_id, accept)
 
         # Broadcast to all other clients
@@ -525,6 +641,9 @@ class MultiplayerComponent(Component):
     def _on_join_accepted(self, data: dict):
         """Client: handle join acceptance from host."""
         self._connected = True
+        assigned_id = data.get("player_id", "")
+        if isinstance(assigned_id, str) and assigned_id:
+            self._local_player_id = assigned_id
         room_data = data.get("room", {})
         self._room = Room.from_dict(room_data)
         # Mark local player
@@ -561,37 +680,97 @@ class MultiplayerComponent(Component):
                 local.is_local = True
         self._emit("mp_lobby_state", {"room": room_data})
 
-    def _on_player_ready(self, data: dict):
-        """Handle player ready state change."""
-        player_id = data.get("player_id", "")
-        ready = data.get("ready", False)
-        if self._room:
-            player = self._room.get_player(player_id)
-            if player:
-                player.is_ready = ready
-
-        # Host relays to all
+    def _on_player_ready(self, data: dict, auth_player: Player | None = None):
+        """Handle player ready state change (host enforces authenticated player_id)."""
+        ready = bool(data.get("ready", False))
         if self._mode == self.MODE_HOST:
-            relay = encode_message(MessageType.PLAYER_READY, data, self._local_player_id)
-            self._broadcast(relay)
+            if auth_player is None:
+                return
+            player_id = auth_player.id
+            auth_player.is_ready = ready
+            sanitized = {"player_id": player_id, "ready": ready}
+            relay = encode_message(MessageType.PLAYER_READY, sanitized, self._local_player_id)
+            self._broadcast(relay, exclude_client=auth_player.client_id)
+        else:
+            player_id = data.get("player_id", "")
+            if self._room:
+                player = self._room.get_player(player_id)
+                if player:
+                    player.is_ready = ready
 
         self._emit("mp_player_ready", {"player_id": player_id, "ready": ready})
 
-    def _on_rpc_call(self, data: dict, sender_id: str, raw_sender):
-        """Handle an incoming RPC call."""
+    def _on_state_update(self, data: dict, auth_player: Player | None = None):
+        """Validate entity ownership on host before emitting/relaying state updates."""
+        net_id = data.get("net_id", "")
+        state = data.get("state", {})
+        if not isinstance(net_id, str) or not net_id or not isinstance(state, dict):
+            return
+
+        sanitized = {"net_id": net_id, "state": state}
+        if self._mode == self.MODE_HOST:
+            if auth_player is None:
+                return
+            if self.entity and self.entity.world:
+                nid = self._find_network_identity(net_id)
+                if nid is None or nid.owner_id != auth_player.id:
+                    _mp_logger.warning(
+                        "Rejected unauthorized state update",
+                        sender=auth_player.id,
+                        net_id=net_id,
+                        owner=getattr(nid, "owner_id", None),
+                    )
+                    return
+            relay = encode_message(MessageType.STATE_UPDATE, sanitized, auth_player.id)
+            self._broadcast(relay, exclude_client=auth_player.client_id)
+
+        self._emit("mp_state_sync", sanitized)
+
+    def _on_rpc_call(self, data: dict, sender_id: str, raw_sender, auth_player: Player | None = None):
+        """Handle an incoming RPC call with strict host sender attribution and relay gating."""
         method = data.get("method", "")
+        if not isinstance(method, str) or not method:
+            return
         args = data.get("args", {})
+        if not isinstance(args, dict):
+            args = {}
         target = data.get("target", "all")
+        if not isinstance(target, str):
+            target = "all"
 
-        # Host relays RPCs to appropriate targets
-        if self._mode == self.MODE_HOST and target == "all":
-            relay = encode_message(MessageType.RPC_CALL, data, sender_id)
-            exclude = raw_sender if isinstance(raw_sender, int) else 0
-            self._broadcast(relay, exclude_client=exclude)
+        if self._mode == self.MODE_HOST:
+            if auth_player is None:
+                return
+            sender_id = auth_player.id
+            if method.startswith("_mp_") and target != "host":
+                _mp_logger.warning(
+                    "Rejected non-host internal RPC target",
+                    method=method,
+                    target=target,
+                    sender=sender_id,
+                )
+                return
 
-        # Check if this RPC is for us
-        if target == "all" or target == self._local_player_id or \
-           (target == "host" and self._mode == self.MODE_HOST):
+            clean_data = {"method": method, "args": args, "target": target}
+            should_relay = self.allow_client_rpc_relay or method in self._relayed_rpc_methods
+            if should_relay:
+                if target == "all":
+                    relay = encode_message(MessageType.RPC_CALL, clean_data, sender_id)
+                    self._broadcast(relay, exclude_client=auth_player.client_id)
+                elif target not in ("host", self._local_player_id) and self._room:
+                    dest_player = self._room.get_player(target)
+                    if dest_player and dest_player.client_id:
+                        from core.components.websocket import WebSocketComponent
+                        ws = self.entity.get_component(WebSocketComponent) if self.entity else None
+                        if ws:
+                            ws.send_to(dest_player.client_id, encode_message(MessageType.RPC_CALL, clean_data, sender_id))
+
+            if target in ("all", "host", self._local_player_id):
+                self._handle_rpc(method, args, sender_id)
+            return
+
+        # Client receiving server-originated RPC
+        if target == "all" or target == self._local_player_id:
             self._handle_rpc(method, args, sender_id)
 
     def _handle_rpc(self, method: str, args: dict, sender_id: str):

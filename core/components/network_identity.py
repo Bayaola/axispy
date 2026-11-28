@@ -156,11 +156,11 @@ class NetworkIdentityComponent(Component):
     # ------------------------------------------------------------------
 
     def _get_multiplayer(self):
-        """Find the MultiplayerComponent in the world."""
+        """Find the active MultiplayerComponent in the world via component cache."""
         if not self.entity or not self.entity.world:
             return None
         from core.components.multiplayer import MultiplayerComponent
-        for entity in self.entity.world.entities:
+        for entity in self.entity.world.get_entities_with(MultiplayerComponent):
             mp = entity.get_component(MultiplayerComponent)
             if mp and mp.is_active:
                 return mp
@@ -208,7 +208,8 @@ class NetworkIdentityComponent(Component):
         t = min(1.0, self._lerp_speed * dt)
         transform.x = transform.x + (self._remote_x - transform.x) * t
         transform.y = transform.y + (self._remote_y - transform.y) * t
-        transform.rotation = transform.rotation + (self._remote_rotation - transform.rotation) * t
+        delta_rot = ((self._remote_rotation - transform.rotation + 180.0) % 360.0) - 180.0
+        transform.rotation = transform.rotation + delta_rot * t
 
     def _apply_transform_directly(self):
         """Snap transform to remote state (no interpolation)."""

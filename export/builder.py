@@ -453,9 +453,11 @@ class BuildGraph:
             self._run_node(dependency, context, executed)
         if context.cancelled.is_set():
             raise ExportCancelled("Export cancelled by user")
-        context.logger.info("Build step start", platform=context.platform, step=node.name)
+        if context.logger:
+            context.logger.info("Build step start", platform=context.platform, step=node.name)
         node.action(context)
-        context.logger.info("Build step done", platform=context.platform, step=node.name)
+        if context.logger:
+            context.logger.info("Build step done", platform=context.platform, step=node.name)
         executed.add(node_name)
 
 
@@ -517,19 +519,48 @@ class Exporter:
             shutil.copytree(source_assets, cooked_assets)
         context.metadata["cooked_assets"] = cooked_assets
 
+    _RUNTIME_EXCLUDED_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache"})
+    _CORE_EXCLUDED_DIRS = frozenset({"ai", "testing", "__pycache__", ".pytest_cache", ".mypy_cache"})
+    _RUNTIME_EXCLUDED_EXTS = (".pyc", ".pyo")
+
     def _copy_runtime(self, context: BuildContext):
-        runtime_dirs = ["core", "plugins"]
-        engine_root = self._engine_root()
-        for runtime_dir in runtime_dirs:
-            source = os.path.join(context.project_path, runtime_dir)
-            if not os.path.exists(source):
-                source = os.path.join(engine_root, runtime_dir)
-            if not os.path.exists(source):
-                continue
-            destination = os.path.join(context.output_path, runtime_dir)
-            if os.path.exists(destination):
-                shutil.rmtree(destination)
-            shutil.copytree(source, destination)
+        engine_root = os.path.abspath(self._engine_root())
+        core_source = os.path.join(context.project_path, "core")
+        if not os.path.exists(core_source):
+            core_source = os.path.join(engine_root, "core")
+        if os.path.exists(core_source):
+            core_dest = os.path.join(context.output_path, "core")
+            if os.path.exists(core_dest):
+                shutil.rmtree(core_dest)
+            core_source_abs = os.path.abspath(core_source)
+
+            def _ignore_core(current_dir: str, names: list[str]):
+                ignored = []
+                is_core_root = os.path.abspath(current_dir) == core_source_abs
+                for name in names:
+                    if name in self._RUNTIME_EXCLUDED_DIRS or name.endswith(self._RUNTIME_EXCLUDED_EXTS):
+                        ignored.append(name)
+                    elif is_core_root and name in self._CORE_EXCLUDED_DIRS:
+                        ignored.append(name)
+                    elif is_core_root and context.platform != "server" and name == "headless_server.py":
+                        ignored.append(name)
+                return ignored
+
+            shutil.copytree(core_source, core_dest, ignore=_ignore_core)
+
+        # Skip engine-level editor/distribution plugins; copy only project-local plugins if present.
+        project_plugins = os.path.join(context.project_path, "plugins")
+        plugins_dest = os.path.join(context.output_path, "plugins")
+        if os.path.exists(plugins_dest):
+            shutil.rmtree(plugins_dest)
+        if os.path.isdir(project_plugins):
+            def _ignore_plugins(_current_dir: str, names: list[str]):
+                return [
+                    n for n in names
+                    if n in self._RUNTIME_EXCLUDED_DIRS or n.endswith(self._RUNTIME_EXCLUDED_EXTS)
+                ]
+
+            shutil.copytree(project_plugins, plugins_dest, ignore=_ignore_plugins)
 
     def _read_game_icon_path(self, project_path: str):
         config_path = os.path.join(project_path, "project.config")
@@ -1293,14 +1324,23 @@ class DesktopExporter(Exporter):
 
     def _prune_images_if_atlas_ready(self, project_payload: str):
         atlas_manifest = os.path.join(project_payload, "assets", ".atlas", "sprites_atlas.json")
-        atlas_image = os.path.join(project_payload, "assets", ".atlas", "sprites_atlas.png")
         images_root = os.path.join(project_payload, "assets", "images")
-        if not os.path.exists(atlas_manifest) or not os.path.exists(atlas_image) or not os.path.isdir(images_root):
+        if not os.path.exists(atlas_manifest) or not os.path.isdir(images_root):
             return 0
         try:
             with open(atlas_manifest, "r", encoding="utf-8") as file:
                 manifest_data = json.load(file)
         except Exception:
+            return 0
+        page_rels = manifest_data.get("pages")
+        if not isinstance(page_rels, list) or not page_rels:
+            atlas_rel = manifest_data.get("atlas_image")
+            page_rels = [atlas_rel] if atlas_rel else []
+        if not page_rels or not all(
+            os.path.exists(os.path.normpath(os.path.join(project_payload, rel)))
+            for rel in page_rels
+            if rel
+        ):
             return 0
         source_signature = manifest_data.get("source_signature", {})
         if not isinstance(source_signature, dict):
@@ -1311,8 +1351,15 @@ class DesktopExporter(Exporter):
             return 0
         if source_signature.get("hash") != actual_signature.get("hash"):
             return 0
+        packed_sprites = manifest_data.get("sprites", {})
+        if not isinstance(packed_sprites, dict):
+            return 0
+        packed_keys = {k.replace("\\", "/") for k in packed_sprites}
         pruned = 0
         for abs_path in source_files:
+            rel_path = os.path.relpath(os.path.normpath(abs_path), os.path.normpath(project_payload)).replace("\\", "/")
+            if rel_path not in packed_keys:
+                continue
             try:
                 os.remove(abs_path)
                 pruned += 1
@@ -2165,35 +2212,27 @@ class ServerExporter(Exporter):
             combined_output += result.stderr
 
         if self.logger:
-            self.logger.info("PyInstaller build completed", 
-                           returncode=result.returncode,
-                           output_lines=len(combined_output.splitlines()) if combined_output else 0)
+            self.logger.info(
+                "PyInstaller build completed",
+                returncode=result.returncode,
+                output_lines=len(combined_output.splitlines()) if combined_output else 0,
+            )
 
-        # Write pygbag output to a log file for debugging
-        if combined_output:
-            log_name = f"pygbag_build_{build_stamp}.log"
-            log_path = os.path.join(context.output_path, log_name)
-            with open(log_path, "w", encoding="utf-8") as log_f:
-                log_f.write(combined_output)
-            context.metadata["pygbag_log_path"] = log_path
+        with open(log_path, "w", encoding="utf-8") as log_f:
+            log_f.write(combined_output)
 
-        # After pygbag completes, copy assets to the final web directory
-        # Pygbag creates a nested structure: build/web/build/web/
-        final_web_dir = os.path.join(context.output_path, "build", "web")
-        if os.path.exists(final_web_dir):
-            for key in ("logo_url", "background_image_url"):
-                filename = designer.get(key, "").strip()
-                if filename and not filename.startswith(("http://", "https://", "//")):
-                    src_path = os.path.join(context.output_path, filename)
-                    if os.path.isfile(src_path):
-                        dst_path = os.path.join(final_web_dir, filename)
-                        try:
-                            shutil.copy2(src_path, dst_path)
-                            if self.logger:
-                                self.logger.info(f"Copied asset to final web dir: {filename}", dst=dst_path)
-                        except Exception as e:
-                            if self.logger:
-                                self.logger.error(f"Failed to copy asset to final web dir: {filename}", error=str(e))
+        if result.returncode != 0:
+            tail_lines = [line for line in combined_output.splitlines() if line.strip()][-20:]
+            tail_text = "\n".join(tail_lines)
+            raise RuntimeError(
+                "PyInstaller server build failed.\n"
+                f"Target OS: {self.target_os}\n"
+                f"Interpreter: {sys.executable}\n"
+                f"Log: {log_path}\n"
+                f"Last output lines:\n{tail_text}"
+            )
+
+        context.metadata["server_dist_path"] = dist_path
         context.metadata["server_executable_name"] = server_name
         context.metadata["server_pyinstaller_log"] = log_path
         context.metadata["server_target_os"] = self.target_os

@@ -84,6 +84,10 @@ class ResourceManager:
         return atlas_dir, atlas_image, atlas_manifest
 
     @classmethod
+    def _atlas_page_path(cls, atlas_dir: str, page_index: int) -> str:
+        return os.path.join(atlas_dir, f"sprites_atlas_{int(page_index)}.png")
+
+    @classmethod
     def _collect_sprite_files(cls, images_root: str, atlas_dir: str) -> list[str]:
         valid_exts = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
         files = []
@@ -141,20 +145,27 @@ class ResourceManager:
         if not os.path.isdir(images_root):
             return False
 
-        atlas_dir, atlas_image_path, atlas_manifest_path = cls._atlas_paths(project_path)
+        atlas_dir, _, atlas_manifest_path = cls._atlas_paths(project_path)
         source_files = cls._collect_sprite_files(images_root, atlas_dir)
         if not source_files:
             return False
 
         source_signature = cls._compute_source_signature(project_path, source_files)
-        if not force and os.path.exists(atlas_image_path) and os.path.exists(atlas_manifest_path):
+        if not force and os.path.exists(atlas_manifest_path):
             try:
                 with open(atlas_manifest_path, "r", encoding="utf-8") as f:
                     existing_manifest = json.load(f)
             except Exception:
                 existing_manifest = {}
             if existing_manifest.get("source_signature") == source_signature:
-                return True
+                existing_pages = existing_manifest.get("pages")
+                if not existing_pages and existing_manifest.get("atlas_image"):
+                    existing_pages = [existing_manifest["atlas_image"]]
+                if existing_pages and all(
+                    os.path.exists(os.path.normpath(os.path.join(project_path, rel)))
+                    for rel in existing_pages
+                ):
+                    return True
 
         sprite_data = []
         for abs_path in source_files:
@@ -180,55 +191,107 @@ class ResourceManager:
 
         sprite_data.sort(key=lambda item: max(item["w"], item["h"]), reverse=True)
 
-        x = int(padding)
-        y = int(padding)
-        row_h = 0
-        atlas_w = int(padding)
-        atlas_h = int(padding)
-        placements = []
-
+        pad = int(padding)
+        packable = []
+        skipped_oversized = []
         for item in sprite_data:
             w = item["w"]
             h = item["h"]
-            if w + (padding * 2) > max_size or h + (padding * 2) > max_size:
-                return False
-            if x + w + padding > max_size:
-                x = int(padding)
-                y += row_h + int(padding)
-                row_h = 0
-            if y + h + padding > max_size:
-                return False
-            placements.append({
+            if w + (pad * 2) > max_size or h + (pad * 2) > max_size:
+                cls._logger.warning(
+                    "Skipping oversized sprite for atlas",
+                    path=item["rel_path"],
+                    width=w,
+                    height=h,
+                    max_size=max_size,
+                )
+                skipped_oversized.append(item["rel_path"])
+                continue
+            packable.append(item)
+
+        if not packable:
+            return False
+
+        def _new_page():
+            return {
+                "x": pad,
+                "y": pad,
+                "row_h": 0,
+                "w": pad,
+                "h": pad,
+                "placements": [],
+            }
+
+        pages_data = []
+        cur = _new_page()
+        for item in packable:
+            w = item["w"]
+            h = item["h"]
+            if cur["x"] + w + pad > max_size:
+                cur["x"] = pad
+                cur["y"] += cur["row_h"] + pad
+                cur["row_h"] = 0
+            if cur["y"] + h + pad > max_size:
+                if cur["placements"]:
+                    pages_data.append((cur["w"], cur["h"], cur["placements"]))
+                cur = _new_page()
+            cur["placements"].append({
                 "rel_path": item["rel_path"],
                 "surface": item["surface"],
-                "x": x,
-                "y": y,
+                "x": cur["x"],
+                "y": cur["y"],
                 "w": w,
                 "h": h,
             })
-            x += w + int(padding)
-            row_h = max(row_h, h)
-            atlas_w = max(atlas_w, x)
-            atlas_h = max(atlas_h, y + h + int(padding))
+            cur["x"] += w + pad
+            cur["row_h"] = max(cur["row_h"], h)
+            cur["w"] = max(cur["w"], cur["x"])
+            cur["h"] = max(cur["h"], cur["y"] + h + pad)
+
+        if cur["placements"]:
+            pages_data.append((cur["w"], cur["h"], cur["placements"]))
+
+        if not pages_data:
+            return False
 
         os.makedirs(atlas_dir, exist_ok=True)
-        atlas_surface = pygame.Surface((atlas_w, atlas_h), pygame.SRCALPHA, 32)
-        atlas_surface.fill((0, 0, 0, 0))
-
+        page_rel_paths = []
+        written_abs_paths = set()
         sprites = {}
-        for item in placements:
-            atlas_surface.blit(item["surface"], (item["x"], item["y"]))
-            sprites[item["rel_path"]] = {
-                "x": item["x"],
-                "y": item["y"],
-                "w": item["w"],
-                "h": item["h"],
-            }
 
-        pygame.image.save(atlas_surface, atlas_image_path)
+        for page_idx, (page_w, page_h, placements) in enumerate(pages_data):
+            page_abs = cls._atlas_page_path(atlas_dir, page_idx)
+            page_rel = cls._normalize_key(os.path.relpath(page_abs, project_path))
+            page_rel_paths.append(page_rel)
+            written_abs_paths.add(os.path.normpath(page_abs))
+
+            atlas_surface = pygame.Surface((page_w, page_h), pygame.SRCALPHA, 32)
+            atlas_surface.fill((0, 0, 0, 0))
+            for item in placements:
+                atlas_surface.blit(item["surface"], (item["x"], item["y"]))
+                sprites[item["rel_path"]] = {
+                    "page": page_idx,
+                    "x": item["x"],
+                    "y": item["y"],
+                    "w": item["w"],
+                    "h": item["h"],
+                }
+            pygame.image.save(atlas_surface, page_abs)
+
+        # Remove stale atlas page images from previous builds
+        try:
+            for existing_name in os.listdir(atlas_dir):
+                if existing_name.startswith("sprites_atlas") and existing_name.endswith(".png"):
+                    candidate = os.path.normpath(os.path.join(atlas_dir, existing_name))
+                    if candidate not in written_abs_paths:
+                        os.remove(candidate)
+        except OSError:
+            pass
 
         manifest_data = {
-            "atlas_image": cls._normalize_key(os.path.relpath(atlas_image_path, project_path)),
+            "atlas_image": page_rel_paths[0],
+            "pages": page_rel_paths,
+            "skipped": skipped_oversized,
             "source_signature": source_signature,
             "sprites": sprites,
         }
@@ -264,10 +327,21 @@ class ResourceManager:
             cls._atlas_manifest_mtime = 0.0
             return False
 
-        atlas_rel = data.get("atlas_image")
+        page_rels = data.get("pages")
+        if not isinstance(page_rels, list) or not page_rels:
+            atlas_rel = data.get("atlas_image")
+            page_rels = [atlas_rel] if atlas_rel else []
+
+        page_abs_by_idx = {}
+        for idx, rel in enumerate(page_rels):
+            if not rel:
+                continue
+            page_abs = os.path.normpath(os.path.join(project_path, rel))
+            if os.path.exists(page_abs):
+                page_abs_by_idx[idx] = page_abs
+
         sprites = data.get("sprites", {})
-        atlas_abs = os.path.normpath(os.path.join(project_path, atlas_rel)) if atlas_rel else ""
-        if not atlas_abs or not os.path.exists(atlas_abs):
+        if not page_abs_by_idx:
             cls._atlas_entries.clear()
             cls._atlas_surfaces.clear()
             cls._atlas_enabled = False
@@ -277,6 +351,16 @@ class ResourceManager:
         entries = {}
         for rel_path, rect_data in sprites.items():
             try:
+                page_idx = int(rect_data.get("page", 0))
+                atlas_abs = page_abs_by_idx.get(page_idx)
+                if not atlas_abs:
+                    atlas_rel_override = rect_data.get("atlas")
+                    if atlas_rel_override:
+                        cand = os.path.normpath(os.path.join(project_path, atlas_rel_override))
+                        if os.path.exists(cand):
+                            atlas_abs = cand
+                if not atlas_abs:
+                    continue
                 x = int(rect_data["x"])
                 y = int(rect_data["y"])
                 w = int(rect_data["w"])
@@ -465,6 +549,11 @@ class ResourceManager:
             stale_images = [k for k in cls._images if k not in used_image_paths]
             for k in stale_images:
                 del cls._images[k]
+            stale_sheets = [
+                ck for ck in cls._spritesheet_frames if ck[0] not in used_image_paths
+            ]
+            for ck in stale_sheets:
+                del cls._spritesheet_frames[ck]
         if used_sound_paths is not None:
             stale_sounds = [k for k in cls._sounds if k not in used_sound_paths]
             for k in stale_sounds:

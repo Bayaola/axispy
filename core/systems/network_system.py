@@ -71,7 +71,7 @@ class NetworkSystem(System):
         state = data.get("state", {})
         if not net_id_str or not state:
             return
-        for entity in self.world.entities:
+        for entity in self.world.get_entities_with(NetworkIdentityComponent):
             nid = entity.get_component(NetworkIdentityComponent)
             if nid and nid.network_id == net_id_str:
                 nid.receive_state(state)
