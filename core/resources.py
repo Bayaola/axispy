@@ -16,6 +16,7 @@ class ResourceManager:
     _atlas_manifest_mtime = 0.0
     _headless = False
     _logger = get_logger("resources")
+    _NATIVE_BGRA_MASKS = (0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000)
 
     @classmethod
     def set_headless(cls, headless: bool = True):
@@ -72,7 +73,20 @@ class ResourceManager:
         try:
             image = image.convert_alpha()
         except pygame.error:
-            pass
+            # When no display surface exists (e.g. SDL2 GPU mode), convert_alpha() raises
+            # pygame.error and leaves PNGs in RGBA byte order (R/B swapped vs SDL2 BGRA).
+            # Normalizing to native BGRA32 avoids slow per-pixel software swizzling.
+            try:
+                if (
+                    hasattr(image, "get_masks")
+                    and hasattr(pygame.image, "tobytes")
+                    and hasattr(pygame.image, "frombytes")
+                    and (image.get_bitsize() != 32 or image.get_masks() != cls._NATIVE_BGRA_MASKS)
+                ):
+                    raw = pygame.image.tobytes(image, "BGRA")
+                    image = pygame.image.frombytes(raw, image.get_size(), "BGRA")
+            except Exception:
+                pass
         return image
 
     @classmethod

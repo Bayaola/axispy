@@ -39,6 +39,8 @@ class RenderSystem(System):
         self._ui_cache_entity_count: int = -1
         self._cached_surface_size = self._surface_size()
         self._font_cache: dict[tuple, pygame.font.Font] = {}
+        self._text_surface_cache: OrderedDict[tuple, pygame.Surface] = OrderedDict()
+        self._text_surface_cache_max: int = 256
         self._sprite_scale_cache: OrderedDict[tuple, pygame.Surface] = OrderedDict()
         self._sprite_scale_cache_max: int = 512
         self.smooth_present = True
@@ -57,6 +59,35 @@ class RenderSystem(System):
         font = pygame.font.Font(font_path, font_size)
         self._font_cache[key] = font
         return font
+
+    def _get_text_surface(self, font_path, font_size: int, text: str, color) -> pygame.Surface:
+        """Return a cached rendered font surface to avoid per-frame rasterization."""
+        color_key = (int(color[0]), int(color[1]), int(color[2]))
+        text_str = str(text)
+        key = (font_path, int(font_size), text_str, color_key)
+        cached = self._text_surface_cache.get(key)
+        if cached is not None:
+            self._text_surface_cache.move_to_end(key)
+            return cached
+        font = self._get_font(font_path, int(font_size))
+        surf = font.render(text_str, True, color_key)
+        self._text_surface_cache[key] = surf
+        if len(self._text_surface_cache) > self._text_surface_cache_max:
+            self._text_surface_cache.popitem(last=False)
+        return surf
+
+    def _get_scaled_surface(self, src: pygame.Surface, width: int, height: int) -> pygame.Surface:
+        """Return an LRU-cached scaled copy of *src*."""
+        key = (id(src), int(width), int(height))
+        cached = self._sprite_scale_cache.get(key)
+        if cached is not None:
+            self._sprite_scale_cache.move_to_end(key)
+            return cached
+        scaled = pygame.transform.scale(src, (int(width), int(height)))
+        self._sprite_scale_cache[key] = scaled
+        if len(self._sprite_scale_cache) > self._sprite_scale_cache_max:
+            self._sprite_scale_cache.popitem(last=False)
+        return scaled
 
     def invalidate_sort_cache(self):
         """Invalidate cached layer-sorted entities (called when layers or entity layers change)."""
@@ -102,15 +133,7 @@ class RenderSystem(System):
         SliderComponent, ProgressBarComponent, CheckBoxComponent, TextRenderer,
     )
 
-    def render_ui(self, entities: list[Entity], viewport_rect=None):
-        # Render UI components in screen space (overlay)
-        # Using Transform as screen coordinates (pixels)
-        # When viewport_rect is provided, UI is mapped into that rect (editor WYSIWYG)
-        if not pygame.font.get_init():
-            pygame.font.init()
-
-        # P9-5: Collect UI entities via aggregate cache — only rebuild when
-        # entity count changes, avoiding 7 set unions every frame.
+    def _get_ui_entities(self, entities: list[Entity]) -> list[Entity]:
         if self.world:
             current_count = len(entities)
             if self._ui_entity_cache is not None and current_count == self._ui_cache_entity_count:
@@ -125,12 +148,19 @@ class RenderSystem(System):
                 self._ui_entity_cache = ui_entity_set
                 self._ui_cache_entity_count = current_count
             if not ui_entity_set:
-                return
+                return []
             sorted_all = self._get_sorted_entities(entities)
-            sorted_entities = [e for e in sorted_all if e in ui_entity_set]
-        else:
-            sorted_entities = self._get_sorted_entities(entities)
+            return [e for e in sorted_all if e in ui_entity_set]
+        return self._get_sorted_entities(entities)
 
+    def render_ui(self, entities: list[Entity], viewport_rect=None):
+        # Render UI components in screen space (overlay)
+        # Using Transform as screen coordinates (pixels)
+        # When viewport_rect is provided, UI is mapped into that rect (editor WYSIWYG)
+        if not pygame.font.get_init():
+            pygame.font.init()
+
+        sorted_entities = self._get_ui_entities(entities)
         if not sorted_entities:
             return
 
@@ -163,10 +193,10 @@ class RenderSystem(System):
             # 1. ImageRenderer (UI)
             ui_image = comps.get(ImageRenderer)
             if ui_image and ui_image.image:
-                w = ui_image.width * scale_x * sx
-                h = ui_image.height * scale_y * sy
+                w = int(ui_image.width * scale_x * sx)
+                h = int(ui_image.height * scale_y * sy)
                 if w > 0 and h > 0:
-                    scaled_img = pygame.transform.scale(ui_image.image, (int(w), int(h)))
+                    scaled_img = self._get_scaled_surface(ui_image.image, w, h)
                     if rotation != 0:
                         scaled_img = pygame.transform.rotate(scaled_img, -rotation)
                     self.surface.blit(scaled_img, (x, y))
@@ -185,8 +215,7 @@ class RenderSystem(System):
                 
                 if btn.text:
                     font_size = max(8, int(24 * min(sx, sy)))
-                    font = self._get_font(None, font_size)
-                    text_surf = font.render(btn.text, True, btn.text_color)
+                    text_surf = self._get_text_surface(None, font_size, btn.text, btn.text_color)
                     text_rect = text_surf.get_rect(center=rect.center)
                     self.surface.blit(text_surf, text_rect)
 
@@ -206,8 +235,7 @@ class RenderSystem(System):
                     color = (150, 150, 150)
                 
                 font_size = max(8, int(24 * min(sx, sy)))
-                font = self._get_font(None, font_size)
-                surf = font.render(text_str, True, color)
+                surf = self._get_text_surface(None, font_size, text_str, color)
                 self.surface.blit(surf, (x + 5 * sx, y + (h - surf.get_height()) // 2))
 
             # 4. SliderComponent
@@ -261,13 +289,12 @@ class RenderSystem(System):
             txt = comps.get(TextRenderer)
             if txt:
                 font_size = max(8, int(txt.font_size * min(sx, sy)))
-                font = self._get_font(txt.font_path, font_size)
-                surf = font.render(txt.text, True, txt.color)
+                surf = self._get_text_surface(txt.font_path, font_size, txt.text, txt.color)
                 
                 if scale_x != 1.0 or scale_y != 1.0:
                     w = surf.get_width() * scale_x
                     h = surf.get_height() * scale_y
-                    surf = pygame.transform.scale(surf, (int(w), int(h)))
+                    surf = self._get_scaled_surface(surf, max(1, int(w)), max(1, int(h)))
                 
                 if rotation != 0:
                     surf = pygame.transform.rotate(surf, -rotation)
@@ -561,16 +588,7 @@ class RenderSystem(System):
                 continue
 
             # RO-3: Cached sprite scaling (P9-6: LRU eviction instead of per-frame flush)
-            img_id = id(image_to_draw)
-            scale_key = (img_id, scaled_w, scaled_h)
-            image = self._sprite_scale_cache.get(scale_key)
-            if image is not None:
-                self._sprite_scale_cache.move_to_end(scale_key)
-            else:
-                image = pygame.transform.scale(image_to_draw, (scaled_w, scaled_h))
-                self._sprite_scale_cache[scale_key] = image
-                if len(self._sprite_scale_cache) > self._sprite_scale_cache_max:
-                    self._sprite_scale_cache.popitem(last=False)
+            image = self._get_scaled_surface(image_to_draw, scaled_w, scaled_h)
 
             flip_x = transform_values[3] < 0
             flip_y = transform_values[4] < 0
@@ -587,6 +605,496 @@ class RenderSystem(System):
             self.surface.blits(_blit_sequence, doreturn=False)
         self._render_particles_layer(camera_view, entities, ParticleEmitterComponent.LAYER_FRONT)
         self.surface.set_clip(clip_backup)
+
+    @staticmethod
+    def _resolve_drawable_sprite(comps: dict, transform_values: tuple):
+        sprite = comps.get(SpriteRenderer)
+        animator = comps.get(AnimatorComponent)
+        if not sprite and not animator:
+            return None, 0.0, 0.0
+        image_to_draw = None
+        width = 0.0
+        height = 0.0
+        if animator:
+            frame = animator.get_current_frame()
+            if frame is not None:
+                image_to_draw = frame
+                width = frame.get_width() * abs(transform_values[3])
+                height = frame.get_height() * abs(transform_values[4])
+        if image_to_draw is None and sprite:
+            image_to_draw = sprite.image
+            width = sprite.width
+            height = sprite.height
+        return image_to_draw, width, height
+
+    def _draw_sprite_entity_gpu(
+        self,
+        entity: Entity,
+        comps: dict,
+        transform: Transform,
+        gpu,
+        viewport: pygame.Rect,
+        vp_cx: float,
+        vp_cy: float,
+        cam_x: float,
+        cam_y: float,
+        cam_zoom: float,
+        cam_rotation: float,
+        cos_t: float,
+        sin_t: float,
+        pres_sx: float = 1.0,
+        pres_sy: float = 1.0,
+        off_x: float = 0.0,
+        off_y: float = 0.0,
+    ) -> bool:
+        transform_values = self._get_entity_transform_values(entity, transform)
+        if transform_values is None:
+            return False
+
+        image_to_draw, width, height = self._resolve_drawable_sprite(comps, transform_values)
+        if image_to_draw is None:
+            return False
+
+        design_w = width * cam_zoom
+        design_h = height * cam_zoom
+        if design_w <= 0 or design_h <= 0:
+            return False
+
+        dx = transform_values[0] - cam_x
+        dy = transform_values[1] - cam_y
+        design_scr_x = vp_cx + ((dx * cos_t) + (dy * sin_t)) * cam_zoom
+        design_scr_y = vp_cy + ((-dx * sin_t) + (dy * cos_t)) * cam_zoom
+
+        half_sprite = max(design_w, design_h) * 0.75
+        if (
+            design_scr_x + half_sprite < viewport.x
+            or design_scr_x - half_sprite > viewport.x + viewport.width
+            or design_scr_y + half_sprite < viewport.y
+            or design_scr_y - half_sprite > viewport.y + viewport.height
+        ):
+            return False
+
+        win_scr_x = off_x + (design_scr_x * pres_sx)
+        win_scr_y = off_y + (design_scr_y * pres_sy)
+        win_w = max(1, int(round(design_w * pres_sx)))
+        win_h = max(1, int(round(design_h * pres_sy)))
+        dest_rect = pygame.Rect(
+            int(round(win_scr_x - win_w * 0.5)),
+            int(round(win_scr_y - win_h * 0.5)),
+            win_w,
+            win_h,
+        )
+        flip_x = transform_values[3] < 0
+        flip_y = transform_values[4] < 0
+        relative_rotation = transform_values[2] - cam_rotation
+        return gpu.draw_sprite(
+            image_to_draw,
+            dest_rect,
+            angle=relative_rotation,
+            flip_x=flip_x,
+            flip_y=flip_y,
+        )
+
+    def _render_tilemap_gpu(
+        self,
+        transform: Transform,
+        tilemap: TilemapComponent,
+        camera_view: dict,
+        gpu,
+        pres_sx: float = 1.0,
+        pres_sy: float = 1.0,
+        off_x: float = 0.0,
+        off_y: float = 0.0,
+    ):
+        frames = tilemap.get_tileset_frames()
+        if not frames:
+            return
+        tilemap.ensure_layer_sizes()
+
+        cell_w = max(1, int(getattr(tilemap, "cell_width", tilemap.tileset.tile_width)))
+        cell_h = max(1, int(getattr(tilemap, "cell_height", tilemap.tileset.tile_height)))
+        origin_x = float(transform.x)
+        origin_y = float(transform.y)
+
+        viewport = camera_view["viewport"]
+        corners = (
+            self.screen_to_world(float(viewport.left), float(viewport.top), camera_view=camera_view),
+            self.screen_to_world(float(viewport.right), float(viewport.top), camera_view=camera_view),
+            self.screen_to_world(float(viewport.right), float(viewport.bottom), camera_view=camera_view),
+            self.screen_to_world(float(viewport.left), float(viewport.bottom), camera_view=camera_view),
+        )
+        start_tx = int((min(c[0] for c in corners) - origin_x) // cell_w) - 1
+        end_tx = int((max(c[0] for c in corners) - origin_x) // cell_w) + 1
+        start_ty = int((min(c[1] for c in corners) - origin_y) // cell_h) - 1
+        end_ty = int((max(c[1] for c in corners) - origin_y) // cell_h) + 1
+
+        cam_vx = float(camera_view["x"])
+        cam_vy = float(camera_view["y"])
+        cam_rotation = float(camera_view["rotation"])
+        cam_rot_rad = math.radians(cam_rotation)
+        cos_t = math.cos(cam_rot_rad)
+        sin_t = math.sin(cam_rot_rad)
+        cam_zoom = max(0.01, float(camera_view["zoom"]))
+        vp_cx = viewport.x + viewport.width * 0.5
+        vp_cy = viewport.y + viewport.height * 0.5
+        half_win_w = cell_w * 0.5 * cam_zoom * pres_sx
+        half_win_h = cell_h * 0.5 * cam_zoom * pres_sy
+
+        for layer in tilemap.layers:
+            if not getattr(layer, "visible", True):
+                continue
+            for ty in range(start_ty, end_ty + 1):
+                world_y = origin_y + (ty * cell_h) + (cell_h * 0.5)
+                dy = world_y - cam_vy
+                for tx in range(start_tx, end_tx + 1):
+                    tile_id = layer.get_world(tx, ty)
+                    if not tile_id:
+                        continue
+                    frame_index = int(tile_id) - 1
+                    if frame_index < 0 or frame_index >= len(frames):
+                        continue
+                    world_x = origin_x + (tx * cell_w) + (cell_w * 0.5)
+                    dx = world_x - cam_vx
+                    sx = vp_cx + (dx * cos_t + dy * sin_t) * cam_zoom
+                    sy = vp_cy + (-dx * sin_t + dy * cos_t) * cam_zoom
+                    win_cx = off_x + (sx * pres_sx)
+                    win_cy = off_y + (sy * pres_sy)
+                    x0 = int(math.floor(win_cx - half_win_w))
+                    y0 = int(math.floor(win_cy - half_win_h))
+                    x1 = int(math.ceil(win_cx + half_win_w))
+                    y1 = int(math.ceil(win_cy + half_win_h))
+                    dest_rect = pygame.Rect(x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+                    gpu.draw_sprite(frames[frame_index], dest_rect, angle=-cam_rotation)
+
+    def _render_particles_gpu(
+        self,
+        camera_view: dict,
+        entities: list[Entity],
+        layer: str,
+        gpu,
+        pres_sx: float = 1.0,
+        pres_sy: float = 1.0,
+        off_x: float = 0.0,
+        off_y: float = 0.0,
+    ):
+        if self.world:
+            particle_entities = self.world.get_entities_with(Transform, ParticleEmitterComponent)
+        else:
+            particle_entities = entities
+        if not particle_entities:
+            return
+
+        cam_x = camera_view["x"]
+        cam_y = camera_view["y"]
+        cam_zoom = max(0.01, camera_view["zoom"])
+        viewport = camera_view["viewport"]
+        vp_cx = viewport.x + viewport.width * 0.5
+        vp_cy = viewport.y + viewport.height * 0.5
+        theta = math.radians(camera_view["rotation"])
+        cos_t = math.cos(theta)
+        sin_t = math.sin(theta)
+        SCALE_PRES = max(0.01, (pres_sx + pres_sy) * 0.5)
+
+        for entity in particle_entities:
+            if not entity.is_visible():
+                continue
+            comps = entity.components
+            transform = comps.get(Transform)
+            emitter = comps.get(ParticleEmitterComponent)
+            if not transform or not emitter or emitter.render_layer != layer:
+                continue
+            transform_values = self._get_entity_transform_values(entity, transform)
+            if transform_values is None:
+                continue
+            state = emitter._particle_state
+            if not state or state["alive"] <= 0:
+                continue
+
+            alive = state["alive"]
+            s_x = state["x"]; s_y = state["y"]
+            s_age = state["age"]; s_life = state["life"]
+            s_size0 = state["size0"]; s_size1 = state["size1"]
+            s_r0 = state["r0"]; s_g0 = state["g0"]; s_b0 = state["b0"]; s_a0 = state["a0"]
+            s_r1 = state["r1"]; s_g1 = state["g1"]; s_b1 = state["b1"]; s_a1 = state["a1"]
+            tx_0 = transform_values[0] if emitter.local_space else 0.0
+            ty_0 = transform_values[1] if emitter.local_space else 0.0
+            shape = emitter.shape
+            blend_mode = pygame.BLENDMODE_ADD if emitter.blend_additive else pygame.BLENDMODE_BLEND
+            SHAPE_PIXEL = ParticleEmitterComponent.SHAPE_PIXEL
+            SHAPE_SQUARE = ParticleEmitterComponent.SHAPE_SQUARE
+
+            for i in range(alive):
+                life = s_life[i]
+                if life <= 0:
+                    continue
+                t = min(1.0, s_age[i] / life)
+                a = int(s_a0[i] + ((s_a1[i] - s_a0[i]) * t))
+                if a <= 0:
+                    continue
+                r = int(s_r0[i] + ((s_r1[i] - s_r0[i]) * t))
+                g = int(s_g0[i] + ((s_g1[i] - s_g0[i]) * t))
+                b = int(s_b0[i] + ((s_b1[i] - s_b0[i]) * t))
+                px = s_x[i] + tx_0 - cam_x
+                py = s_y[i] + ty_0 - cam_y
+                sx = vp_cx + (px * cos_t + py * sin_t) * cam_zoom
+                sy = vp_cy + (-px * sin_t + py * cos_t) * cam_zoom
+                wx = off_x + sx * pres_sx
+                wy = off_y + sy * pres_sy
+
+                if shape == SHAPE_PIXEL:
+                    pw = max(1, int(round(pres_sx)))
+                    ph = max(1, int(round(pres_sy)))
+                    gpu.fill_rect(pygame.Rect(int(wx), int(wy), pw, ph), (r, g, b, a))
+                    continue
+
+                size = s_size0[i] + ((s_size1[i] - s_size0[i]) * t)
+                radius = max(1, int(size * cam_zoom * 0.5 * SCALE_PRES))
+                if shape == SHAPE_SQUARE:
+                    side = max(1, radius * 2)
+                    gpu.fill_rect(pygame.Rect(int(wx - radius), int(wy - radius), side, side), (r, g, b, a))
+                    continue
+
+                design_radius = max(1, int(size * cam_zoom * 0.5))
+                particle_surface = self._get_particle_surface(design_radius, r, g, b, a)
+                side = max(1, radius * 2)
+                gpu.draw_sprite(
+                    particle_surface,
+                    pygame.Rect(int(wx - radius), int(wy - radius), side, side),
+                    blend_mode=blend_mode,
+                )
+
+    def render_ui_gpu(self, entities: list[Entity], presentation_rect: pygame.Rect | None = None, gpu_renderer=None):
+        """Render UI components directly via SDL2 GPURenderer."""
+        gpu = gpu_renderer if gpu_renderer is not None else self.gpu_renderer
+        if gpu is None or gpu.renderer is None:
+            return
+        if not pygame.font.get_init():
+            pygame.font.init()
+
+        sorted_entities = self._get_ui_entities(entities)
+        if not sorted_entities:
+            return
+
+        design_w, design_h = self._get_design_size()
+        pres_rect = presentation_rect if presentation_rect is not None else pygame.Rect(0, 0, design_w, design_h)
+        if pres_rect.width <= 0 or pres_rect.height <= 0:
+            return
+        sx = pres_rect.width / max(1, design_w)
+        sy = pres_rect.height / max(1, design_h)
+
+        win_w, win_h = gpu.window_size
+        clipped = pres_rect.clip(pygame.Rect(0, 0, max(1, win_w), max(1, win_h)))
+        if clipped.width <= 0 or clipped.height <= 0:
+            return
+        use_clip = clipped != pygame.Rect(0, 0, win_w, win_h)
+        if use_clip:
+            gpu.renderer.set_viewport(clipped)
+            ox = float(pres_rect.x - clipped.x)
+            oy = float(pres_rect.y - clipped.y)
+        else:
+            ox = float(pres_rect.x)
+            oy = float(pres_rect.y)
+
+        min_scale = min(sx, sy)
+        try:
+            for entity in sorted_entities:
+                if not entity.is_visible():
+                    continue
+                comps = entity.components
+                transform = comps.get(Transform)
+                if not transform:
+                    continue
+                tv = self._get_entity_transform_values(entity, transform)
+                x = ox + tv[0] * sx
+                y = oy + tv[1] * sy
+                rotation = tv[2]
+                scale_x = tv[3]
+                scale_y = tv[4]
+
+                ui_image = comps.get(ImageRenderer)
+                if ui_image and ui_image.image:
+                    w = int(round(ui_image.width * scale_x * sx))
+                    h = int(round(ui_image.height * scale_y * sy))
+                    if w > 0 and h > 0:
+                        gpu.draw_sprite(ui_image.image, pygame.Rect(int(round(x)), int(round(y)), w, h), angle=rotation)
+
+                btn = comps.get(ButtonComponent)
+                if btn:
+                    w = max(1, int(round(btn.width * scale_x * sx)))
+                    h = max(1, int(round(btn.height * scale_y * sy)))
+                    rect = pygame.Rect(int(round(x)), int(round(y)), w, h)
+                    color = btn.pressed_color if btn.is_pressed else (btn.hover_color if btn.is_hovered else btn.normal_color)
+                    gpu.fill_rect(rect, color)
+                    if btn.text:
+                        font_size = max(8, int(24 * min_scale))
+                        text_surf = self._get_text_surface(None, font_size, btn.text, btn.text_color)
+                        text_rect = text_surf.get_rect(center=rect.center)
+                        gpu.draw_sprite(text_surf, text_rect)
+
+                inp = comps.get(TextInputComponent)
+                if inp:
+                    w = max(1, int(round(inp.width * scale_x * sx)))
+                    h = max(1, int(round(inp.height * scale_y * sy)))
+                    rect = pygame.Rect(int(round(x)), int(round(y)), w, h)
+                    gpu.fill_rect(rect, inp.bg_color)
+                    gpu.draw_rect(rect, (0, 0, 0))
+                    text_str = inp.text
+                    color = inp.text_color
+                    if not text_str and inp.placeholder:
+                        text_str = inp.placeholder
+                        color = (150, 150, 150)
+                    font_size = max(8, int(24 * min_scale))
+                    text_surf = self._get_text_surface(None, font_size, text_str, color)
+                    gpu.draw_sprite(
+                        text_surf,
+                        pygame.Rect(int(round(x + 5 * sx)), int(round(y + (h - text_surf.get_height()) * 0.5)), text_surf.get_width(), text_surf.get_height()),
+                    )
+
+                slider = comps.get(SliderComponent)
+                if slider:
+                    w = max(1, int(round(slider.width * scale_x * sx)))
+                    h = max(1, int(round(slider.height * scale_y * sy)))
+                    gpu.fill_rect(pygame.Rect(int(round(x)), int(round(y)), w, h), slider.track_color)
+                    val_range = (slider.max_value - slider.min_value) or 1
+                    pct = max(0.0, min(1.0, (slider.value - slider.min_value) / val_range))
+                    handle_w = max(1, int(round(10 * sx)))
+                    handle_x = int(round(x + (pct * w) - (handle_w * 0.5)))
+                    handle_rect = pygame.Rect(handle_x, int(round(y - 5 * sy)), handle_w, max(1, int(round(h + 10 * sy))))
+                    gpu.fill_rect(handle_rect, slider.handle_color)
+
+                pbar = comps.get(ProgressBarComponent)
+                if pbar:
+                    w = max(1, int(round(pbar.width * scale_x * sx)))
+                    h = max(1, int(round(pbar.height * scale_y * sy)))
+                    gpu.fill_rect(pygame.Rect(int(round(x)), int(round(y)), w, h), pbar.bg_color)
+                    val_range = (pbar.max_value - pbar.min_value) or 1
+                    pct = max(0.0, min(1.0, (pbar.value - pbar.min_value) / val_range))
+                    fill_w = int(round(w * pct))
+                    if fill_w > 0:
+                        gpu.fill_rect(pygame.Rect(int(round(x)), int(round(y)), fill_w, h), pbar.fill_color)
+
+                chk = comps.get(CheckBoxComponent)
+                if chk:
+                    size = max(1, int(round(chk.size * scale_x * min_scale)))
+                    rect = pygame.Rect(int(round(x)), int(round(y)), size, size)
+                    gpu.fill_rect(rect, chk.checked_color if chk.checked else chk.unchecked_color)
+                    gpu.draw_rect(rect, (0, 0, 0))
+                    if chk.checked and size > 4:
+                        gpu.fill_rect(rect.inflate(-4, -4), (255, 255, 255))
+
+                txt = comps.get(TextRenderer)
+                if txt:
+                    font_size = max(8, int(txt.font_size * min_scale))
+                    surf = self._get_text_surface(txt.font_path, font_size, txt.text, txt.color)
+                    tw = max(1, int(round(surf.get_width() * abs(scale_x))))
+                    th = max(1, int(round(surf.get_height() * abs(scale_y))))
+                    gpu.draw_sprite(
+                        surf,
+                        pygame.Rect(int(round(x)), int(round(y)), tw, th),
+                        angle=rotation,
+                        flip_x=scale_x < 0,
+                        flip_y=scale_y < 0,
+                    )
+        finally:
+            if use_clip:
+                gpu.renderer.set_viewport(None)
+
+    def render_frame_gpu(
+        self,
+        entities: list[Entity],
+        dt: float = 0.0,
+        presentation_rect: pygame.Rect | None = None,
+        interpolation_alpha: float = 1.0,
+        skip_ui: bool | None = None,
+        gpu_renderer=None,
+    ) -> None:
+        """Render the full scene (cameras, tilemaps, sprites, particles, UI) on GPURenderer."""
+        gpu = gpu_renderer if gpu_renderer is not None else self.gpu_renderer
+        if gpu is None or gpu.renderer is None:
+            return
+        self.interpolation_alpha = max(0.0, min(1.0, float(interpolation_alpha)))
+        self._cached_surface_size = self._surface_size()
+
+        design_w, design_h = self._get_design_size()
+        pres_rect = presentation_rect if presentation_rect is not None else pygame.Rect(0, 0, design_w, design_h)
+        if pres_rect.width <= 0 or pres_rect.height <= 0:
+            return
+        pres_sx = pres_rect.width / max(1, design_w)
+        pres_sy = pres_rect.height / max(1, design_h)
+        pres_ox = float(pres_rect.x)
+        pres_oy = float(pres_rect.y)
+
+        win_w, win_h = gpu.window_size
+        win_bounds = pygame.Rect(0, 0, max(1, win_w), max(1, win_h))
+        sorted_entities = self._get_sorted_entities(entities)
+
+        for camera_view in self.get_camera_views(entities, dt):
+            viewport = camera_view["viewport"]
+            if viewport.width <= 0 or viewport.height <= 0:
+                continue
+            vx = int(math.floor(pres_ox + viewport.x * pres_sx))
+            vy = int(math.floor(pres_oy + viewport.y * pres_sy))
+            vr = int(math.ceil(pres_ox + viewport.right * pres_sx))
+            vb = int(math.ceil(pres_oy + viewport.bottom * pres_sy))
+            clipped = pygame.Rect(vx, vy, max(0, vr - vx), max(0, vb - vy)).clip(win_bounds)
+            if clipped.width <= 0 or clipped.height <= 0:
+                continue
+
+            use_clip = clipped != win_bounds
+            if use_clip:
+                gpu.renderer.set_viewport(clipped)
+                off_x = pres_ox - clipped.x
+                off_y = pres_oy - clipped.y
+            else:
+                off_x = pres_ox
+                off_y = pres_oy
+
+            cam_zoom = camera_view["zoom"]
+            vp_cx = viewport.x + viewport.width * 0.5
+            vp_cy = viewport.y + viewport.height * 0.5
+            cam_rotation = camera_view["rotation"]
+            theta = math.radians(cam_rotation)
+            cos_t = math.cos(theta)
+            sin_t = math.sin(theta)
+            cam_x = camera_view["x"]
+            cam_y = camera_view["y"]
+
+            try:
+                self._render_particles_gpu(
+                    camera_view, entities, ParticleEmitterComponent.LAYER_BEHIND,
+                    gpu, pres_sx=pres_sx, pres_sy=pres_sy, off_x=off_x, off_y=off_y,
+                )
+                for entity in sorted_entities:
+                    if not entity.is_visible():
+                        continue
+                    comps = entity.components
+                    transform = comps.get(Transform)
+                    if not transform:
+                        continue
+                    tilemap = comps.get(TilemapComponent)
+                    if tilemap:
+                        self._render_tilemap_gpu(
+                            transform, tilemap, camera_view, gpu,
+                            pres_sx=pres_sx, pres_sy=pres_sy, off_x=off_x, off_y=off_y,
+                        )
+                        continue
+                    if SpriteRenderer in comps or AnimatorComponent in comps:
+                        self._draw_sprite_entity_gpu(
+                            entity, comps, transform, gpu, viewport,
+                            vp_cx, vp_cy, cam_x, cam_y, cam_zoom, cam_rotation, cos_t, sin_t,
+                            pres_sx=pres_sx, pres_sy=pres_sy, off_x=off_x, off_y=off_y,
+                        )
+                self._render_particles_gpu(
+                    camera_view, entities, ParticleEmitterComponent.LAYER_FRONT,
+                    gpu, pres_sx=pres_sx, pres_sy=pres_sy, off_x=off_x, off_y=off_y,
+                )
+            finally:
+                if use_clip:
+                    gpu.renderer.set_viewport(None)
+
+        should_skip_ui = self.skip_ui_render if skip_ui is None else bool(skip_ui)
+        if not should_skip_ui:
+            self.render_ui_gpu(entities, presentation_rect=pres_rect, gpu_renderer=gpu)
 
     def render_sprites_gpu(self, camera_view: dict, entities: list[Entity], gpu_renderer=None) -> int:
         """Draw frustum-culled sprites for *camera_view* directly on the SDL2 GPU backend."""
@@ -614,67 +1122,11 @@ class RenderSystem(System):
                 continue
             comps = entity.components
             transform = comps.get(Transform)
-            if not transform:
+            if not transform or (SpriteRenderer not in comps and AnimatorComponent not in comps):
                 continue
-            sprite = comps.get(SpriteRenderer)
-            animator = comps.get(AnimatorComponent)
-            if not sprite and not animator:
-                continue
-
-            transform_values = self._get_entity_transform_values(entity, transform)
-            if transform_values is None:
-                continue
-
-            dx = transform_values[0] - cam_x
-            dy = transform_values[1] - cam_y
-            scr_x = vp_cx + ((dx * cos_t) + (dy * sin_t)) * cam_zoom
-            scr_y = vp_cy + ((-dx * sin_t) + (dy * cos_t)) * cam_zoom
-
-            image_to_draw = None
-            width = 0.0
-            height = 0.0
-            if animator:
-                frame = animator.get_current_frame()
-                if frame is not None:
-                    image_to_draw = frame
-                    width = frame.get_width() * abs(transform_values[3])
-                    height = frame.get_height() * abs(transform_values[4])
-            if image_to_draw is None and sprite:
-                image_to_draw = sprite.image
-                width = sprite.width
-                height = sprite.height
-            if image_to_draw is None:
-                continue
-
-            scaled_w = int(width * cam_zoom)
-            scaled_h = int(height * cam_zoom)
-            if scaled_w <= 0 or scaled_h <= 0:
-                continue
-
-            half_sprite = max(scaled_w, scaled_h) * 0.75
-            if (
-                scr_x + half_sprite < viewport.x
-                or scr_x - half_sprite > viewport.x + viewport.width
-                or scr_y + half_sprite < viewport.y
-                or scr_y - half_sprite > viewport.y + viewport.height
-            ):
-                continue
-
-            dest_rect = pygame.Rect(
-                int(scr_x - scaled_w * 0.5),
-                int(scr_y - scaled_h * 0.5),
-                scaled_w,
-                scaled_h,
-            )
-            flip_x = transform_values[3] < 0
-            flip_y = transform_values[4] < 0
-            relative_rotation = transform_values[2] - cam_rotation
-            if gpu.draw_sprite(
-                image_to_draw,
-                dest_rect,
-                angle=relative_rotation,
-                flip_x=flip_x,
-                flip_y=flip_y,
+            if self._draw_sprite_entity_gpu(
+                entity, comps, transform, gpu, viewport,
+                vp_cx, vp_cy, cam_x, cam_y, cam_zoom, cam_rotation, cos_t, sin_t,
             ):
                 drawn += 1
         return drawn

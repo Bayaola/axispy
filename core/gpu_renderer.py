@@ -154,10 +154,33 @@ class GPURenderer:
         if self.renderer is not None:
             self.renderer.present()
 
+    def _set_draw_color_and_blend(self, color: tuple[int, ...]) -> None:
+        r = int(color[0])
+        g = int(color[1])
+        b = int(color[2])
+        a = int(color[3]) if len(color) >= 4 else 255
+        if a < 255:
+            self.renderer.draw_blend_mode = pygame.BLENDMODE_BLEND
+        else:
+            self.renderer.draw_blend_mode = pygame.BLENDMODE_NONE
+        self.renderer.draw_color = (r, g, b, a)
+
+    def fill_rect(self, rect: pygame.Rect | tuple[float, float, float, float], color: tuple[int, ...]) -> None:
+        if self.renderer is None:
+            return
+        self._set_draw_color_and_blend(color)
+        self.renderer.fill_rect(rect)
+
+    def draw_rect(self, rect: pygame.Rect | tuple[float, float, float, float], color: tuple[int, ...]) -> None:
+        if self.renderer is None:
+            return
+        self._set_draw_color_and_blend(color)
+        self.renderer.draw_rect(rect)
+
     def draw_sprite(
         self,
         surface: pygame.Surface,
-        dest_rect: pygame.Rect | tuple[int, int, int, int],
+        dest_rect: pygame.Rect | tuple[float, float, float, float],
         srcrect: pygame.Rect | tuple[int, int, int, int] | None = None,
         angle: float = 0.0,
         origin: tuple[float, float] | None = None,
@@ -165,6 +188,7 @@ class GPURenderer:
         flip_y: bool = False,
         alpha: int = 255,
         color: tuple[int, int, int] | None = None,
+        blend_mode: int | None = None,
     ) -> bool:
         """Render *surface* as a hardware-accelerated textured quad."""
         tex = self.get_texture(surface)
@@ -175,6 +199,10 @@ class GPURenderer:
             tex.color = (int(color[0]), int(color[1]), int(color[2]))
         else:
             tex.color = (255, 255, 255)
+        prev_blend = None
+        if blend_mode is not None:
+            prev_blend = tex.blend_mode
+            tex.blend_mode = blend_mode
         tex.draw(
             srcrect=srcrect,
             dstrect=dest_rect,
@@ -183,6 +211,8 @@ class GPURenderer:
             flip_x=bool(flip_x),
             flip_y=bool(flip_y),
         )
+        if prev_blend is not None and prev_blend != blend_mode:
+            tex.blend_mode = prev_blend
         return True
 
     def present_surface(

@@ -152,3 +152,73 @@ class TestGPURenderer:
         fb_player._init_display()
         assert fb_player.gpu_renderer is None
         assert fb_player.screen is not None
+
+    def test_render_frame_gpu_tilemap_ui_cache_and_lighting_fallback(self, gpu_dummy_env):
+        from core.components import ButtonComponent, PointLight2D, TextRenderer, TileLayer, TilemapComponent, Tileset
+        from core.systems.lighting_system import LightingSystem
+
+        gpu = GPURenderer.create(width=640, height=360, hidden=True)
+        try:
+            world = World()
+            cam = world.create_entity("Cam")
+            cam.add_component(Transform(0.0, 0.0))
+            cam.add_component(CameraComponent(active=True))
+
+            tile_surf = pygame.Surface((32, 32), pygame.SRCALPHA, 32)
+            tile_surf.fill((40, 120, 200, 255))
+            tm_ent = world.create_entity("Map")
+            tm_ent.add_component(Transform(-32.0, -32.0))
+            tm = TilemapComponent(
+                map_width=2,
+                map_height=2,
+                tileset=Tileset(tile_width=32, tile_height=32),
+                layers=[TileLayer(name="Base", width=2, height=2, tiles=[1, 1, 1, 0])],
+            )
+            tm._tileset_cache_key = ("", 32, 32, 0, 0)
+            tm._tileset_frames = [tile_surf]
+            tm_ent.add_component(tm)
+
+            sp_ent = world.create_entity("Hero")
+            sp_ent.add_component(Transform(0.0, 0.0))
+            sr = SpriteRenderer(width=16, height=16)
+            sr.image = tile_surf
+            sp_ent.add_component(sr)
+
+            txt_ent = world.create_entity("Score")
+            txt_ent.add_component(Transform(12.0, 10.0))
+            txt_ent.add_component(TextRenderer(text="SCORE: 10", font_size=24))
+
+            btn_ent = world.create_entity("Btn")
+            btn_ent.add_component(Transform(20.0, 50.0))
+            btn_ent.add_component(ButtonComponent(width=100, height=30, text="Go"))
+
+            rs = RenderSystem(pygame.Surface((320, 180), pygame.SRCALPHA))
+            rs.design_size = (320, 180)
+            rs.set_gpu_renderer(gpu)
+            world.add_system(rs)
+
+            pres = pygame.Rect(0, 0, 640, 360)
+            gpu.begin_frame((0, 0, 0, 255))
+            gpu.fill_rect(pres, (20, 30, 40, 255))
+            rs.render_frame_gpu(world.entities, dt=0.016, presentation_rect=pres)
+            gpu.end_frame()
+
+            cached_text = rs._get_text_surface(None, 48, "SCORE: 10", (255, 255, 255))
+            assert cached_text is rs._get_text_surface(None, 48, "SCORE: 10", (255, 255, 255))
+
+            # Direct GPU guard disables itself when an active light is present
+            player = RuntimePlayer(web_mode=False)
+            player.gpu_renderer = gpu
+            player.render_system = rs
+            player.lighting_system = LightingSystem(rs.surface)
+            player.scene = Scene("S")
+            player.scene.world = world
+            assert player._can_render_direct_gpu() is True
+
+            light_ent = world.create_entity("Lamp")
+            light_ent.add_component(Transform(0.0, 0.0))
+            light_ent.add_component(PointLight2D(radius=120.0))
+            assert player._can_render_direct_gpu() is False
+        finally:
+            gpu.close()
+            pygame.quit()

@@ -162,17 +162,20 @@ class LightingSystem(System):
                         return view["x"], view["y"], view["zoom"], view["rotation"]
         return 0.0, 0.0, 1.0, 0.0
 
-    def update(self, dt: float, entities: list[Entity]):
+    def has_active_lights(self, world=None) -> bool:
+        """Return True when lighting is enabled and at least one light exists."""
         if not self.enabled:
-            return
-        # Only render if there are any lights in the scene
-        has_lights = False
-        if self.world:
-            for lt in (PointLight2D, SpotLight2D):
-                if self.world._component_cache.get(lt):
-                    has_lights = True
-                    break
-        if not has_lights:
+            return False
+        target_world = world if world is not None else self.world
+        if not target_world:
+            return False
+        for lt in (PointLight2D, SpotLight2D):
+            if target_world._component_cache.get(lt):
+                return True
+        return False
+
+    def update(self, dt: float, entities: list[Entity]):
+        if not self.has_active_lights():
             return
 
         light_map = self._ensure_light_map()

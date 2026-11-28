@@ -4,6 +4,7 @@ import sys
 import os
 import json
 import math
+import time
 from collections import deque
 from core.scene import Scene
 from core.systems import RenderSystem, AnimationSystem, ParticleSystem, LightingSystem
@@ -267,7 +268,7 @@ class RuntimePlayer:
         self.use_virtual_surface = self.stretch_mode != "disabled"
         if self.gpu_renderer is not None:
             surf_w, surf_h = (self.design_width, self.design_height) if self.use_virtual_surface else self._display_size()
-            self.render_surface = pygame.Surface((max(1, surf_w), max(1, surf_h)))
+            self.render_surface = pygame.Surface((max(1, surf_w), max(1, surf_h)), pygame.SRCALPHA)
         else:
             self.render_surface = pygame.Surface((self.design_width, self.design_height)) if self.use_virtual_surface else self.screen
         self.render_system = RenderSystem(self.render_surface)
@@ -481,6 +482,56 @@ class RuntimePlayer:
         if mapped is None:
             return None
         return self.render_system.screen_to_world(mapped[0], mapped[1], entities=self.scene.world.entities)
+
+    def _resize_gpu_render_surface(self):
+        if self.use_virtual_surface:
+            return
+        rw, rh = self._display_size()
+        self.render_surface = pygame.Surface((max(1, rw), max(1, rh)), pygame.SRCALPHA)
+        self.render_system.surface = self.render_surface
+        self.lighting_system.surface = self.render_surface
+
+    def _can_render_direct_gpu(self) -> bool:
+        if self.gpu_renderer is None or self.render_system is None or self.scene is None:
+            return False
+        if self.physics_debug_mode or DebugOverlay.enabled:
+            return False
+        if self.lighting_system and self.lighting_system.has_active_lights(self.scene.world):
+            return False
+        return True
+
+    def _render_frame_direct_gpu(self, frame_dt: float, alpha: float) -> None:
+        gpu = self.gpu_renderer
+        if self.use_virtual_surface:
+            pres_rect = self.presentation_rect
+        else:
+            w, h = self._display_size()
+            pres_rect = pygame.Rect(0, 0, w, h)
+        if pres_rect.width <= 0 or pres_rect.height <= 0:
+            return
+
+        world = self.scene.world
+        profiling = getattr(world, "_profiling_enabled", False)
+        t0 = time.perf_counter() if profiling else 0.0
+
+        gpu.begin_frame((0, 0, 0, 255))
+        bg = self.bg_color
+        gpu.fill_rect(pres_rect, (bg[0], bg[1], bg[2], 255))
+        self.render_system.render_frame_gpu(
+            world.entities,
+            dt=frame_dt,
+            presentation_rect=pres_rect,
+            interpolation_alpha=alpha,
+            gpu_renderer=gpu,
+        )
+        trans_alpha = int(max(0, min(255, getattr(self._scene_transition, "_alpha", 0))))
+        if trans_alpha > 0:
+            tc = self._scene_transition.color
+            gpu.fill_rect(pres_rect, (tc[0], tc[1], tc[2], trans_alpha))
+        gpu.end_frame()
+
+        if profiling:
+            world._system_timings["RenderSystem"] = time.perf_counter() - t0
 
     def present_frame(self):
         if self.gpu_renderer is not None:
@@ -818,21 +869,14 @@ class RuntimePlayer:
                         self.screen = pygame.display.set_mode((event.w, event.h), self.flags)
                         if not self.use_virtual_surface:
                             self.render_system.surface = self.screen
-                    elif not self.use_virtual_surface:
-                        rw, rh = self._display_size()
-                        self.render_surface = pygame.Surface((rw, rh))
-                        self.render_system.surface = self.render_surface
-                        self.lighting_system.surface = self.render_surface
+                    else:
+                        self._resize_gpu_render_surface()
                     self.update_presentation_rect()
                 elif event.type in (
                     getattr(pygame, "WINDOWSIZECHANGED", -1),
                     getattr(pygame, "WINDOWRESIZED", -1),
                 ) and self.gpu_renderer is not None and self.window_resizable:
-                    if not self.use_virtual_surface:
-                        rw, rh = self._display_size()
-                        self.render_surface = pygame.Surface((rw, rh))
-                        self.render_system.surface = self.render_surface
-                        self.lighting_system.surface = self.render_surface
+                    self._resize_gpu_render_surface()
                     self.update_presentation_rect()
 
             requested_scene_name = getattr(self.scene.world, "_requested_scene_name", "")
@@ -873,17 +917,23 @@ class RuntimePlayer:
 
             alpha = self.accumulator / self.fixed_dt
 
-            self.render_system.surface.fill(self.bg_color)
-            self.scene.world.render(frame_dt, alpha)
-            if self.physics_debug_mode:
-                self.draw_physics_debug()
-            self._scene_transition.draw(self.render_system.surface)
-            # P11-6: Debug overlay
             DebugOverlay.update(frame_dt, self.scene.world)
-            DebugOverlay.draw(self.render_system.surface)
-            self.present_frame()
-            if self.gpu_renderer is None:
-                pygame.display.flip()
+            if self._can_render_direct_gpu():
+                self._render_frame_direct_gpu(frame_dt, alpha)
+            else:
+                if self.render_system.surface.get_flags() & pygame.SRCALPHA:
+                    self.render_system.surface.fill((self.bg_color[0], self.bg_color[1], self.bg_color[2], 255))
+                else:
+                    self.render_system.surface.fill(self.bg_color)
+                self.scene.world.render(frame_dt, alpha)
+                if self.physics_debug_mode:
+                    self.draw_physics_debug()
+                self._scene_transition.draw(self.render_system.surface)
+                # P11-6: Debug overlay
+                DebugOverlay.draw(self.render_system.surface)
+                self.present_frame()
+                if self.gpu_renderer is None:
+                    pygame.display.flip()
             if self.web_mode:
                 await asyncio.sleep(0)
             

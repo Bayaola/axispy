@@ -129,3 +129,15 @@ class TestMultiPageSpriteAtlas:
         assert "assets/images/b.png" not in isolated_resources._images
         remaining_sheets = {ck[0] for ck in isolated_resources._spritesheet_frames}
         assert remaining_sheets == {"assets/images/a.png"}
+
+    def test_load_raw_image_normalizes_bgra_without_display_mode(self, tmp_path, isolated_resources):
+        if pygame.display.get_init():
+            pygame.display.quit()
+        img_path = str(tmp_path / "sample.png")
+        _make_solid_png(img_path, (24, 24), (12, 180, 240, 200))
+
+        loaded = isolated_resources.load_image(img_path)
+        assert loaded is not None
+        assert loaded.get_bitsize() == 32
+        assert loaded.get_masks() == ResourceManager._NATIVE_BGRA_MASKS
+        assert loaded.get_at((5, 5)) == (12, 180, 240, 200)
