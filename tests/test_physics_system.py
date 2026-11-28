@@ -374,3 +374,44 @@ class TestPhysicsAreaQuery:
         ps = physics_world.get_system(PhysicsSystem)
         results = ps.overlap_circle(Vector2(50, 50), 100)
         assert entity in results
+
+
+class TestStaticBroadphaseOptimization:
+    def test_static_static_pairs_skip_broadphase_query(self, physics_world, monkeypatch):
+        ps = physics_world.get_system(PhysicsSystem)
+        _make_body(physics_world, x=0, y=0, body_type="static",
+                   collider=BoxCollider2D(width=50, height=50))
+        no_rb = physics_world.create_entity("WallNoRB")
+        no_rb.add_component(Transform(x=10, y=0))
+        no_rb.add_component(BoxCollider2D(width=50, height=50))
+
+        query_calls = 0
+        narrow_calls = 0
+        orig_query = ps.grid.query
+        orig_check = ps._check_collision
+
+        def spy_query(*args, **kwargs):
+            nonlocal query_calls
+            query_calls += 1
+            return orig_query(*args, **kwargs)
+
+        def spy_check(*args, **kwargs):
+            nonlocal narrow_calls
+            narrow_calls += 1
+            return orig_check(*args, **kwargs)
+
+        monkeypatch.setattr(ps.grid, "query", spy_query)
+        monkeypatch.setattr(ps, "_check_collision", spy_check)
+
+        physics_world.update(0.016)
+        assert query_calls == 0
+        assert narrow_calls == 0
+
+    def test_dynamic_still_collides_with_static(self, physics_world):
+        dyn = _make_body(physics_world, x=0, y=0, body_type="dynamic",
+                         collider=BoxCollider2D(width=50, height=50))
+        static = _make_body(physics_world, x=30, y=0, body_type="static",
+                            collider=BoxCollider2D(width=50, height=50))
+        physics_world.update(0.016)
+        assert dyn.get_component(Transform).x < 0.0
+        assert static.get_component(Transform).x == pytest.approx(30.0)

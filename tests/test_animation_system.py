@@ -242,3 +242,23 @@ class TestAnimationSystem:
         animator._controller_mtime = None
         entity.add_component(animator)
         anim_world.update(0.016)  # Should not crash
+
+    def test_reload_controller_throttled_below_interval(self, anim_world):
+        clip = _make_clip(fps=10, loop=True)
+        entity, animator, sprite = _make_animator_entity(anim_world, clip=clip)
+        animator.controller_path = "animations/hero.animctrl"
+        reload_mock = MagicMock()
+        animator.reload_controller_if_changed = reload_mock
+
+        # Initial tick triggers once for newly observed controller_path
+        anim_world.update(0.016)
+        assert reload_mock.call_count == 1
+
+        # Sub-interval ticks skip filesystem stat
+        for _ in range(5):
+            anim_world.update(0.016)
+        assert reload_mock.call_count == 1
+
+        # Crossing 0.5s triggers next check
+        anim_world.update(0.5)
+        assert reload_mock.call_count == 2

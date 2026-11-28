@@ -34,6 +34,7 @@ class RenderSystem(System):
         self._sorted_entities_cache = None
         self._sort_entity_count: int = -1
         self._sort_layer_snapshot: list | None = None
+        self._sort_layer_version: int = -1
         self._ui_entity_cache: set | None = None
         self._ui_cache_entity_count: int = -1
         self._cached_surface_size = self._surface_size()
@@ -52,14 +53,23 @@ class RenderSystem(System):
         self._font_cache[key] = font
         return font
 
+    def invalidate_sort_cache(self):
+        """Invalidate cached layer-sorted entities (called when layers or entity layers change)."""
+        self._sorted_entities_cache = None
+        self._sort_entity_count = -1
+        self._sort_layer_snapshot = None
+        self._sort_layer_version = -1
+
     def _get_sorted_entities(self, entities: list[Entity]) -> list[Entity]:
         """Return entities sorted by layer order, cached until entity list or layers change."""
         current_count = len(entities)
         current_layers = getattr(self.world, "layers", None) if self.world else None
+        current_layer_version = getattr(self.world, "_layer_version", 0) if self.world else 0
         if (
             self._sorted_entities_cache is not None
             and current_count == self._sort_entity_count
-            and current_layers is self._sort_layer_snapshot
+            and current_layer_version == self._sort_layer_version
+            and current_layers == self._sort_layer_snapshot
         ):
             return self._sorted_entities_cache
         if current_layers:
@@ -68,7 +78,8 @@ class RenderSystem(System):
         else:
             self._sorted_entities_cache = list(entities)
         self._sort_entity_count = current_count
-        self._sort_layer_snapshot = current_layers
+        self._sort_layer_snapshot = list(current_layers) if current_layers is not None else None
+        self._sort_layer_version = current_layer_version
         return self._sorted_entities_cache
 
     def update(self, dt: float, entities: list[Entity]):

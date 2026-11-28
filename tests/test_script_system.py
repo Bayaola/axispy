@@ -213,3 +213,52 @@ class TestScriptSystemIntegration:
         ss.unload_script(sc)
         assert sc.instance is None
         assert sc.started is False
+
+
+class TestScriptHotReloadThrottling:
+    def test_getmtime_throttled_until_interval(self, script_world, temp_script, monkeypatch):
+        import core.systems.script_system as ss_mod
+
+        entity = script_world.create_entity("Scripted")
+        entity.add_component(ScriptComponent(script_path=temp_script, class_name="TestScript"))
+        script_world.update(0.016)  # Initial load
+
+        stat_calls = 0
+        orig_getmtime = ss_mod.os.path.getmtime
+
+        def spy_getmtime(path):
+            nonlocal stat_calls
+            stat_calls += 1
+            return orig_getmtime(path)
+
+        monkeypatch.setattr(ss_mod.os.path, "getmtime", spy_getmtime)
+
+        for _ in range(5):
+            script_world.update(0.016)
+        assert stat_calls == 0
+
+        # Advancing past 0.5s interval triggers a single check
+        script_world.update(0.5)
+        assert stat_calls == 1
+
+    def test_shared_script_stats_once_per_sweep(self, script_world, temp_script, monkeypatch):
+        import core.systems.script_system as ss_mod
+
+        for i in range(4):
+            e = script_world.create_entity(f"Scripted_{i}")
+            e.add_component(ScriptComponent(script_path=temp_script, class_name="TestScript"))
+
+        script_world.update(0.016)  # Initial load
+
+        stat_calls = 0
+        orig_getmtime = ss_mod.os.path.getmtime
+
+        def spy_getmtime(path):
+            nonlocal stat_calls
+            stat_calls += 1
+            return orig_getmtime(path)
+
+        monkeypatch.setattr(ss_mod.os.path, "getmtime", spy_getmtime)
+
+        script_world.update(0.6)
+        assert stat_calls == 1

@@ -148,3 +148,41 @@ class TestRenderSystemUpdate:
         rs.render_ui = MagicMock()
         world.update(0.016)
         rs.render_ui.assert_not_called()
+
+
+class TestLayerSortingCache:
+    def test_set_layer_invalidates_sort_cache(self, render_world):
+        world, rs = render_world
+        world.layers = ["Default", "Foreground"]
+        back = world.create_entity("Back")
+        front = world.create_entity("Front")
+
+        rs._get_sorted_entities(world.entities)
+        assert rs._sorted_entities_cache is not None
+
+        front.set_layer("Foreground")
+        assert rs._sorted_entities_cache is None
+
+        sorted_entities = rs._get_sorted_entities(world.entities)
+        assert [e.name for e in sorted_entities] == ["Back", "Front"]
+
+        back.set_layer("Foreground")
+        front.set_layer("Default")
+        resorted = rs._get_sorted_entities(world.entities)
+        assert [e.name for e in resorted] == ["Front", "Back"]
+
+    def test_inplace_layers_mutation_invalidates_sort_cache(self, render_world):
+        world, rs = render_world
+        world.layers = ["Default", "LayerA", "LayerB"]
+        a = world.create_entity("A")
+        b = world.create_entity("B")
+        a.set_layer("LayerA")
+        b.set_layer("LayerB")
+
+        first = rs._get_sorted_entities(world.entities)
+        assert [e.name for e in first] == ["A", "B"]
+
+        # Mutate world.layers list in-place (as Inspector layer dialog does)
+        world.layers[:] = ["Default", "LayerB", "LayerA"]
+        second = rs._get_sorted_entities(world.entities)
+        assert [e.name for e in second] == ["B", "A"]

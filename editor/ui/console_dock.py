@@ -3,7 +3,9 @@ from PyQt6.QtWidgets import (QDockWidget, QPlainTextEdit, QVBoxLayout, QHBoxLayo
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread
 from PyQt6.QtGui import QTextCharFormat, QColor, QFont, QPalette
 import sys
+import queue
 import subprocess
+import threading
 from typing import List, Dict, Optional
 from core.logger import get_logger, add_sink, remove_sink
 
@@ -47,9 +49,11 @@ class ConsoleDock(QDockWidget):
         
         # Process monitoring
         self._player_process = None
+        self._player_output_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        self._player_reader_threads: list[threading.Thread] = []
         self._player_timer = QTimer()
         self._player_timer.timeout.connect(self._read_player_output)
-        self._player_timer.setInterval(100)  # Read every 100ms
+        self._player_timer.setInterval(100)  # Drain buffered output every 100ms
         
         self._setup_ui()
         self._log_signal.connect(self._add_log_entry)
@@ -172,6 +176,7 @@ class ConsoleDock(QDockWidget):
         
     def cleanup(self):
         """Cleanup resources."""
+        self._player_timer.stop()
         remove_sink(self._logger_sink)
         if self._stdout_original is not None:
             sys.stdout = self._stdout_original
@@ -254,40 +259,85 @@ class ConsoleDock(QDockWidget):
             if parent and hasattr(parent, 'statusBar'):
                 parent.statusBar().showMessage(formatted.strip(), 8000)
                 
+    def _clear_player_queue(self):
+        while True:
+            try:
+                self._player_output_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _start_pipe_reader(self, stream, prefix: str):
+        output_queue = self._player_output_queue
+
+        def _reader():
+            try:
+                for line in iter(stream.readline, ""):
+                    if line:
+                        output_queue.put((prefix, line))
+            except Exception:
+                pass
+
+        thread = threading.Thread(target=_reader, daemon=True)
+        thread.start()
+        self._player_reader_threads.append(thread)
+
+    def _drain_player_queue(self):
+        """Drain all currently buffered lines from the player output queue."""
+        batches: list[str] = []
+        current_prefix = None
+        current_lines: list[str] = []
+
+        while True:
+            try:
+                prefix, line = self._player_output_queue.get_nowait()
+            except queue.Empty:
+                break
+            if prefix != current_prefix and current_lines:
+                batches.append("".join(current_lines))
+                current_lines = []
+            current_prefix = prefix
+            current_lines.append(f"{prefix}{line}")
+
+        if current_lines:
+            batches.append("".join(current_lines))
+
+        for chunk in batches:
+            self._add_log_entry('player', 'PLAYER', chunk)
+
     def set_player_process(self, process: subprocess.Popen):
         """Set the player process for log monitoring."""
         # Stop monitoring previous process
         if self._player_process:
             self._player_timer.stop()
-            
+        self._clear_player_queue()
+        self._player_reader_threads = []
+
         self._player_process = process
-        if process and process.poll() is None:  # Process is still running
+        if not process:
+            return
+
+        if getattr(process, "stdout", None) is not None:
+            self._start_pipe_reader(process.stdout, "[PLAYER] ")
+        if getattr(process, "stderr", None) is not None:
+            self._start_pipe_reader(process.stderr, "[PLAYER ERROR] ")
+
+        if process.poll() is None or self._player_reader_threads:
             self._player_timer.start()
-            
+
     def _read_player_output(self):
-        """Read output from player process."""
+        """Drain buffered output from player process without blocking the UI thread."""
         if not self._player_process:
             return
-            
+
+        self._drain_player_queue()
+
         # Check if process has exited
         if self._player_process.poll() is not None:
-            # Process has exited, read any remaining output
-            if self._player_process.stdout:
-                try:
-                    remaining = self._player_process.stdout.read()
-                    if remaining:
-                        self._add_log_entry('player', 'PLAYER', f"[PLAYER] {remaining}")
-                except Exception:
-                    pass
-                    
-            if self._player_process.stderr:
-                try:
-                    remaining = self._player_process.stderr.read()
-                    if remaining:
-                        self._add_log_entry('player', 'PLAYER', f"[PLAYER ERROR] {remaining}")
-                except Exception:
-                    pass
-                    
+            for thread in self._player_reader_threads:
+                thread.join(timeout=0.2)
+            self._player_reader_threads = []
+            self._drain_player_queue()
+
             # Log the exit
             return_code = self._player_process.returncode
             if return_code == 0:
@@ -296,28 +346,9 @@ class ConsoleDock(QDockWidget):
                     self._add_log_entry('player', 'PLAYER', f"\n[PLAYER] Process exited normally (code {return_code})\n")
             else:
                 self._add_log_entry('player', 'PLAYER', f"\n[PLAYER ERROR] Process exited with error (code {return_code})\n")
-                
+
             self._player_process = None
             self._player_timer.stop()
-            return
-            
-        # Read stdout - simple non-blocking approach
-        if self._player_process.stdout:
-            try:
-                line = self._player_process.stdout.readline()
-                if line:
-                    self._add_log_entry('player', 'PLAYER', f"[PLAYER] {line}")
-            except Exception:
-                pass
-                
-        # Read stderr - simple non-blocking approach
-        if self._player_process.stderr:
-            try:
-                line = self._player_process.stderr.readline()
-                if line:
-                    self._add_log_entry('player', 'PLAYER', f"[PLAYER ERROR] {line}")
-            except Exception:
-                pass
 
 
 class _ConsoleStream:

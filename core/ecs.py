@@ -304,6 +304,7 @@ class World:
         self._transform_component_type = None
         
         self.layers: List[str] = ["Default"]
+        self._layer_version: int = 0
         self.groups: Dict[str, set[Entity]] = {}
         self._requested_scene_name: str = ""
         self.physics_group_order: List[str] = []
@@ -312,7 +313,11 @@ class World:
         self._system_timings: Dict[str, float] = {}
 
     def on_entity_layer_changed(self, entity: Entity, old_layer: str, new_layer: str):
-        pass
+        self._layer_version += 1
+        for system in self.systems:
+            invalidate = getattr(system, "invalidate_sort_cache", None)
+            if callable(invalidate):
+                invalidate()
 
     def on_entity_group_changed(self, entity: Entity, group: str, added: bool):
         if added:
@@ -337,6 +342,7 @@ class World:
     def _register_entity(self, entity: Entity):
         """Register an entity in all internal indices. Called by create_entity
         and can be called externally when re-adding an entity (e.g. undo)."""
+        entity.world = self
         self._entity_set.add(entity)
         self._entity_id_index[entity.id] = entity
         if entity.name not in self._entity_name_index:
@@ -415,6 +421,7 @@ class World:
                 del self._entity_name_index[entity.name]
         self._transform_prev_states.pop(entity.id, None)
         self._transform_curr_states.pop(entity.id, None)
+        entity.world = None
 
     def _notify_component_destroy(self, entity: Entity, component: Component):
         try:

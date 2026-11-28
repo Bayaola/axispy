@@ -1,6 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 import os
 import subprocess
 import sys
@@ -62,7 +62,7 @@ class RuntimeCommandBuilder:
 
     @staticmethod
     def _timestamp():
-        return datetime.utcnow().strftime("%Y%m%d-%H%M%S-%f")
+        return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
 
     @classmethod
     def build_command(cls, profile: LaunchProfile, scene_path: str):

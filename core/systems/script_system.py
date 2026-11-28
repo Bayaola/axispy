@@ -10,6 +10,11 @@ class ScriptSystem(System):
     required_components = (ScriptComponent,)
     _logger = get_logger("script_system")
 
+    def __init__(self, hot_reload_interval: float = 0.5):
+        super().__init__()
+        self.hot_reload_interval = max(0.0, float(hot_reload_interval))
+        self._reload_elapsed = 0.0
+
     def _normalize_script_path(self, script_path: str) -> str:
         return os.path.normcase(os.path.abspath(os.path.normpath(script_path)))
 
@@ -31,6 +36,7 @@ class ScriptSystem(System):
         component._loaded_script_path = ""
         component._loaded_class_name = ""
         component._loaded_mtime = None
+        component._missing_script_path = ""
 
     def resolve_script_path(self, script_path: str) -> str:
         if not script_path:
@@ -63,6 +69,13 @@ class ScriptSystem(System):
         else:
             target_entities = entities
 
+        self._reload_elapsed += dt
+        check_hot_reload = self._reload_elapsed >= self.hot_reload_interval
+        if check_hot_reload:
+            self._reload_elapsed = 0.0
+
+        stat_cache: dict[str, tuple[str, bool, float | None]] = {}
+
         for entity in target_entities:
             script_comp = entity.get_component(ScriptComponent)
             if not script_comp:
@@ -70,30 +83,71 @@ class ScriptSystem(System):
             if not script_comp.script_path or not script_comp.class_name:
                 if script_comp.instance:
                     self.unload_script(script_comp)
+                script_comp._missing_script_path = ""
                 continue
 
-            resolved_path = self.resolve_script_path(script_comp.script_path)
-            if not os.path.exists(resolved_path):
-                if script_comp.instance:
-                    self.unload_script(script_comp)
-                self._logger.warning("Script file not found", script_path=script_comp.script_path, entity_id=entity.id, entity_name=entity.name)
-                continue
+            loaded_path = script_comp._loaded_script_path
+            loaded_class = script_comp._loaded_class_name
+            loaded_key = script_comp._module_key
+            missing_path = getattr(script_comp, "_missing_script_path", "")
 
-            script_comp.script_path = resolved_path
-            module_key = self._build_module_key(resolved_path)
-            file_mtime = os.path.getmtime(resolved_path)
-            signature_changed = (
-                script_comp._loaded_script_path != resolved_path
-                or script_comp._loaded_class_name != script_comp.class_name
-                or script_comp._module_key != module_key
+            path_or_class_changed = (
+                script_comp.script_path != loaded_path
+                or script_comp.class_name != loaded_class
             )
-            file_changed = script_comp._loaded_mtime is not None and script_comp._loaded_mtime != file_mtime
-            missing_module = bool(script_comp._module_key) and script_comp._module_key not in sys.modules
-            needs_load = script_comp.instance is None or signature_changed or file_changed or missing_module
-            if needs_load:
-                if script_comp.instance or script_comp._module_key:
-                    self.unload_script(script_comp)
-                self.instantiate_script(script_comp, entity, resolved_path, module_key, file_mtime)
+            missing_module = bool(loaded_key) and loaded_key not in sys.modules
+
+            # Skip per-tick filesystem stats once loaded (or known missing)
+            # unless properties changed, the module vanished, or the poll timer fires.
+            if (
+                not check_hot_reload
+                and not path_or_class_changed
+                and not missing_module
+                and script_comp.instance is not None
+            ):
+                needs_fs_check = False
+            elif (
+                not check_hot_reload
+                and script_comp.instance is None
+                and missing_path == script_comp.script_path
+            ):
+                continue
+            else:
+                needs_fs_check = True
+
+            if needs_fs_check:
+                raw_path = script_comp.script_path
+                cached = stat_cache.get(raw_path)
+                if cached is None:
+                    resolved_path = self.resolve_script_path(raw_path)
+                    exists = os.path.exists(resolved_path)
+                    file_mtime = os.path.getmtime(resolved_path) if exists else None
+                    cached = (resolved_path, exists, file_mtime)
+                    stat_cache[raw_path] = cached
+                resolved_path, exists, file_mtime = cached
+
+                if not exists:
+                    if script_comp.instance:
+                        self.unload_script(script_comp)
+                    if missing_path != raw_path:
+                        self._logger.warning("Script file not found", script_path=raw_path, entity_id=entity.id, entity_name=entity.name)
+                    script_comp._missing_script_path = raw_path
+                    continue
+
+                script_comp._missing_script_path = ""
+                script_comp.script_path = resolved_path
+                module_key = self._build_module_key(resolved_path)
+                signature_changed = (
+                    loaded_path != resolved_path
+                    or loaded_class != script_comp.class_name
+                    or loaded_key != module_key
+                )
+                file_changed = script_comp._loaded_mtime is not None and script_comp._loaded_mtime != file_mtime
+                needs_load = script_comp.instance is None or signature_changed or file_changed or missing_module
+                if needs_load:
+                    if script_comp.instance or loaded_key:
+                        self.unload_script(script_comp)
+                    self.instantiate_script(script_comp, entity, resolved_path, module_key, file_mtime)
 
             # Run lifecycle methods immediately after ensuring script is loaded
             if script_comp.instance:

@@ -7,17 +7,33 @@ from core.components.sprite_renderer import SpriteRenderer
 class AnimationSystem(System):
     required_components = (AnimatorComponent,)
 
+    def __init__(self, hot_reload_interval: float = 0.5):
+        super().__init__()
+        self.hot_reload_interval = max(0.0, float(hot_reload_interval))
+        self._reload_elapsed = 0.0
+
     def update(self, dt: float, entities: list[Entity]):
         if self.world:
             target_entities = self.world.get_entities_with(AnimatorComponent)
         else:
             target_entities = entities
+
+        self._reload_elapsed += dt
+        check_reload = self._reload_elapsed >= self.hot_reload_interval
+        if check_reload:
+            self._reload_elapsed = 0.0
+
         for entity in target_entities:
             animator = entity.get_component(AnimatorComponent)
             sprite = entity.get_component(SpriteRenderer)
             if not animator or not sprite:
                 continue
-            animator.reload_controller_if_changed()
+            if animator.controller_path and (
+                check_reload
+                or getattr(animator, "_last_checked_controller_path", None) != animator.controller_path
+            ):
+                animator.reload_controller_if_changed()
+                animator._last_checked_controller_path = animator.controller_path
 
             if animator.controller and not animator.current_state:
                 default_state = animator.controller.get_default_state()

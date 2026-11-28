@@ -79,11 +79,11 @@ class ContextBuilder:
                 rel_path = os.path.join(rel_root, f) if rel_root != "." else f
                 rel_path = rel_path.replace("\\", "/")
 
-                if f.endswith(".scene"):
+                if f.lower().endswith(".scn"):
                     scenes.append(rel_path)
                 elif f.endswith(".py") and not f.startswith("__"):
                     scripts.append(rel_path)
-                elif f.endswith(".entity"):
+                elif f.lower().endswith(".pfb"):
                     prefabs.append(rel_path)
                 elif f.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".wav", ".ogg", ".mp3")):
                     assets.append(rel_path)

@@ -1,6 +1,6 @@
 from PyQt6.QtWidgets import QDockWidget, QWidget, QVBoxLayout, QLabel, QFormLayout, QLineEdit, QDoubleSpinBox, QPushButton, QMenu, QFileDialog, QMessageBox, QScrollArea, QCheckBox, QHBoxLayout, QComboBox, QDialog, QDialogButtonBox, QGroupBox, QSpinBox, QListWidget, QListWidgetItem, QColorDialog, QToolButton, QInputDialog
 from PyQt6.QtGui import QCursor, QPixmap, QPainter, QPen, QColor, QIcon, QFont
-from PyQt6.QtCore import Qt, QDir, QSize, QRect, pyqtSignal
+from PyQt6.QtCore import Qt, QDir, QSize, QRect, pyqtSignal, QTimer
 from core.components import Transform, CameraComponent, SpriteRenderer, Rigidbody2D, BoxCollider2D, CircleCollider2D, PolygonCollider2D, AnimatorComponent, ParticleEmitterComponent, TilemapComponent
 from core.components.ui import (
     TextRenderer, ButtonComponent, TextInputComponent, SliderComponent,
@@ -445,8 +445,14 @@ class InspectorDock(QDockWidget):
         self.current_entities = []
         # Persist collapse state across inspector rebuilds (add/remove component, refresh)
         self._component_section_expanded = {}
+        self._pending_rename_entity = None
+        self._rename_sync_timer = QTimer(self)
+        self._rename_sync_timer.setSingleShot(True)
+        self._rename_sync_timer.setInterval(150)
+        self._rename_sync_timer.timeout.connect(self._flush_hierarchy_rename)
 
     def set_entities(self, entities):
+        self._flush_hierarchy_rename()
         # Handle single entity input for backward compatibility
         if entities and not isinstance(entities, list):
             entities = [entities]
@@ -469,6 +475,7 @@ class InspectorDock(QDockWidget):
             entity = self.current_entities[0]
             self.name_edit = QLineEdit(entity.name)
             self.name_edit.textChanged.connect(self.on_name_changed)
+            self.name_edit.editingFinished.connect(self._flush_hierarchy_rename)
             self.layout.addWidget(self.name_edit)
         else:
             self.layout.addWidget(QLabel(f"<b>{len(self.current_entities)} entities selected</b>"))
@@ -603,10 +610,29 @@ class InspectorDock(QDockWidget):
 
     def on_name_changed(self, text):
         if len(self.current_entities) == 1:
-            self.current_entities[0].name = text
-            # Refresh hierarchy name
-            if self.parent() and hasattr(self.parent(), 'hierarchy_dock'):
-                self.parent().hierarchy_dock.refresh()
+            entity = self.current_entities[0]
+            entity.name = text
+            self._pending_rename_entity = entity
+            self._rename_sync_timer.start()
+
+    def _flush_hierarchy_rename(self):
+        if self._rename_sync_timer.isActive():
+            self._rename_sync_timer.stop()
+        entity = self._pending_rename_entity
+        self._pending_rename_entity = None
+        if entity is None:
+            return
+        parent = self.parent()
+        hierarchy = getattr(parent, "hierarchy_dock", None) if parent else None
+        if hierarchy is None:
+            win = self.window()
+            hierarchy = getattr(win, "hierarchy_dock", None) if win else None
+        if hierarchy is None:
+            return
+        if hasattr(hierarchy, "update_entity_name"):
+            if hierarchy.update_entity_name(entity):
+                return
+        hierarchy.refresh()
 
     def refresh_name(self):
         if len(self.current_entities) == 1 and hasattr(self, 'name_edit'):

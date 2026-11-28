@@ -78,7 +78,8 @@ class DebugOverlay:
 
         if cls.show_system_timings and cls._system_timings:
             lines.append("--- Systems ---")
-            for name, ms in sorted(cls._system_timings.items()):
+            for name, secs in sorted(cls._system_timings.items()):
+                ms = secs * 1000.0
                 lines.append(f"  {name}: {ms:.2f}ms")
 
         if not lines:

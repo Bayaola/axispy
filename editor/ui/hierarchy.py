@@ -98,6 +98,24 @@ class HierarchyDock(QDockWidget):
         else:
             event.ignore()
 
+    def update_entity_name(self, entity) -> bool:
+        """Update a single entity's tree item text without rebuilding the entire tree."""
+        if not entity or not hasattr(self, "_item_map"):
+            return False
+        item = self._item_map.get(entity.id)
+        if not item:
+            return False
+        try:
+            if item.text(0) == entity.name:
+                return True
+            self.tree.blockSignals(True)
+            item.setText(0, entity.name)
+            self.tree.blockSignals(False)
+            return True
+        except RuntimeError:
+            self.tree.blockSignals(False)
+            return False
+
     def refresh(self):
         # Store current selection
         selected_items = self.tree.selectedItems()

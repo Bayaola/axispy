@@ -163,9 +163,9 @@ class LightingSystem(System):
                         if light and transform and ent.is_visible():
                             light_entities.append((ent, transform, light))
 
-        # Pre-collect occluder data in screen space.
-        # Each entry: (screen_poly, receive_light, receive_shadow)
-        occluder_data: list[tuple[list[tuple[float, float]], bool, bool]] = []
+        # Pre-collect occluder data in screen space with AABB bounds.
+        # Each entry: (screen_poly, receive_light, receive_shadow, min_x, min_y, max_x, max_y)
+        occluder_data: list[tuple[list[tuple[float, float]], bool, bool, float, float, float, float]] = []
         if self.world:
             occluder_cache = self.world._component_cache.get(LightOccluder2D)
             if occluder_cache:
@@ -219,10 +219,17 @@ class LightingSystem(System):
                             py = vp_cy + ((-pdx * sin_t) + (pdy * cos_t)) * cam_zoom
                             poly.append((px, py))
                     if poly:
-                        occluder_data.append((poly, occ.receive_light, occ.receive_shadow))
-
-        # Shadow-casting polys (all occluders cast shadows regardless of flags)
-        occluder_polys = [od[0] for od in occluder_data]
+                        xs = [p[0] for p in poly]
+                        ys = [p[1] for p in poly]
+                        occluder_data.append((
+                            poly,
+                            occ.receive_light,
+                            occ.receive_shadow,
+                            min(xs),
+                            min(ys),
+                            max(xs),
+                            max(ys),
+                        ))
 
         # Build an unshadowed light map for occluders with receive_shadow=False.
         # Only created if at least one occluder needs it.
@@ -277,9 +284,21 @@ class LightingSystem(System):
 
             # Project shadow volumes from each occluder and stamp them
             # onto the light surface so light is blocked behind occluders.
-            if occluder_polys:
+            if occluder_data:
                 copied = False
-                for poly in occluder_polys:
+                light_right = blit_x + lw
+                light_bottom = blit_y + lh
+                for poly, _recv_light, _recv_shadow, occ_min_x, occ_min_y, occ_max_x, occ_max_y in occluder_data:
+                    # Quick AABB cull before computing silhouette/shadow geometry:
+                    # since light center (scr_x, scr_y) lies within the light AABB,
+                    # any occluder whose AABB is disjoint projects strictly away from it.
+                    if (
+                        occ_max_x < blit_x
+                        or occ_min_x > light_right
+                        or occ_max_y < blit_y
+                        or occ_min_y > light_bottom
+                    ):
+                        continue
                     shadow_poly = self._build_shadow_polygon(
                         scr_x, scr_y, poly, self.shadow_extend
                     )
@@ -304,7 +323,7 @@ class LightingSystem(System):
         #   receive_light=False  → fill polygon with ambient (no illumination)
         #   receive_shadow=False → replace polygon region with unshadowed lighting
         # receive_light=False takes priority.
-        for poly, recv_light, recv_shadow in occluder_data:
+        for poly, recv_light, recv_shadow, *_ in occluder_data:
             int_poly = [(int(px), int(py)) for px, py in poly]
             if not recv_light:
                 pygame.draw.polygon(light_map, self.ambient_color, int_poly)

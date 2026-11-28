@@ -24,6 +24,7 @@ class AnimatorComponent(Component):
         self.is_paused = False
         self._trigger_events = set()
         self._controller_file_path = ""
+        self._loaded_controller_input_path = ""
         self._controller_mtime = None
         
         if self.controller_path:
@@ -107,6 +108,7 @@ class AnimatorComponent(Component):
                             node.clip.load_frames()
 
             self.controller_path = path
+            self._loaded_controller_input_path = path
             self._controller_file_path = resolved_path
             try:
                 self._controller_mtime = os.path.getmtime(resolved_path)
@@ -144,7 +146,15 @@ class AnimatorComponent(Component):
     def reload_controller_if_changed(self):
         if not self.controller_path:
             return
-        resolved_path = self._resolve_controller_path(self.controller_path)
+        cached_path = self._controller_file_path
+        if (
+            cached_path
+            and getattr(self, "_loaded_controller_input_path", None) == self.controller_path
+            and os.path.exists(cached_path)
+        ):
+            resolved_path = cached_path
+        else:
+            resolved_path = self._resolve_controller_path(self.controller_path)
         if not resolved_path:
             return
         try:

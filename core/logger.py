@@ -1,6 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from threading import RLock
 from typing import Any, Callable
 import sys
@@ -88,7 +88,7 @@ def emit(level: int | str, subsystem: str, message: str, **data):
     if level_value < _min_level:
         return
     record = LogRecord(
-        timestamp=datetime.utcnow().isoformat(timespec="milliseconds") + "Z",
+        timestamp=datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         level=LogLevels.name(level_value),
         level_value=level_value,
         subsystem=subsystem or "engine",

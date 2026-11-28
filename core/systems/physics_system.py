@@ -172,6 +172,10 @@ class PhysicsSystem(System):
         id_to_entity = {entity.id: entity for entity in entities}
 
         for body in bodies:
+            # Static bodies do not move or collide against each other; any
+            # moving-vs-static interaction is discovered from the moving body.
+            if body.rigidbody is None or body.rigidbody.is_static:
+                continue
             min_x, min_y, max_x, max_y = body.aabb
             candidates = self.grid.query(min_x, min_y, max_x, max_y)
             for other_entity in candidates:

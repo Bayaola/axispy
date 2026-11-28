@@ -197,3 +197,30 @@ class TestLightingSystemUpdate:
             points=[(0, 0), (30, 0), (30, 30), (0, 30)]
         ))
         world.update(0.016)
+
+    def test_disjoint_occluder_skips_shadow_polygon(self, lighting_world, monkeypatch):
+        world, ls = lighting_world
+        light = world.create_entity("Light")
+        light.add_component(Transform(x=100, y=100))
+        light.add_component(PointLight2D(radius=80))
+
+        far_occ = world.create_entity("FarWall")
+        far_occ.add_component(Transform(x=600, y=450))
+        far_occ.add_component(LightOccluder2D(shape="box", width=40, height=40))
+
+        calls = []
+        orig_build = ls._build_shadow_polygon
+
+        def spy_build(*args, **kwargs):
+            calls.append(args)
+            return orig_build(*args, **kwargs)
+
+        monkeypatch.setattr(ls, "_build_shadow_polygon", spy_build)
+        world.update(0.016)
+        assert len(calls) == 0
+
+        # Moving an occluder inside light bounds should invoke shadow geometry
+        far_occ.get_component(Transform).x = 130
+        far_occ.get_component(Transform).y = 100
+        world.update(0.016)
+        assert len(calls) == 1

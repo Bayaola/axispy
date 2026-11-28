@@ -1140,7 +1140,7 @@ class ChatDock(QDockWidget):
         scene_reload_cb = self.chat_manager.tool_executor._scene_reload_callback
         if scene_reload_cb:
             for path, status in results.items():
-                if status == "restored" and path.endswith(".scene"):
+                if status == "restored" and path.lower().endswith((".scn", ".scene")):
                     try:
                         scene_reload_cb(path)
                     except Exception:

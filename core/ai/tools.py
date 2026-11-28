@@ -118,7 +118,7 @@ ENGINE_TOOLS: List[Dict[str, Any]] = [
                 "properties": {
                     "scene_path": {
                         "type": "string",
-                        "description": "Path to the scene file, relative to project root (e.g. 'scenes/main.scene').",
+                        "description": "Path to the scene file, relative to project root (e.g. 'scenes/main.scn').",
                     },
                 },
                 "required": ["scene_path"],
@@ -383,9 +383,10 @@ class ToolExecutor:
         if not self._project_path:
             return {"error": "No project loaded."}
         scenes = []
-        for root, _, files in os.walk(self._project_path):
+        for root, dirs, files in os.walk(self._project_path):
+            dirs[:] = [d for d in dirs if not d.startswith('.') and d != '__pycache__']
             for f in files:
-                if f.endswith(".scene"):
+                if f.lower().endswith(".scn"):
                     rel = os.path.relpath(os.path.join(root, f), self._project_path)
                     scenes.append(rel.replace("\\", "/"))
         return {"scenes": scenes}

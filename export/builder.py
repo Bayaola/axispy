@@ -1,6 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
@@ -907,7 +907,7 @@ class WebExporter(Exporter):
             f.write(template_html)
         context.metadata["web_template_path"] = tmpl_path
 
-        build_stamp = datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+        build_stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         parent_dir = os.path.dirname(context.output_path)
         folder_name = os.path.basename(context.output_path)
         pygbag_args = [*pygbag_cmd, "--build", "--template", tmpl_path, folder_name]
@@ -1138,7 +1138,7 @@ class DesktopExporter(Exporter):
         launcher_path = context.metadata.get("desktop_launcher_path")
         if not launcher_path or not os.path.exists(launcher_path):
             raise RuntimeError("Desktop launcher was not generated.")
-        build_stamp = datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+        build_stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         dist_path = os.path.join(context.output_path, "dist", build_stamp)
         work_path = os.path.join(context.output_path, "build_pyinstaller", build_stamp)
         spec_path = os.path.join(context.output_path, "spec", build_stamp)
@@ -2075,7 +2075,7 @@ class ServerExporter(Exporter):
         if not launcher_path or not os.path.exists(launcher_path):
             raise RuntimeError("Server launcher was not generated.")
 
-        build_stamp = datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+        build_stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         dist_path = os.path.join(context.output_path, "dist", build_stamp)
         work_path = os.path.join(context.output_path, "build_pyinstaller", build_stamp)
         spec_path = os.path.join(context.output_path, "spec", build_stamp)

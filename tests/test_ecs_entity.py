@@ -323,3 +323,14 @@ class TestEntityDestroy:
         result = entity.destroy()
         assert result is True
         assert entity not in world.entities
+        assert entity.world is None
+        assert entity.destroy() is False
+
+    def test_reregister_entity_restores_world(self, world):
+        """Re-registering an entity (e.g. Undo) should restore entity.world."""
+        entity = world.create_entity("Restorable")
+        entity.destroy()
+        assert entity.world is None
+        world.entities.append(entity)
+        world._register_entity(entity)
+        assert entity.world is world
