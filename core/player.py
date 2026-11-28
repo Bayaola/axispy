@@ -103,6 +103,7 @@ class RuntimePlayer:
         self.max_substeps = 8
         self.accumulator = 0.0
         self._dt_buffer: deque[float] = deque(maxlen=5)
+        self._input_pending_step = False
 
         # Physics debug (editor mode)
         self.physics_debug_mode = False
@@ -566,14 +567,11 @@ class RuntimePlayer:
                     "screen_y": center_screen_y - move_offset
                 })
             if polygon and len(polygon.points) >= 3:
-                world_points = [
-                    (transform.x + polygon.offset_x + point.x, transform.y + polygon.offset_y + point.y)
-                    for point in polygon.points
-                ]
-                center_x = sum(point[0] for point in world_points) / len(world_points)
-                center_y = sum(point[1] for point in world_points) / len(world_points)
-                for index, (world_x, world_y) in enumerate(world_points):
-                    screen_x, screen_y = self.world_to_screen(world_x, world_y)
+                world_points = polygon.get_world_points(transform)
+                center_x = sum(point.x for point in world_points) / len(world_points)
+                center_y = sum(point.y for point in world_points) / len(world_points)
+                for index, point in enumerate(world_points):
+                    screen_x, screen_y = self.world_to_screen(point.x, point.y)
                     handles.append({
                         "entity": entity,
                         "transform": transform,
@@ -642,10 +640,7 @@ class RuntimePlayer:
             if point_index < 0 or point_index >= len(comp.points):
                 return
             new_points = [Vector2(point.x, point.y) for point in comp.points]
-            new_points[point_index] = Vector2(
-                world_x - transform.x - comp.offset_x,
-                world_y - transform.y - comp.offset_y
-            )
+            new_points[point_index] = comp.world_to_local_point(transform, world_x, world_y)
             comp.points = new_points
 
     def draw_physics_debug(self):
@@ -686,10 +681,8 @@ class RuntimePlayer:
                 pygame.draw.circle(self.render_system.surface, collider_color, (int(screen_x), int(screen_y)), screen_radius, 2)
             if polygon and len(polygon.points) >= 3:
                 screen_points = []
-                for point in polygon.points:
-                    world_x = transform.x + polygon.offset_x + point.x
-                    world_y = transform.y + polygon.offset_y + point.y
-                    screen_x, screen_y = self.world_to_screen(world_x, world_y)
+                for point in polygon.get_world_points(transform):
+                    screen_x, screen_y = self.world_to_screen(point.x, point.y)
                     screen_points.append((int(screen_x), int(screen_y)))
                 if len(screen_points) >= 3:
                     pygame.draw.polygon(self.render_system.surface, collider_color, screen_points, 2)
@@ -744,11 +737,16 @@ class RuntimePlayer:
             frame_dt = sum(self._dt_buffer) / len(self._dt_buffer)
             self.accumulator += frame_dt
             
-            # Update Input manager
-            Input.update()
-            InputMap.update()
-            
-            for event in Input._events:
+            # Poll OS input once per render frame; preserve unconsumed edge
+            # triggers across 0-step frames until a simulation substep consumes them.
+            Input.update(accumulate=self._input_pending_step)
+            InputMap.update(
+                accumulate=self._input_pending_step,
+                events=Input._last_polled_events,
+            )
+            self._input_pending_step = True
+
+            for event in Input._last_polled_events:
                 if event.type == pygame.QUIT:
                     self.running = False
                 elif event.type == pygame.VIDEORESIZE and self.window_resizable:
@@ -785,6 +783,9 @@ class RuntimePlayer:
             step_count = 0
             while self.accumulator >= self.fixed_dt and step_count < self.max_substeps:
                 self.scene.world.simulate(self.fixed_dt)
+                Input.consume_step()
+                InputMap.consume_step()
+                self._input_pending_step = False
                 self.accumulator -= self.fixed_dt
                 step_count += 1
             if step_count == self.max_substeps and self.accumulator >= self.fixed_dt:

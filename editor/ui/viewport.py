@@ -400,10 +400,8 @@ class PygameViewport(QWidget):
             return False
         world_x, world_y = self._screen_to_world(screen_x, screen_y)
         old_points = [Vector2(point.x, point.y) for point in polygon.points]
-        local_x = world_x - transform.x - polygon.offset_x
-        local_y = world_y - transform.y - polygon.offset_y
         new_points = [Vector2(point.x, point.y) for point in polygon.points]
-        new_points.append(Vector2(local_x, local_y))
+        new_points.append(polygon.world_to_local_point(transform, world_x, world_y))
         polygon.points = new_points
         mw = self.window()
         if hasattr(mw, "undo_manager"):
@@ -1109,14 +1107,11 @@ class PygameViewport(QWidget):
             if polygon:
                 points = polygon.points
                 if len(points) >= 3:
-                    world_points = [
-                        (transform.x + polygon.offset_x + point.x, transform.y + polygon.offset_y + point.y)
-                        for point in points
-                    ]
-                    center_x = sum(point[0] for point in world_points) / len(world_points)
-                    center_y = sum(point[1] for point in world_points) / len(world_points)
-                    for index, (world_x, world_y) in enumerate(world_points):
-                        screen_x, screen_y = self._world_to_screen(world_x, world_y)
+                    world_points = polygon.get_world_points(transform)
+                    center_x = sum(point.x for point in world_points) / len(world_points)
+                    center_y = sum(point.y for point in world_points) / len(world_points)
+                    for index, point in enumerate(world_points):
+                        screen_x, screen_y = self._world_to_screen(point.x, point.y)
                         # Apply collider offset if both collider and occluder exist
                         if collider_offset_dist > 0:
                             offset_rad = math.radians(collider_offset_angle)
@@ -1461,10 +1456,8 @@ class PygameViewport(QWidget):
                 pygame.draw.circle(self.surface, color, (int(screen_x), int(screen_y)), screen_radius, 2)
             if polygon and len(polygon.points) >= 3:
                 screen_points = []
-                for point in polygon.points:
-                    world_x = transform.x + polygon.offset_x + point.x
-                    world_y = transform.y + polygon.offset_y + point.y
-                    screen_x, screen_y = self._world_to_screen(world_x, world_y)
+                for point in polygon.get_world_points(transform):
+                    screen_x, screen_y = self._world_to_screen(point.x, point.y)
                     screen_points.append((int(screen_x), int(screen_y)))
                 if len(screen_points) >= 3:
                     pygame.draw.polygon(self.surface, color, screen_points, 2)
@@ -1801,10 +1794,7 @@ class PygameViewport(QWidget):
             if point_index < 0 or point_index >= len(comp.points):
                 return
             new_points = [Vector2(point.x, point.y) for point in comp.points]
-            new_points[point_index] = Vector2(
-                world_x - transform.x - comp.offset_x,
-                world_y - transform.y - comp.offset_y
-            )
+            new_points[point_index] = comp.world_to_local_point(transform, world_x, world_y)
             comp.points = new_points
 
     def _commit_collider_resize(self):

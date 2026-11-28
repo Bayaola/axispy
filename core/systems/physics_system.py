@@ -592,15 +592,7 @@ class PhysicsSystem(System):
         return {"normal": normal, "penetration": penetration}
 
     def _polygon_world_points(self, transform: Transform, polygon: PolygonCollider2D):
-        if not polygon.points:
-            return []
-        return [
-            Vector2(
-                transform.x + polygon.offset.x + point.x,
-                transform.y + polygon.offset.y + point.y
-            )
-            for point in polygon.points
-        ]
+        return polygon.get_world_points(transform)
 
     def _compute_polygon_center(self, points: list[Vector2]):
         if not points:

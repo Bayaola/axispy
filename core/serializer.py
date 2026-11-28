@@ -233,8 +233,11 @@ class SceneSerializer:
         entities_data = data.get("entities", [])
 
         for entity_data in entities_data:
-            entity = scene.world.create_entity(entity_data.get("name", "GameObject"))
-            entity.id = entity_data.get("id", entity.id)
+            requested_id = entity_data.get("id")
+            entity = scene.world.create_entity(
+                entity_data.get("name", "GameObject"),
+                entity_id=requested_id if requested_id else None,
+            )
             if not entity_data.get("visible", True):
                 entity.hide()
             entity.process_physics(entity_data.get("process_physics", True))
@@ -400,10 +403,13 @@ class SceneSerializer:
     @staticmethod
     def _sprite_to_data(component: SpriteRenderer) -> dict:
         raw_path = getattr(component, "image_path", None)
+        # Save unscaled local dimensions so Transform scale doesn't compound across save/load
+        local_w = getattr(component, "_local_width", None)
+        local_h = getattr(component, "_local_height", None)
         return {
             "color": component.color,
-            "width": component.width,
-            "height": component.height,
+            "width": local_w if isinstance(local_w, (int, float)) else component.width,
+            "height": local_h if isinstance(local_h, (int, float)) else component.height,
             "image_path": ResourceManager.portable_path(raw_path) if raw_path else raw_path
         }
 

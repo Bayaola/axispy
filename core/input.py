@@ -58,11 +58,14 @@ class Input:
     _game_mouse_pos = (0, 0)
     _mouse_mapper = None
     _events = []
+    _last_polled_events = []
 
     # --- Joystick / Gamepad ---
     _joysticks: dict[int, pygame.joystick.JoystickType] = {}   # instance_id -> Joystick
     _joy_buttons: dict[int, dict[int, bool]] = {}               # instance_id -> {btn: pressed}
     _joy_buttons_prev: dict[int, dict[int, bool]] = {}
+    _joy_buttons_down_edge: dict[int, set[int]] = {}
+    _joy_buttons_up_edge: dict[int, set[int]] = {}
     _joy_axes: dict[int, dict[int, float]] = {}                 # instance_id -> {axis: value}
     _joy_hats: dict[int, dict[int, tuple]] = {}                 # instance_id -> {hat: (x,y)}
     _joy_deadzone: float = 0.15
@@ -110,15 +113,17 @@ class Input:
     # Core update
     # -----------------------------------------------------------------------
     @classmethod
-    def update(cls):
+    def update(cls, accumulate: bool = False):
         if cls._provider and hasattr(cls._provider, "update"):
             cls._provider.update()
+            cls._last_polled_events = cls.get_events()
             return
         # Keyboard & mouse
         cls._keys = pygame.key.get_pressed()
         cls._mouse_buttons = pygame.mouse.get_pressed()
         cls._mouse_pos = pygame.mouse.get_pos()
-        cls._events = pygame.event.get()
+        polled_events = pygame.event.get()
+        cls._last_polled_events = polled_events
 
         # Map window coords to game/design coords
         if cls._mouse_mapper:
@@ -127,21 +132,23 @@ class Input:
         else:
             cls._game_mouse_pos = cls._mouse_pos
 
-        # Reset per-frame touch lists
-        cls._touches_started.clear()
-        cls._touches_moved.clear()
-        cls._touches_ended.clear()
-
-        # Reset gesture
-        cls._gesture = TouchGesture()
-
-        # Store previous button states for just-pressed / just-released
-        cls._joy_buttons_prev = {
-            jid: dict(btns) for jid, btns in cls._joy_buttons.items()
-        }
+        if accumulate:
+            # Preserve unconsumed events/touches/edge states from prior zero-step render frames
+            cls._events.extend(polled_events)
+        else:
+            cls._events = list(polled_events)
+            cls._touches_started.clear()
+            cls._touches_moved.clear()
+            cls._touches_ended.clear()
+            cls._gesture = TouchGesture()
+            cls._joy_buttons_prev = {
+                jid: dict(btns) for jid, btns in cls._joy_buttons.items()
+            }
+            cls._joy_buttons_down_edge.clear()
+            cls._joy_buttons_up_edge.clear()
 
         # Process events
-        for event in cls._events:
+        for event in polled_events:
             cls._process_joystick_event(event)
             cls._process_touch_event(event)
 
@@ -150,6 +157,24 @@ class Input:
 
         # Recognize gestures from touch data
         cls._recognize_gestures()
+
+    @classmethod
+    def consume_step(cls):
+        """Consume transient per-step events and edge states after a simulation substep."""
+        if cls._provider:
+            if hasattr(cls._provider, "consume_step"):
+                cls._provider.consume_step()
+            return
+        cls._events.clear()
+        cls._touches_started.clear()
+        cls._touches_moved.clear()
+        cls._touches_ended.clear()
+        cls._gesture = TouchGesture()
+        cls._joy_buttons_prev = {
+            jid: dict(btns) for jid, btns in cls._joy_buttons.items()
+        }
+        cls._joy_buttons_down_edge.clear()
+        cls._joy_buttons_up_edge.clear()
 
     # -----------------------------------------------------------------------
     # Mouse mapper
@@ -262,23 +287,23 @@ class Input:
 
     @classmethod
     def get_joy_button_down(cls, button: int, instance_id: int = -1) -> bool:
-        """Return True if button was just pressed this frame."""
+        """Return True if button was just pressed this step/frame."""
         jid = cls._resolve_joy_id(instance_id)
         if jid is None:
             return False
         curr = cls._joy_buttons.get(jid, {}).get(button, False)
         prev = cls._joy_buttons_prev.get(jid, {}).get(button, False)
-        return curr and not prev
+        return (curr and not prev) or button in cls._joy_buttons_down_edge.get(jid, ())
 
     @classmethod
     def get_joy_button_up(cls, button: int, instance_id: int = -1) -> bool:
-        """Return True if button was just released this frame."""
+        """Return True if button was just released this step/frame."""
         jid = cls._resolve_joy_id(instance_id)
         if jid is None:
             return False
         curr = cls._joy_buttons.get(jid, {}).get(button, False)
         prev = cls._joy_buttons_prev.get(jid, {}).get(button, False)
-        return not curr and prev
+        return (not curr and prev) or button in cls._joy_buttons_up_edge.get(jid, ())
 
     @classmethod
     def get_joy_axis(cls, axis: int, instance_id: int = -1) -> float:
@@ -331,12 +356,16 @@ class Input:
             cls._joysticks.pop(jid, None)
             cls._joy_buttons.pop(jid, None)
             cls._joy_buttons_prev.pop(jid, None)
+            cls._joy_buttons_down_edge.pop(jid, None)
+            cls._joy_buttons_up_edge.pop(jid, None)
             cls._joy_axes.pop(jid, None)
             cls._joy_hats.pop(jid, None)
         elif event.type == pygame.JOYBUTTONDOWN:
             cls._joy_buttons.setdefault(event.instance_id, {})[event.button] = True
+            cls._joy_buttons_down_edge.setdefault(event.instance_id, set()).add(event.button)
         elif event.type == pygame.JOYBUTTONUP:
             cls._joy_buttons.setdefault(event.instance_id, {})[event.button] = False
+            cls._joy_buttons_up_edge.setdefault(event.instance_id, set()).add(event.button)
         elif event.type == pygame.JOYAXISMOTION:
             cls._joy_axes.setdefault(event.instance_id, {})[event.axis] = event.value
         elif event.type == pygame.JOYHATMOTION:

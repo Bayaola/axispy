@@ -505,7 +505,7 @@ class RenderSystem(System):
 
             tilemap = comps.get(TilemapComponent)
             if tilemap:
-                self._render_tilemap_entity(entity, transform, tilemap, camera_view)
+                self._render_tilemap_entity(entity, transform, tilemap, camera_view, blit_sequence=_blit_sequence)
                 continue
                 
             sprite = comps.get(SpriteRenderer)
@@ -583,7 +583,7 @@ class RenderSystem(System):
         self._render_particles_layer(camera_view, entities, ParticleEmitterComponent.LAYER_FRONT)
         self.surface.set_clip(clip_backup)
 
-    def _render_tilemap_entity(self, entity: Entity, transform: Transform, tilemap: TilemapComponent, camera_view: dict):
+    def _render_tilemap_entity(self, entity: Entity, transform: Transform, tilemap: TilemapComponent, camera_view: dict, blit_sequence: list | None = None):
         frames = tilemap.get_tileset_frames()
         if not frames:
             return
@@ -596,14 +596,18 @@ class RenderSystem(System):
         origin_x = float(transform.x)
         origin_y = float(transform.y)
 
-        # Culling: compute visible tile bounds based on camera view and viewport size.
+        # Culling: compute visible tile bounds from all 4 viewport corners (supports rotation).
         viewport = camera_view["viewport"]
-        top_left = self.screen_to_world(float(viewport.left), float(viewport.top), camera_view=camera_view)
-        bottom_right = self.screen_to_world(float(viewport.right), float(viewport.bottom), camera_view=camera_view)
-        min_x = min(top_left[0], bottom_right[0])
-        max_x = max(top_left[0], bottom_right[0])
-        min_y = min(top_left[1], bottom_right[1])
-        max_y = max(top_left[1], bottom_right[1])
+        corners = (
+            self.screen_to_world(float(viewport.left), float(viewport.top), camera_view=camera_view),
+            self.screen_to_world(float(viewport.right), float(viewport.top), camera_view=camera_view),
+            self.screen_to_world(float(viewport.right), float(viewport.bottom), camera_view=camera_view),
+            self.screen_to_world(float(viewport.left), float(viewport.bottom), camera_view=camera_view),
+        )
+        min_x = min(c[0] for c in corners)
+        max_x = max(c[0] for c in corners)
+        min_y = min(c[1] for c in corners)
+        max_y = max(c[1] for c in corners)
 
         # For infinite tilemap, no bounds checking
         start_tx = int((min_x - origin_x) // cell_w) - 1
@@ -664,7 +668,10 @@ class RenderSystem(System):
                     sy = vp_cy + (-dx * sin_t + dy * cos_t) * cam_zoom
                     img = scaled_frames[frame_index]
                     rect = img.get_rect(center=(sx, sy))
-                    blit(img, rect)
+                    if blit_sequence is not None:
+                        blit_sequence.append((img, rect))
+                    else:
+                        blit(img, rect)
 
     def _render_particles_layer(self, camera_view: dict, entities: list[Entity], layer: str):
         if self.world:

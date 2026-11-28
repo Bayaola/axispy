@@ -1,3 +1,4 @@
+import math
 from core.ecs import Component
 from core.vector import Vector2
 
@@ -129,3 +130,48 @@ class PolygonCollider2D(Component):
     @offset_y.setter
     def offset_y(self, value):
         self.offset.y = value
+
+    def get_world_points(self, transform) -> list[Vector2]:
+        """Return polygon vertices transformed to world space with scale, rotation, and offset."""
+        if not self._points or transform is None:
+            return []
+        scale_x = float(getattr(transform, "scale_x", 1.0))
+        scale_y = float(getattr(transform, "scale_y", 1.0))
+        center_x = float(transform.x) + float(self.offset.x)
+        center_y = float(transform.y) + float(self.offset.y)
+        total_rot = (float(getattr(transform, "rotation", 0.0)) + float(self.rotation)) % 360.0
+        if abs(total_rot) < 0.001 or abs(total_rot - 360.0) < 0.001:
+            return [
+                Vector2(center_x + (point.x * scale_x), center_y + (point.y * scale_y))
+                for point in self._points
+            ]
+        rad = math.radians(total_rot)
+        cos_a = math.cos(rad)
+        sin_a = math.sin(rad)
+        world_points = []
+        for point in self._points:
+            sx = point.x * scale_x
+            sy = point.y * scale_y
+            rx = (sx * cos_a) - (sy * sin_a)
+            ry = (sx * sin_a) + (sy * cos_a)
+            world_points.append(Vector2(center_x + rx, center_y + ry))
+        return world_points
+
+    def world_to_local_point(self, transform, world_x: float, world_y: float) -> Vector2:
+        """Inverse of get_world_points: map a world-space coordinate to collider-local space."""
+        dx = float(world_x) - float(transform.x) - float(self.offset.x)
+        dy = float(world_y) - float(transform.y) - float(self.offset.y)
+        total_rot = (float(getattr(transform, "rotation", 0.0)) + float(self.rotation)) % 360.0
+        if not (abs(total_rot) < 0.001 or abs(total_rot - 360.0) < 0.001):
+            rad = math.radians(total_rot)
+            cos_a = math.cos(rad)
+            sin_a = math.sin(rad)
+            lx = (dx * cos_a) + (dy * sin_a)
+            ly = (-dx * sin_a) + (dy * cos_a)
+        else:
+            lx, ly = dx, dy
+        scale_x = float(getattr(transform, "scale_x", 1.0))
+        scale_y = float(getattr(transform, "scale_y", 1.0))
+        local_x = (lx / scale_x) if abs(scale_x) > 1e-8 else lx
+        local_y = (ly / scale_y) if abs(scale_y) > 1e-8 else ly
+        return Vector2(local_x, local_y)

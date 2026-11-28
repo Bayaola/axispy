@@ -415,3 +415,43 @@ class TestStaticBroadphaseOptimization:
         physics_world.update(0.016)
         assert dyn.get_component(Transform).x < 0.0
         assert static.get_component(Transform).x == pytest.approx(30.0)
+
+
+class TestPolygonColliderTransform:
+    def test_world_points_apply_scale_and_rotation_and_inverse_roundtrips(self):
+        ps = PhysicsSystem()
+        poly = PolygonCollider2D(
+            points=[(20.0, 0.0), (0.0, 10.0), (-20.0, -10.0)],
+            offset_x=5.0,
+            offset_y=-5.0,
+            rotation=45.0,
+        )
+        tr = Transform(x=100.0, y=200.0, rotation=45.0, scale_x=2.0, scale_y=3.0)
+
+        world_pts = ps._polygon_world_points(tr, poly)
+        # First vertex (20, 0) scaled -> (40, 0), rotated 90 deg -> (0, 40), shifted -> (105, 235)
+        assert world_pts[0].x == pytest.approx(105.0, abs=1e-4)
+        assert world_pts[0].y == pytest.approx(235.0, abs=1e-4)
+
+        for local_pt, world_pt in zip(poly.points, world_pts):
+            recovered = poly.world_to_local_point(tr, world_pt.x, world_pt.y)
+            assert recovered.x == pytest.approx(local_pt.x, abs=1e-4)
+            assert recovered.y == pytest.approx(local_pt.y, abs=1e-4)
+
+    def test_rotated_polygon_collider_physics_collision(self, physics_world):
+        # Wide bar 100x10 rotated by 90 deg becomes tall bar 10x100 along Y axis
+        bar = physics_world.create_entity("RotatedBar")
+        bar.add_component(Transform(x=0.0, y=0.0, rotation=90.0))
+        bar.add_component(Rigidbody2D(body_type="static", use_gravity=False))
+        bar.add_component(PolygonCollider2D(
+            points=[(-50.0, -5.0), (50.0, -5.0), (50.0, 5.0), (-50.0, 5.0)]
+        ))
+
+        probe = physics_world.create_entity("Probe")
+        probe.add_component(Transform(x=2.0, y=40.0))
+        probe.add_component(Rigidbody2D(body_type="dynamic", use_gravity=False))
+        probe.add_component(CircleCollider2D(radius=6.0))
+
+        physics_world.update(0.016)
+        # Should be pushed outward along +X away from the vertical rotated bar
+        assert probe.get_component(Transform).x > 2.0

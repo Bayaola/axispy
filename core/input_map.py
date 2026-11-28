@@ -37,6 +37,8 @@ class InputMap:
     _actions: dict[str, list[int]] = {}
     _prev_keys: dict[int, bool] = {}
     _curr_keys: dict[int, bool] = {}
+    _latched_pressed: set[int] = set()
+    _latched_released: set[int] = set()
 
     @classmethod
     def register(cls, action: str, keys: list[int]):
@@ -64,6 +66,8 @@ class InputMap:
         cls._actions.clear()
         cls._prev_keys.clear()
         cls._curr_keys.clear()
+        cls._latched_pressed.clear()
+        cls._latched_released.clear()
 
     # ------------------------------------------------------------------
     # Config loading
@@ -89,10 +93,29 @@ class InputMap:
     # ------------------------------------------------------------------
 
     @classmethod
-    def update(cls):
+    def update(cls, accumulate: bool = False, events: list | None = None):
         """Snapshot current keyboard state for just-pressed / just-released detection.
-        Should be called once per frame after ``Input.update()``."""
-        cls._prev_keys = dict(cls._curr_keys)
+
+        Should be called once per render frame after ``Input.update()``. When
+        *accumulate* is True (previous render frame ran zero simulation substeps),
+        edge transitions are preserved until ``consume_step()`` runs.
+        """
+        if not accumulate:
+            cls._prev_keys = dict(cls._curr_keys)
+            cls._latched_pressed.clear()
+            cls._latched_released.clear()
+
+        if events:
+            for event in events:
+                etype = getattr(event, "type", None)
+                key = getattr(event, "key", None)
+                if key is None:
+                    continue
+                if etype == pygame.KEYDOWN and not getattr(event, "repeat", False):
+                    cls._latched_pressed.add(key)
+                elif etype == pygame.KEYUP:
+                    cls._latched_released.add(key)
+
         try:
             keys = pygame.key.get_pressed()
             # Store only the keys we care about
@@ -102,6 +125,13 @@ class InputMap:
             cls._curr_keys = {k: bool(keys[k]) for k in all_keys if k < len(keys)}
         except Exception:
             pass
+
+    @classmethod
+    def consume_step(cls):
+        """Advance edge-detection baseline after a fixed simulation step consumes inputs."""
+        cls._prev_keys = dict(cls._curr_keys)
+        cls._latched_pressed.clear()
+        cls._latched_released.clear()
 
     # ------------------------------------------------------------------
     # Queries
@@ -120,23 +150,23 @@ class InputMap:
 
     @classmethod
     def is_just_pressed(cls, action: str) -> bool:
-        """Return True if any key bound to *action* was pressed this frame."""
+        """Return True if any key bound to *action* was pressed for the current step/frame."""
         bindings = cls._actions.get(action)
         if not bindings:
             return False
         for key in bindings:
-            if cls._curr_keys.get(key, False) and not cls._prev_keys.get(key, False):
+            if (cls._curr_keys.get(key, False) and not cls._prev_keys.get(key, False)) or key in cls._latched_pressed:
                 return True
         return False
 
     @classmethod
     def is_just_released(cls, action: str) -> bool:
-        """Return True if any key bound to *action* was released this frame."""
+        """Return True if any key bound to *action* was released for the current step/frame."""
         bindings = cls._actions.get(action)
         if not bindings:
             return False
         for key in bindings:
-            if not cls._curr_keys.get(key, False) and cls._prev_keys.get(key, False):
+            if (not cls._curr_keys.get(key, False) and cls._prev_keys.get(key, False)) or key in cls._latched_released:
                 return True
         return False
 

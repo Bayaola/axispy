@@ -186,3 +186,61 @@ class TestLayerSortingCache:
         world.layers[:] = ["Default", "LayerB", "LayerA"]
         second = rs._get_sorted_entities(world.entities)
         assert [e.name for e in second] == ["B", "A"]
+
+
+class TestTilemapSpriteLayerOrder:
+    def _make_solid_tilemap(self, world, layer_name: str, rgb: tuple[int, int, int]):
+        import pygame
+        from core.components.tilemap import TilemapComponent, Tileset, TileLayer
+
+        tile_surf = pygame.Surface((32, 32))
+        tile_surf.fill(rgb)
+
+        ent = world.create_entity(f"Tilemap_{layer_name}")
+        ent.set_layer(layer_name)
+        # Top-left at (-16, -16) places tile (0, 0) center directly at world (0, 0) -> screen (400, 300)
+        ent.add_component(Transform(x=-16.0, y=-16.0))
+        tm = TilemapComponent(
+            tileset=Tileset(tile_width=32, tile_height=32),
+            layers=[TileLayer(name="L0", width=1, height=1)],
+        )
+        tm.layers[0].set_world(0, 0, 1)
+        tm.get_tileset_frames = lambda: [tile_surf]
+        ent.add_component(tm)
+        return ent
+
+    def _make_solid_sprite(self, world, layer_name: str, rgb: tuple[int, int, int]):
+        import pygame
+        from core.components.sprite_renderer import SpriteRenderer
+
+        ent = world.create_entity(f"Sprite_{layer_name}")
+        ent.set_layer(layer_name)
+        ent.add_component(Transform(x=0.0, y=0.0))
+        sr = SpriteRenderer(color=rgb, width=32, height=32)
+        sr.image = pygame.Surface((32, 32))
+        sr.image.fill(rgb)
+        ent.add_component(sr)
+        return ent
+
+    def test_sprite_below_foreground_tilemap_is_occluded_by_tilemap(self, render_world):
+        world, rs = render_world
+        world.layers = ["Default", "Background", "Middle", "Foreground"]
+
+        self._make_solid_tilemap(world, "Background", (10, 200, 10))
+        self._make_solid_sprite(world, "Middle", (200, 10, 10))
+        self._make_solid_tilemap(world, "Foreground", (10, 10, 220))
+
+        rs.surface.fill((0, 0, 0))
+        rs.update(0.016, world.entities)
+        assert rs.surface.get_at((400, 300))[:3] == (10, 10, 220)
+
+    def test_foreground_sprite_draws_above_background_tilemap(self, render_world):
+        world, rs = render_world
+        world.layers = ["Default", "Background", "Foreground"]
+
+        self._make_solid_tilemap(world, "Background", (10, 200, 10))
+        self._make_solid_sprite(world, "Foreground", (220, 20, 20))
+
+        rs.surface.fill((0, 0, 0))
+        rs.update(0.016, world.entities)
+        assert rs.surface.get_at((400, 300))[:3] == (220, 20, 20)

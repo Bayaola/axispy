@@ -373,8 +373,10 @@ class World:
         self._entity_index.pop(entity, None)
         return True
 
-    def create_entity(self, name: str = "GameObject") -> Entity:
+    def create_entity(self, name: str = "GameObject", entity_id: str | None = None) -> Entity:
         entity = Entity(name)
+        if entity_id:
+            entity.id = str(entity_id)
         entity.world = self
         self.entities.append(entity)
         self._entity_index[entity] = len(self.entities) - 1
@@ -388,6 +390,22 @@ class World:
         for component in entity.components.values():
             self.on_component_added(entity, component)
         return entity
+
+    def set_entity_id(self, entity: Entity, new_id: str):
+        """Reassign an entity's ID while keeping internal lookup and state indices in sync."""
+        new_id = str(new_id)
+        old_id = entity.id
+        if old_id == new_id:
+            self._entity_id_index[new_id] = entity
+            return
+        if self._entity_id_index.get(old_id) is entity:
+            self._entity_id_index.pop(old_id, None)
+        if old_id in self._transform_prev_states:
+            self._transform_prev_states[new_id] = self._transform_prev_states.pop(old_id)
+        if old_id in self._transform_curr_states:
+            self._transform_curr_states[new_id] = self._transform_curr_states.pop(old_id)
+        entity.id = new_id
+        self._entity_id_index[new_id] = entity
 
     def destroy_entity(self, entity: Entity):
         if entity not in self._entity_set:
