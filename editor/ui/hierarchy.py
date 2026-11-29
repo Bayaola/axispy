@@ -432,7 +432,10 @@ class HierarchyDock(QDockWidget):
                 return
             kwargs["mesh_path"] = path
         position = None
-        if kind == "ui" and dimension == "2d":
+        ui_screen_space = kind == "ui" and (
+            dimension == "2d" or (len(args) > 1 and args[1] == "screen")
+        )
+        if ui_screen_space:
             try:
                 gw, gh = self.main_window.viewport.game_resolution
                 position = (gw / 2.0, gh / 2.0)

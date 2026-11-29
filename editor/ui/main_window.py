@@ -684,8 +684,11 @@ class MainWindow(QMainWindow):
                 return
             kwargs["mesh_path"] = path
         position = self._spawn_position()
-        if kind == "ui" and dimension == "2d":
-            # UI elements live in screen space, not world space
+        ui_screen_space = kind == "ui" and (
+            dimension == "2d" or (len(args) > 1 and args[1] == "screen")
+        )
+        if ui_screen_space:
+            # Screen-space UI lives in pixel coordinates, not world space
             try:
                 gw, gh = self.viewport.game_resolution
                 position = (gw / 2.0, gh / 2.0)

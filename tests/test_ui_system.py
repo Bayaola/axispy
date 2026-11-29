@@ -319,3 +319,151 @@ class TestUISystemEmptyWorld:
         mock_input.get_mouse_button.return_value = False
         mock_input.get_events.return_value = []
         ui_world.update(0.016)  # Should not crash
+
+
+# ---------------------------------------------------------------------------
+# UICanvasComponent / dual-mode UI tests
+# ---------------------------------------------------------------------------
+
+from core.components.transform3d import Transform3D
+from core.components.ui import UICanvasComponent, resolve_ui_mode, resolve_pixels_per_unit
+
+
+class TestUICanvasComponent:
+    def test_defaults(self):
+        c = UICanvasComponent()
+        assert c.mode == "screen"
+        assert c.pixels_per_unit == 100.0
+        assert c.sort_order == 0
+
+    def test_world_mode(self):
+        c = UICanvasComponent(mode="world", pixels_per_unit=50.0, sort_order=3)
+        assert c.mode == "world"
+        assert c.pixels_per_unit == 50.0
+        assert c.sort_order == 3
+
+    def test_invalid_mode_falls_back_to_screen(self):
+        assert UICanvasComponent(mode="bogus").mode == "screen"
+
+    def test_pixels_per_unit_minimum(self):
+        assert UICanvasComponent(pixels_per_unit=0).pixels_per_unit == 1.0
+
+
+class TestResolveUIMode:
+    def test_default_is_screen(self, ui_world):
+        e = ui_world.create_entity("E")
+        assert resolve_ui_mode(e) == "screen"
+        assert resolve_pixels_per_unit(e) == 100.0
+
+    def test_own_canvas_wins(self, ui_world):
+        e = ui_world.create_entity("E")
+        e.add_component(UICanvasComponent(mode="world", pixels_per_unit=200.0))
+        assert resolve_ui_mode(e) == "world"
+        assert resolve_pixels_per_unit(e) == 200.0
+
+    def test_inherited_from_parent(self, ui_world):
+        parent = ui_world.create_entity("Canvas")
+        parent.add_component(UICanvasComponent(mode="world", pixels_per_unit=64.0))
+        child = ui_world.create_entity("Child")
+        parent.add_child(child)
+        assert resolve_ui_mode(child) == "world"
+        assert resolve_pixels_per_unit(child) == 64.0
+
+
+class TestUISystemScreenSpace3D:
+    @patch("core.systems.ui_system.Input")
+    def test_transform3d_screen_ui_hover(self, mock_input, ui_world):
+        entity = ui_world.create_entity("Btn3D")
+        entity.add_component(Transform3D(x=100, y=100))
+        entity.add_component(UICanvasComponent(mode="screen"))
+        btn = ButtonComponent(width=100, height=40)
+        entity.add_component(btn)
+        mock_input.get_game_mouse_position.return_value = (120, 110)
+        mock_input.get_mouse_button.return_value = False
+        mock_input.get_events.return_value = []
+        ui_world.update(0.016)
+        assert btn.is_hovered is True
+
+    @patch("core.systems.ui_system.Input")
+    def test_world_ui_not_hovered_without_camera(self, mock_input, ui_world):
+        entity = ui_world.create_entity("WorldBtn")
+        entity.add_component(Transform3D(x=0, y=0, z=0))
+        entity.add_component(UICanvasComponent(mode="world"))
+        btn = ButtonComponent(width=100, height=40)
+        entity.add_component(btn)
+        mock_input.get_game_mouse_position.return_value = (120, 110)
+        mock_input.get_mouse_button.return_value = False
+        mock_input.get_events.return_value = []
+        ui_world.update(0.016)
+        assert btn.is_hovered is False
+
+
+class TestWorldUIQuad:
+    def test_build_quad_model_and_extents(self, ui_world):
+        from core.ui_raster import build_world_ui_quad
+        from core.math3d import Vector3
+        entity = ui_world.create_entity("W")
+        entity.add_component(Transform3D(x=1.0, y=2.0, z=3.0))
+        entity.add_component(UICanvasComponent(mode="world", pixels_per_unit=100.0))
+        entity.add_component(ButtonComponent(width=100, height=50))
+        quad = build_world_ui_quad(entity)
+        assert quad is not None
+        model, wu, hu = quad
+        # 100px @ 100px/unit = 1.0 world unit wide, 50px = 0.5 high
+        assert wu == pytest.approx(1.0)
+        assert hu == pytest.approx(0.5)
+        # Top-left corner (unit-quad vertex -0.5,-0.5) sits at the transform pos
+        corner = model.transform_point(Vector3(-0.5, -0.5, 0.0))
+        assert corner.x == pytest.approx(1.0)
+        assert corner.y == pytest.approx(2.0)
+        assert corner.z == pytest.approx(3.0)
+
+    def test_ray_hit_ui_quad_front(self, ui_world):
+        from core.math3d import Vector3
+        from core.ui_raster import build_world_ui_quad
+        from core.systems.ui_system import UISystem
+        entity = ui_world.create_entity("W")
+        entity.add_component(Transform3D(x=0.0, y=0.0, z=0.0))
+        entity.add_component(UICanvasComponent(mode="world", pixels_per_unit=100.0))
+        entity.add_component(ButtonComponent(width=100, height=50))
+        model, wu, hu = build_world_ui_quad(entity)
+        sys = UISystem()
+        # Ray along -Z... quad faces +Z? Model has no rotation; quad plane is XY.
+        # Cast from (0.25, 0.25, -5) toward +Z hits the quad center-ish.
+        hit = sys._ray_hit_ui_quad(entity, Vector3(0.25, 0.25, -5.0), Vector3(0.0, 0.0, 1.0))
+        assert hit is not None
+        lx, ly, hit_wu, hit_hu, dist = hit
+        assert 0.0 <= lx <= wu and 0.0 <= ly <= hu
+        assert dist == pytest.approx(5.0, abs=0.01)
+        # Miss: ray far outside the quad
+        miss = sys._ray_hit_ui_quad(entity, Vector3(5.0, 5.0, -5.0), Vector3(0.0, 0.0, 1.0))
+        assert miss is None
+
+    def test_screen_mode_entity_is_not_world_ui(self, ui_world):
+        from core.systems.ui_system import UISystem
+        entity = ui_world.create_entity("S")
+        entity.add_component(Transform3D(x=10, y=10))
+        entity.add_component(ButtonComponent(width=10, height=10))
+        sys = UISystem()
+        assert sys._is_world_ui(entity) is False
+        entity.add_component(UICanvasComponent(mode="world"))
+        assert sys._is_world_ui(entity) is True
+
+
+class TestUICanvasSerialization:
+    def test_roundtrip(self):
+        from core.serializer import SceneSerializer
+        from core.ecs import World
+        SceneSerializer._ensure_default_component_codecs()
+        world = World()
+        e = world.create_entity("C")
+        e.add_component(UICanvasComponent(mode="world", pixels_per_unit=64.0, sort_order=2))
+        raw = SceneSerializer.entity_to_json(e)
+        target = World()
+        spawned = SceneSerializer.entity_from_json(raw, target)
+        assert spawned is not None
+        c = spawned.get_component(UICanvasComponent)
+        assert c is not None
+        assert c.mode == "world"
+        assert c.pixels_per_unit == pytest.approx(64.0)
+        assert c.sort_order == 2

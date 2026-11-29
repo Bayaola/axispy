@@ -39,6 +39,7 @@ from core.components import (
     HBoxContainerComponent,
     VBoxContainerComponent,
     GridBoxContainerComponent,
+    UICanvasComponent,
     ParticleEmitterComponent,
     Animator3D,
     SkinnedMeshRenderer,
@@ -149,6 +150,7 @@ class SceneSerializer:
         cls.register_component_codec(HBoxContainerComponent, cls._hbox_to_data, cls._hbox_from_data)
         cls.register_component_codec(VBoxContainerComponent, cls._vbox_to_data, cls._vbox_from_data)
         cls.register_component_codec(GridBoxContainerComponent, cls._gridbox_to_data, cls._gridbox_from_data)
+        cls.register_component_codec(UICanvasComponent, cls._ui_canvas_to_data, cls._ui_canvas_from_data)
         cls.register_component_codec(TilemapComponent, cls._tilemap_to_data, cls._tilemap_from_data)
         cls.register_component_codec(TimerComponent, cls._timer_to_data, cls._timer_from_data)
 
@@ -1598,35 +1600,39 @@ class SceneSerializer:
 
     @staticmethod
     def _seek_to_data(c: SeekBehavior) -> dict:
-        return {"target_x": c.target_x, "target_y": c.target_y, "weight": c.weight, "enabled": c.enabled}
+        return {"target_x": c.target_x, "target_y": c.target_y, "target_z": c.target_z,
+                "weight": c.weight, "enabled": c.enabled}
 
     @staticmethod
     def _seek_from_data(d: dict) -> SeekBehavior:
-        b = SeekBehavior(target_x=d.get("target_x", 0.0), target_y=d.get("target_y", 0.0), weight=d.get("weight", 1.0))
+        b = SeekBehavior(target_x=d.get("target_x", 0.0), target_y=d.get("target_y", 0.0),
+                         weight=d.get("weight", 1.0), target_z=d.get("target_z", 0.0))
         b.enabled = d.get("enabled", True)
         return b
 
     @staticmethod
     def _flee_to_data(c: FleeBehavior) -> dict:
-        return {"target_x": c.target_x, "target_y": c.target_y, "weight": c.weight,
-                "panic_distance": c.panic_distance, "enabled": c.enabled}
+        return {"target_x": c.target_x, "target_y": c.target_y, "target_z": c.target_z,
+                "weight": c.weight, "panic_distance": c.panic_distance, "enabled": c.enabled}
 
     @staticmethod
     def _flee_from_data(d: dict) -> FleeBehavior:
         b = FleeBehavior(target_x=d.get("target_x", 0.0), target_y=d.get("target_y", 0.0),
-                         weight=d.get("weight", 1.0), panic_distance=d.get("panic_distance", 200.0))
+                         weight=d.get("weight", 1.0), panic_distance=d.get("panic_distance", 200.0),
+                         target_z=d.get("target_z", 0.0))
         b.enabled = d.get("enabled", True)
         return b
 
     @staticmethod
     def _arrive_to_data(c: ArriveBehavior) -> dict:
-        return {"target_x": c.target_x, "target_y": c.target_y, "weight": c.weight,
-                "slow_radius": c.slow_radius, "enabled": c.enabled}
+        return {"target_x": c.target_x, "target_y": c.target_y, "target_z": c.target_z,
+                "weight": c.weight, "slow_radius": c.slow_radius, "enabled": c.enabled}
 
     @staticmethod
     def _arrive_from_data(d: dict) -> ArriveBehavior:
         b = ArriveBehavior(target_x=d.get("target_x", 0.0), target_y=d.get("target_y", 0.0),
-                           weight=d.get("weight", 1.0), slow_radius=d.get("slow_radius", 100.0))
+                           weight=d.get("weight", 1.0), slow_radius=d.get("slow_radius", 100.0),
+                           target_z=d.get("target_z", 0.0))
         b.enabled = d.get("enabled", True)
         return b
 
@@ -1671,6 +1677,18 @@ class SceneSerializer:
         b = AlignmentBehavior(weight=d.get("weight", 1.0), neighbor_radius=d.get("neighbor_radius", 100.0))
         b.enabled = d.get("enabled", True)
         return b
+
+    @staticmethod
+    def _ui_canvas_to_data(c: UICanvasComponent) -> dict:
+        return {"mode": c.mode, "pixels_per_unit": c.pixels_per_unit, "sort_order": c.sort_order}
+
+    @staticmethod
+    def _ui_canvas_from_data(d: dict) -> UICanvasComponent:
+        return UICanvasComponent(
+            mode=d.get("mode", "screen"),
+            pixels_per_unit=d.get("pixels_per_unit", 100.0),
+            sort_order=d.get("sort_order", 0),
+        )
 
     # --- Light codecs ---
 

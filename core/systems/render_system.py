@@ -4,6 +4,7 @@ import math
 import pygame
 from core.ecs import System, Entity
 from core.components.transform import Transform
+from core.components.transform3d import Transform3D
 from core.components.camera import CameraComponent
 from core.components.sprite_renderer import SpriteRenderer
 from core.components.animator import AnimatorComponent
@@ -12,7 +13,8 @@ from core.components.tilemap import TilemapComponent
 from core.components.ui import (
     TextRenderer, ButtonComponent, TextInputComponent, SliderComponent,
     ProgressBarComponent, CheckBoxComponent, ImageRenderer,
-    HBoxContainerComponent, VBoxContainerComponent, GridBoxContainerComponent
+    HBoxContainerComponent, VBoxContainerComponent, GridBoxContainerComponent,
+    UICanvasComponent, resolve_ui_mode,
 )
 
 
@@ -28,6 +30,7 @@ class RenderSystem(System):
         self.camera_rotation = 0.0
         self.design_size = None  # (width, height) of the game design resolution
         self.skip_ui_render = False  # When True, update() won't call render_ui()
+        self.ui_overlay_system = None  # UIRenderSystem delegate; draws UI after lighting
         self._particle_surface_cache = OrderedDict()
         self._particle_cache_max = 1024
         self.interpolation_alpha = 1.0
@@ -124,7 +127,7 @@ class RenderSystem(System):
         for camera_view in self.get_camera_views(entities, dt):
             self._render_camera_view(camera_view, entities)
         
-        if not self.skip_ui_render:
+        if not self.skip_ui_render and self.ui_overlay_system is None:
             self.render_ui(entities)
 
     # UI component types for targeted iteration
@@ -153,6 +156,29 @@ class RenderSystem(System):
             return [e for e in sorted_all if e in ui_entity_set]
         return self._get_sorted_entities(entities)
 
+    def _get_ui_screen_transform(self, entity: Entity):
+        """Return (x, y, rotation, scale_x, scale_y) for screen-space UI.
+
+        Supports the 2D ``Transform`` and ``Transform3D`` (x/y pixels, roll
+        rotation). Entities whose resolved UI mode is ``"world"`` return None.
+        """
+        if resolve_ui_mode(entity) != UICanvasComponent.MODE_SCREEN:
+            return None
+        transform = entity.get_component(Transform)
+        if transform is not None:
+            return self._get_entity_transform_values(entity, transform)
+        t3d = entity.get_component(Transform3D)
+        if t3d is None:
+            return None
+        euler = t3d.euler_angles
+        return (
+            float(t3d.x),
+            float(t3d.y),
+            float(euler.z),
+            float(t3d.scale_x),
+            float(t3d.scale_y),
+        )
+
     def render_ui(self, entities: list[Entity], viewport_rect=None):
         # Render UI components in screen space (overlay)
         # Using Transform as screen coordinates (pixels)
@@ -180,10 +206,9 @@ class RenderSystem(System):
             if not entity.is_visible():
                 continue
             comps = entity.components
-            transform = comps.get(Transform)
-            if not transform:
+            transform_values = self._get_ui_screen_transform(entity)
+            if transform_values is None:
                 continue
-            transform_values = self._get_entity_transform_values(entity, transform)
             x = ox + transform_values[0] * sx
             y = oy + transform_values[1] * sy
             rotation = transform_values[2]
@@ -901,10 +926,9 @@ class RenderSystem(System):
                 if not entity.is_visible():
                     continue
                 comps = entity.components
-                transform = comps.get(Transform)
-                if not transform:
+                tv = self._get_ui_screen_transform(entity)
+                if tv is None:
                     continue
-                tv = self._get_entity_transform_values(entity, transform)
                 x = ox + tv[0] * sx
                 y = oy + tv[1] * sy
                 rotation = tv[2]

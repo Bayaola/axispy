@@ -9,6 +9,7 @@ from core.systems.event_dispatch_system import EventDispatchSystem
 from core.systems.lighting_system import LightingSystem
 from core.systems.animation3d_system import Animation3DSystem
 from core.systems.particle3d_system import Particle3DSystem
+from core.systems.ui_render_system import UIRenderSystem
 
 __all__ = [
     "AnimationSystem",
@@ -22,4 +23,5 @@ __all__ = [
     "LightingSystem",
     "Animation3DSystem",
     "Particle3DSystem",
+    "UIRenderSystem",
 ]

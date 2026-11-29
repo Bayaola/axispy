@@ -91,22 +91,40 @@ _UI_ELEMENT_SPECS = {
 
 
 def create_ui_element(world: "World", kind: str = "panel",
-                      name: str | None = None, position=None) -> "Entity":
-    """Create a 2D UI element entity (Transform + UI component)."""
-    from core.components import Transform
+                      name: str | None = None, position=None,
+                      dimension: str = "2d", ui_mode: str = "screen") -> "Entity":
+    """Create a UI element entity.
+
+    In 2D scenes the entity gets a ``Transform``; in 3D scenes it gets a
+    ``Transform3D`` plus a ``UICanvasComponent`` whose ``mode`` selects
+    screen-space overlay ("screen") or in-world quad rendering ("world").
+    """
+    from core.components import Transform, Transform3D
     from core.components.ui import (
         TextRenderer, ButtonComponent, CheckBoxComponent, ImageRenderer,
+        UICanvasComponent,
     )
     kind = str(kind or "panel").lower()
     label, comp_kind = _UI_ELEMENT_SPECS.get(kind, _UI_ELEMENT_SPECS["panel"])
     entity = world.create_entity(name or label)
-    kwargs = {}
-    if position is not None:
-        try:
-            kwargs["x"], kwargs["y"] = float(position[0]), float(position[1])
-        except Exception:
-            pass
-    entity.add_component(Transform(**kwargs))
+    is_3d = str(dimension).lower() == "3d"
+    if is_3d:
+        tr = Transform3D()
+        entity.add_component(tr)
+        if position is not None:
+            try:
+                tr.position = position
+            except Exception:
+                pass
+        entity.add_component(UICanvasComponent(mode=ui_mode))
+    else:
+        kwargs = {}
+        if position is not None:
+            try:
+                kwargs["x"], kwargs["y"] = float(position[0]), float(position[1])
+            except Exception:
+                pass
+        entity.add_component(Transform(**kwargs))
     if comp_kind == "button":
         entity.add_component(ButtonComponent(text="Button"))
     elif comp_kind == "text":
@@ -267,6 +285,18 @@ def creation_options(dimension: str) -> list[dict]:
                 {"label": "Spot Light", "kind": "light3d", "args": ("spot",)},
             ]},
             {"label": "Particle Emitter 3D", "icon": "fa5s.magic", "kind": "particles3d"},
+            {"label": "UI (Screen)", "icon": "fa5s.window-restore", "submenu": [
+                {"label": "Panel", "kind": "ui", "args": ("panel", "screen")},
+                {"label": "Button", "kind": "ui", "args": ("button", "screen")},
+                {"label": "Text", "kind": "ui", "args": ("text", "screen")},
+                {"label": "Check Box", "kind": "ui", "args": ("checkbox", "screen")},
+            ]},
+            {"label": "UI (World)", "icon": "fa5s.cube", "submenu": [
+                {"label": "Panel", "kind": "ui", "args": ("panel", "world")},
+                {"label": "Button", "kind": "ui", "args": ("button", "world")},
+                {"label": "Text", "kind": "ui", "args": ("text", "world")},
+                {"label": "Check Box", "kind": "ui", "args": ("checkbox", "world")},
+            ]},
             {"label": "Skinned Mesh (.glb/.gltf)…", "icon": "fa5s.project-diagram", "kind": "skinned_mesh"},
             {"label": "Mesh Object (.obj)…", "icon": "fa5s.file-import", "kind": "mesh_object"},
             {"label": "Physics Object 3D", "icon": "fa5s.magnet", "submenu": [
@@ -306,8 +336,11 @@ def spawn_by_kind(world: "World", kind: str, dimension: str,
             world, shape=args[0] if args else "box",
             name=name or "Physics Sprite", position=position, **kwargs)
     elif kind == "ui":
-        entity = create_ui_element(world, kind=args[0] if args else "panel",
-                                   name=name, position=position)
+        ui_kind = args[0] if args else "panel"
+        ui_mode = args[1] if len(args) > 1 else "screen"
+        entity = create_ui_element(world, kind=ui_kind,
+                                   name=name, position=position,
+                                   dimension=dimension, ui_mode=ui_mode)
     elif kind == "primitive":
         entity = create_primitive_3d(world, args[0] if args else "cube",
                                      name=name, position=position, **kwargs)

@@ -24,7 +24,8 @@ from core.components.network_identity import NetworkIdentityComponent
 from core.components.ui import (
     TextRenderer, ButtonComponent, TextInputComponent, SliderComponent,
     ProgressBarComponent, CheckBoxComponent, ImageRenderer as UIImageRenderer,
-    HBoxContainerComponent, VBoxContainerComponent, GridBoxContainerComponent
+    HBoxContainerComponent, VBoxContainerComponent, GridBoxContainerComponent,
+    UICanvasComponent, resolve_ui_mode, resolve_pixels_per_unit,
 )
 from core.components.tilemap import TilemapComponent, TileLayer, Tileset
 from core.components.timer import TimerComponent
@@ -51,6 +52,7 @@ __all__ = [
     "TextRenderer", "ButtonComponent", "TextInputComponent", "SliderComponent",
     "ProgressBarComponent", "CheckBoxComponent", "UIImageRenderer",
     "HBoxContainerComponent", "VBoxContainerComponent", "GridBoxContainerComponent",
+    "UICanvasComponent", "resolve_ui_mode", "resolve_pixels_per_unit",
     "TilemapComponent", "TileLayer", "Tileset",
     "TimerComponent",
     "SteeringAgentComponent",

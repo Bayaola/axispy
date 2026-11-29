@@ -12,10 +12,12 @@ from core.components.mesh_renderer import MeshRenderer
 from core.components.particle_emitter3d import ParticleEmitter3D
 from core.components.skinned_mesh import SkinnedMeshRenderer
 from core.components.transform3d import Transform3D
+from core.components.ui import UICanvasComponent, resolve_ui_mode
 from core.ecs import Entity, System
 from core.gpu_3d_renderer import Renderer3D
 from core.logger import get_logger
 from core.math3d import Matrix4, Vector3
+from core.ui_raster import build_world_ui_quad, measure_ui_entity, render_ui_entity_surface
 
 _r3d_sys_logger = get_logger("render3d_system")
 
@@ -335,6 +337,16 @@ class Render3DSystem(System):
         if not has_3d:
             return
 
+        # World-space UI widgets (UICanvasComponent mode="world" + Transform3D)
+        ui3d_entities = [
+            e
+            for e in entities
+            if e.is_visible()
+            and e.get_component(Transform3D) is not None
+            and resolve_ui_mode(e) == UICanvasComponent.MODE_WORLD
+            and measure_ui_entity(e)[0] > 0
+        ]
+
         dir_light, point_lights, spot_lights = self._collect_lights(entities)
         use_shadows = bool(dir_light is not None and dir_light["cast_shadows"])
 
@@ -447,6 +459,21 @@ class Render3DSystem(System):
                     cam_up,
                     texture_surface=texture,
                     additive=emitter.blend_additive,
+                )
+
+            # World-space UI quads (unlit, depth-tested, alpha-blended)
+            for ui_entity in ui3d_entities:
+                surf = render_ui_entity_surface(ui_entity)
+                if surf is None:
+                    continue
+                quad = build_world_ui_quad(ui_entity)
+                if quad is None:
+                    continue
+                model, _wu, _hu = quad
+                renderer.draw_ui_quad(
+                    model, view_mat, proj_mat,
+                    texture_surface=surf,
+                    cache_key=ui_entity,
                 )
 
             if self.show_editor_grid:

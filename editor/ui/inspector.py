@@ -12,7 +12,8 @@ from core.components import (
 from core.components.ui import (
     TextRenderer, ButtonComponent, TextInputComponent, SliderComponent,
     ProgressBarComponent, CheckBoxComponent, ImageRenderer,
-    HBoxContainerComponent, VBoxContainerComponent, GridBoxContainerComponent
+    HBoxContainerComponent, VBoxContainerComponent, GridBoxContainerComponent,
+    UICanvasComponent,
 )
 from core.components.script import ScriptComponent
 from core.components.sound import SoundComponent
@@ -539,6 +540,8 @@ class InspectorDock(QDockWidget):
                 self.add_vbox_ui(components)
             elif comp_type == GridBoxContainerComponent:
                 self.add_gridbox_ui(components)
+            elif comp_type == UICanvasComponent:
+                self.add_ui_canvas_ui(components)
             elif comp_type == TilemapComponent:
                 self.add_tilemap_ui(components)
             elif comp_type == TimerComponent:
@@ -777,6 +780,7 @@ class InspectorDock(QDockWidget):
         "HBoxContainerComponent": ("fa5s.arrows-alt-h", "#c896ff"),
         "VBoxContainerComponent": ("fa5s.arrows-alt-v", "#c896ff"),
         "GridBoxContainerComponent": ("fa5s.border-all", "#c896ff"),
+        "UICanvasComponent": ("fa5s.window-maximize", "#c896ff"),
         "TimerComponent": ("fa5s.stopwatch", "#b4dc78"),
         "SteeringAgentComponent": ("fa5s.crosshairs", "#b4c864"),
         "SeekBehavior": ("fa5s.arrow-right", "#b4c864"),
@@ -1040,6 +1044,7 @@ class InspectorDock(QDockWidget):
             ("fa5s.arrows-alt-h", "HBox Container", HBoxContainerComponent),
             ("fa5s.arrows-alt-v", "VBox Container", VBoxContainerComponent),
             ("fa5s.border-all", "GridBox Container", GridBoxContainerComponent),
+            ("fa5s.window-maximize", "UI Canvas", UICanvasComponent),
         ):
             if add_entry(ui_menu, icon, "#c896ff", label, comp):
                 added_ui = True
@@ -3511,6 +3516,13 @@ class {class_name}:
 
     # -- Steering AI Inspector UIs -------------------------------------------
 
+    def add_ui_canvas_ui(self, components):
+        self._build_schema_ui("UICanvasComponent", UICanvasComponent, components, (
+            ComboField("mode", "Mode", ["screen", "world"]),
+            FloatField("pixels_per_unit", "Pixels per Unit", 1, 10000, 1),
+            IntField("sort_order", "Sort Order", -10000, 10000),
+        ))
+
     def add_steering_agent_ui(self, components):
         self._build_schema_ui("SteeringAgentComponent", SteeringAgentComponent, components, (
             FloatField("max_speed", "Max Speed", 0, 10000, 10),
@@ -3524,6 +3536,7 @@ class {class_name}:
             BoolField("enabled", "Enabled"),
             FloatField("target_x", "Target X", -100000, 100000, 1),
             FloatField("target_y", "Target Y", -100000, 100000, 1),
+            FloatField("target_z", "Target Z", -100000, 100000, 1),
             FloatField("weight", "Weight", 0, 100, 0.1),
         ))
 
@@ -3532,6 +3545,7 @@ class {class_name}:
             BoolField("enabled", "Enabled"),
             FloatField("target_x", "Target X", -100000, 100000, 1),
             FloatField("target_y", "Target Y", -100000, 100000, 1),
+            FloatField("target_z", "Target Z", -100000, 100000, 1),
             FloatField("weight", "Weight", 0, 100, 0.1),
             FloatField("panic_distance", "Panic Distance", 0, 10000, 10),
         ))
@@ -3541,6 +3555,7 @@ class {class_name}:
             BoolField("enabled", "Enabled"),
             FloatField("target_x", "Target X", -100000, 100000, 1),
             FloatField("target_y", "Target Y", -100000, 100000, 1),
+            FloatField("target_z", "Target Z", -100000, 100000, 1),
             FloatField("weight", "Weight", 0, 100, 0.1),
             FloatField("slow_radius", "Slow Radius", 1, 10000, 10),
         ))

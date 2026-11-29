@@ -16,6 +16,7 @@ from core.systems.script_system import ScriptSystem
 from core.systems.audio_system import AudioSystem
 from core.systems.network_system import NetworkSystem
 from core.systems.steering_system import SteeringSystem
+from core.systems.ui_render_system import UIRenderSystem
 from core.systems.ui_system import UISystem
 from core.systems.timer_system import TimerSystem
 from core.systems.event_dispatch_system import EventDispatchSystem
@@ -166,6 +167,8 @@ class PygameViewport(QWidget):
         self.particle3d_system = Particle3DSystem()
         self.ui_system = UISystem()
         self.render_system = RenderSystem(self.surface)
+        self.ui_render_system = UIRenderSystem(self.render_system)
+        self.ui_system.viewport_size = self.surface.get_size()
         self.render_system.use_camera_components = False
         self.render3d_system = Render3DSystem(target_surface=self.surface, use_fbo=True)
         self.render3d_system.use_camera_components = False
@@ -545,6 +548,7 @@ class PygameViewport(QWidget):
         scene.world.add_system(self.render3d_system)
         scene.world.add_system(self.render_system)
         scene.world.add_system(self.lighting_system)
+        scene.world.add_system(self.ui_render_system)
         self.apply_scene_view_state(getattr(scene, "editor_view_state", {}))
         self.mark_dirty()
 
@@ -1438,6 +1442,8 @@ class PygameViewport(QWidget):
                 self.render3d_system.target_surface = self.surface
             if self.lighting_system:
                 self.lighting_system.surface = self.surface
+            if self.ui_system:
+                self.ui_system.viewport_size = self.surface.get_size()
         self.mark_dirty()
         super().resizeEvent(event)
 

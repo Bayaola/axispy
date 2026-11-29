@@ -1,11 +1,13 @@
 import pygame
 from core.ecs import System, Entity
-from core.components import Transform
+from core.components import Transform, Transform3D
+from core.components.camera3d import Camera3D
 from core.components.ui import (
-    ButtonComponent, TextInputComponent, SliderComponent, 
+    ButtonComponent, TextInputComponent, SliderComponent,
     CheckBoxComponent, UIComponent, HBoxContainerComponent,
     VBoxContainerComponent, GridBoxContainerComponent,
-    ImageRenderer, ProgressBarComponent, TextRenderer
+    ImageRenderer, ProgressBarComponent, TextRenderer,
+    UICanvasComponent, resolve_ui_mode, resolve_pixels_per_unit,
 )
 from core.input import Input
 from core.components.script import ScriptComponent
@@ -24,11 +26,42 @@ class UISystem(System):
         self.focused_entity = None
         self.dragging_entity = None
         self.last_mouse_pressed = False
-        
+        # Pixel size of the coordinate space Input.get_game_mouse_position()
+        # reports in (design resolution or window size). Used for world-space
+        # UI ray picking.
+        self.viewport_size = (1280, 720)
+
         # Initialize font for size calculations if needed
         if not pygame.font.get_init():
             pygame.font.init()
         self.font_cache = {}
+
+    # -- UI transform resolution --------------------------------------------
+
+    @staticmethod
+    def _get_ui_transform(entity: Entity):
+        """Return the transform used for screen-space UI interaction.
+
+        Returns a ``Transform`` or a screen-mode ``Transform3D``; returns
+        None for world-space UI entities and entities without a transform.
+        """
+        transform = entity.get_component(Transform)
+        if transform is not None:
+            return transform
+        t3d = entity.get_component(Transform3D)
+        if t3d is None:
+            return None
+        if resolve_ui_mode(entity) != UICanvasComponent.MODE_SCREEN:
+            return None
+        return t3d
+
+    @staticmethod
+    def _is_world_ui(entity: Entity) -> bool:
+        """True when the entity is a UI widget rendered in world space."""
+        return (
+            resolve_ui_mode(entity) == UICanvasComponent.MODE_WORLD
+            and entity.get_component(Transform3D) is not None
+        )
 
     def update(self, dt: float, entities: list[Entity]):
         # 1. Update Layouts
@@ -39,50 +72,64 @@ class UISystem(System):
         mouse_pressed = Input.get_mouse_button(0) # Left click
         events = Input.get_events()
         
-        # Filter UI entities
+        # Filter UI entities (screen-space Transform or screen-mode Transform3D,
+        # plus world-space UI entities handled via ray picking below)
         if self.world:
-            cached_ui = set(self.world.get_entities_with(UIComponent, Transform))
+            cached_ui = set(self.world.get_entities_with(UIComponent))
             ui_entities = [entity for entity in entities if entity in cached_ui]
         else:
             ui_entities = []
             for e in entities:
                 if any(isinstance(c, UIComponent) for c in e.components.values()):
                     ui_entities.append(e)
-        
+
+        # World-space UI ray picking (3D scenes, mode="world")
+        world_picks = self._pick_world_ui(ui_entities, mouse_pos) if self.world else {}
+        world_nearest = world_picks.get("__nearest__")
+
         # Reverse for input priority (top-most first)
         # Assuming entities list order is draw order (Painter's algorithm)
         ui_entities.reverse()
-        
+
         handled_click = False
-        
+
         for entity in ui_entities:
-            transform = entity.get_component(Transform)
-            if not transform:
+            world_ui = self._is_world_ui(entity)
+            transform = None if world_ui else self._get_ui_transform(entity)
+            if not world_ui and transform is None:
                 continue
-            
+            is_hovered_world = world_ui and entity is world_nearest
+            hit = world_picks.get(entity) if is_hovered_world else None
+            hover_arg = is_hovered_world if world_ui else None
+
             # Button
             btn = entity.get_component(ButtonComponent)
             if btn:
-                if self._handle_button(entity, btn, transform, mouse_pos, mouse_pressed, handled_click):
+                if self._handle_button(entity, btn, transform, mouse_pos, mouse_pressed, handled_click,
+                                       hovered_override=hover_arg):
                     handled_click = True
-            
+
             # CheckBox
             chk = entity.get_component(CheckBoxComponent)
             if chk:
-                if self._handle_checkbox(entity, chk, transform, mouse_pos, mouse_pressed, handled_click):
+                if self._handle_checkbox(entity, chk, transform, mouse_pos, mouse_pressed, handled_click,
+                                         hovered_override=hover_arg):
                     handled_click = True
-            
+
             # Slider
             slider = entity.get_component(SliderComponent)
             if slider:
-                 if self._handle_slider(entity, slider, transform, mouse_pos, mouse_pressed, handled_click):
+                 if self._handle_slider(entity, slider, transform, mouse_pos, mouse_pressed, handled_click,
+                                        hovered_override=hover_arg,
+                                        hit_local=hit):
                      handled_click = True
-            
+
             # TextInput
             txt_input = entity.get_component(TextInputComponent)
             if txt_input:
                 if self._handle_text_input(
-                    entity, txt_input, transform, mouse_pos, mouse_pressed, events, handled_click, dt
+                    entity, txt_input, transform, mouse_pos, mouse_pressed, events, handled_click, dt,
+                    hovered_override=hover_arg,
                 ):
                     handled_click = True
                     
@@ -91,20 +138,36 @@ class UISystem(System):
             # Continue dragging logic even if mouse moved away
             slider = self.dragging_entity.get_component(SliderComponent)
             transform = self.dragging_entity.get_component(Transform)
-            if slider and transform:
+            if self._is_world_ui(self.dragging_entity):
+                transform = None
+            if slider and (transform is not None or self._is_world_ui(self.dragging_entity)):
                 if not mouse_pressed:
                     self.dragging_entity = None
                     slider.is_dragging = False
                 else:
-                    self._update_slider_value(slider, transform, mouse_pos)
-                    
+                    if transform is not None:
+                        self._update_slider_value(slider, transform, mouse_pos)
+                    else:
+                        pick = self._pick_world_ui([self.dragging_entity], mouse_pos)
+                        hit = pick.get(self.dragging_entity)
+                        if hit is not None:
+                            self._update_slider_value_world(slider, hit)
+
         self.last_mouse_pressed = mouse_pressed
+
+    @staticmethod
+    def _get_layout_transform(entity: Entity):
+        """Transform used for UI layout: 2D Transform or any Transform3D."""
+        transform = entity.get_component(Transform)
+        if transform is not None:
+            return transform
+        return entity.get_component(Transform3D)
 
     def _update_layouts(self, entities: list[Entity]):
         if self.world:
-            cached_containers = set(self.world.get_entities_with(HBoxContainerComponent, Transform))
-            cached_containers.update(self.world.get_entities_with(VBoxContainerComponent, Transform))
-            cached_containers.update(self.world.get_entities_with(GridBoxContainerComponent, Transform))
+            cached_containers = set(self.world.get_entities_with(HBoxContainerComponent))
+            cached_containers.update(self.world.get_entities_with(VBoxContainerComponent))
+            cached_containers.update(self.world.get_entities_with(GridBoxContainerComponent))
             container_entities = [entity for entity in entities if entity in cached_containers]
         else:
             container_entities = entities
@@ -113,34 +176,34 @@ class UISystem(System):
             hbox = entity.get_component(HBoxContainerComponent)
             vbox = entity.get_component(VBoxContainerComponent)
             grid = entity.get_component(GridBoxContainerComponent)
-            
+
             if not (hbox or vbox or grid):
                 continue
-                
-            transform = entity.get_component(Transform)
-            if not transform:
+
+            transform = self._get_layout_transform(entity)
+            if transform is None:
                 continue
-                
+
             children = entity.get_children()
             if not children:
                 continue
-                
+
             start_x = transform.x
             start_y = transform.y
-            
+
             current_x = start_x
             current_y = start_y
-            
+
             # Dimensions tracking
             max_row_h = 0
             max_row_w = 0 # For VBox/Grid
             grid_width = 0.0 # For Grid
-            
+
             valid_children_count = 0
-            
+
             for i, child in enumerate(children):
-                child_transform = child.get_component(Transform)
-                if not child_transform:
+                child_transform = self._get_layout_transform(child)
+                if child_transform is None:
                     continue
                 
                 valid_children_count += 1
@@ -253,14 +316,120 @@ class UISystem(System):
 
         return width, height
 
+    # -- World-space UI picking ----------------------------------------------
+
+    _INTERACTIVE_UI_TYPES = (ButtonComponent, CheckBoxComponent, SliderComponent, TextInputComponent)
+
+    def _get_active_camera3d(self):
+        if not self.world:
+            return None
+        best = None
+        for entity in self.world.get_entities_with(Camera3D):
+            cam = entity.get_component(Camera3D)
+            if cam is not None and cam.active and entity.is_visible():
+                if best is None or cam.priority < best[0]:
+                    best = (cam.priority, cam)
+        return best[1] if best else None
+
+    def _mouse_ray_world(self, cam, mouse_pos):
+        """Unproject the mouse position to a world-space ray (origin, dir)."""
+        vw, vh = self.viewport_size
+        if vw <= 0 or vh <= 0:
+            return None
+        try:
+            from core.math3d import Vector3
+            ndc_x = (float(mouse_pos[0]) / vw) * 2.0 - 1.0
+            ndc_y = 1.0 - (float(mouse_pos[1]) / vh) * 2.0
+            view = cam.get_view_matrix()
+            proj = cam.get_projection_matrix(vw / vh)
+            inv = (proj * view).inverse()
+            near = inv.transform_point(Vector3(ndc_x, ndc_y, -1.0))
+            far = inv.transform_point(Vector3(ndc_x, ndc_y, 1.0))
+            direction = far - near
+            if direction.sqr_magnitude() < 1e-12:
+                return None
+            return near, direction.normalize()
+        except Exception:
+            return None
+
+    def _ray_hit_ui_quad(self, entity, origin, direction):
+        """Intersect a world-space UI quad; return local hit info or None."""
+        from core.math3d import Vector3
+        from core.ui_raster import build_world_ui_quad
+        quad = build_world_ui_quad(entity)
+        if quad is None:
+            return None
+        model, wu, hu = quad
+        try:
+            inv = model.inverse()
+        except Exception:
+            return None
+        o = inv.transform_point(origin)
+        d = inv.transform_direction(direction)
+        if abs(d.z) < 1e-8:
+            return None
+        t = -o.z / d.z
+        if t <= 0.0:
+            return None
+        hit = o + d * t
+        # model maps unit-quad space [-0.5, 0.5] to world; inner transform
+        # maps that to [0, wu] x [0, hu] widget pixels.
+        if -0.5 <= hit.x <= 0.5 and -0.5 <= hit.y <= 0.5:
+            lx = (hit.x + 0.5) * wu
+            ly = (hit.y + 0.5) * hu
+            world_hit = model.transform_point(Vector3(hit.x, hit.y, 0.0))
+            dist = (origin - world_hit).magnitude()
+            return (lx, ly, wu, hu, dist)
+        return None
+
+    def _pick_world_ui(self, ui_entities, mouse_pos):
+        """Return {entity: hit} for world-space UI under the mouse, plus the
+        nearest hit entity (stored under the ``"__nearest__"`` key)."""
+        candidates = [
+            e for e in ui_entities
+            if self._is_world_ui(e)
+            and any(e.get_component(t) is not None for t in self._INTERACTIVE_UI_TYPES)
+        ]
+        if not candidates:
+            return {}
+        cam = self._get_active_camera3d()
+        if cam is None:
+            return {}
+        ray = self._mouse_ray_world(cam, mouse_pos)
+        if ray is None:
+            return {}
+        origin, direction = ray
+        hits = {}
+        nearest = None
+        nearest_dist = float("inf")
+        for e in candidates:
+            hit = self._ray_hit_ui_quad(e, origin, direction)
+            if hit is None:
+                continue
+            hits[e] = hit
+            if hit[4] < nearest_dist:
+                nearest_dist = hit[4]
+                nearest = e
+        if nearest is not None:
+            hits["__nearest__"] = nearest
+        return hits
+
+    # -- Widget handlers ------------------------------------------------------
+
     def _get_rect(self, transform, width, height):
+        if transform is None:
+            return None
         w = width * transform.scale_x
         h = height * transform.scale_y
         return pygame.Rect(transform.x, transform.y, w, h)
 
-    def _handle_button(self, entity, btn, transform, mouse_pos, mouse_pressed, handled_click):
+    def _handle_button(self, entity, btn, transform, mouse_pos, mouse_pressed, handled_click,
+                       hovered_override=None):
         rect = self._get_rect(transform, btn.width, btn.height)
-        hovered = rect.collidepoint(mouse_pos)
+        if hovered_override is not None:
+            hovered = hovered_override
+        else:
+            hovered = rect is not None and rect.collidepoint(mouse_pos)
         
         if handled_click:
             btn.is_hovered = False
@@ -283,9 +452,13 @@ class UISystem(System):
             btn.is_pressed = False
             return False
 
-    def _handle_checkbox(self, entity, chk, transform, mouse_pos, mouse_pressed, handled_click):
+    def _handle_checkbox(self, entity, chk, transform, mouse_pos, mouse_pressed, handled_click,
+                         hovered_override=None):
         rect = self._get_rect(transform, chk.size, chk.size)
-        hovered = rect.collidepoint(mouse_pos)
+        if hovered_override is not None:
+            hovered = hovered_override
+        else:
+            hovered = rect is not None and rect.collidepoint(mouse_pos)
         
         if handled_click: return False
         
@@ -295,35 +468,58 @@ class UISystem(System):
             return True
         return False
 
-    def _handle_slider(self, entity, slider, transform, mouse_pos, mouse_pressed, handled_click):
+    def _handle_slider(self, entity, slider, transform, mouse_pos, mouse_pressed, handled_click,
+                       hovered_override=None, hit_local=None):
         rect = self._get_rect(transform, slider.width, slider.height)
-        hovered = rect.collidepoint(mouse_pos)
-        
+        if hovered_override is not None:
+            hovered = hovered_override
+        else:
+            hovered = rect is not None and rect.collidepoint(mouse_pos)
+
         if self.dragging_entity == entity:
             return True # Already handling
-            
+
         if handled_click: return False
-        
+
         if hovered and mouse_pressed and not self.last_mouse_pressed:
             self.dragging_entity = entity
             slider.is_dragging = True
-            self._update_slider_value(slider, transform, mouse_pos)
+            if hit_local is not None:
+                self._update_slider_value_world(slider, hit_local)
+            else:
+                self._update_slider_value(slider, transform, mouse_pos)
             return True
         return False
 
     def _update_slider_value(self, slider, transform, mouse_pos):
         rect = self._get_rect(transform, slider.width, slider.height)
+        if rect is None or rect.width <= 0:
+            return
         rel_x = mouse_pos[0] - rect.x
         pct = max(0.0, min(1.0, rel_x / rect.width))
+        self._set_slider_pct(slider, pct)
+
+    def _update_slider_value_world(self, slider, hit):
+        # hit = (lx, ly, wu, hu, dist); lx spans [0, wu]
+        _lx, _ly, wu, _hu, _dist = hit
+        if wu <= 0:
+            return
+        self._set_slider_pct(slider, max(0.0, min(1.0, _lx / wu)))
+
+    def _set_slider_pct(self, slider, pct):
         val_range = slider.max_value - slider.min_value
         new_val = slider.min_value + (val_range * pct)
         if new_val != slider.value:
             slider.value = new_val
             self._trigger_event(self.dragging_entity, "on_value_changed", slider.value)
 
-    def _handle_text_input(self, entity, txt_input, transform, mouse_pos, mouse_pressed, events, handled_click, dt: float):
+    def _handle_text_input(self, entity, txt_input, transform, mouse_pos, mouse_pressed, events, handled_click, dt: float,
+                           hovered_override=None):
         rect = self._get_rect(transform, txt_input.width, txt_input.height)
-        hovered = rect.collidepoint(mouse_pos)
+        if hovered_override is not None:
+            hovered = hovered_override
+        else:
+            hovered = rect is not None and rect.collidepoint(mouse_pos)
         
         # Focus handling
         if mouse_pressed and not self.last_mouse_pressed:

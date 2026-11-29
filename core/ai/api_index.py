@@ -85,7 +85,7 @@ _API_TOPICS = {
         "- `ParticleEmitter3D(emitting=True, one_shot=False, local_space=False, max_particles=512, emission_rate=0, burst_count=0, lifetime_min/max=..., speed_min/max=..., direction=Vector3(0,1,0), spread_degrees=25, emission_radius=0, gravity=Vector3(0,-9.81,0), damping=0, start_size_min/max, end_size_min/max, start_color/end_color=(r,g,b,a), blend_additive=True, texture_path=None, emitter_lifetime=-1)` -> `.start()`, `.stop()`, `.trigger_burst(count=1)`\n"
         "- `DirectionalLight3D(color, intensity=1.0, ambient_intensity=0.25, cast_shadows=True, shadow_distance=18, shadow_bias=0.0025, active=True)`; `PointLight3D(color, intensity, range, active)`; `SpotLight3D(color, intensity, range, inner_angle, outer_angle, active)`\n"
         "- `Render3DSystem` renders MeshRenderer + SkinnedMeshRenderer + ParticleEmitter3D each frame; `Animation3DSystem` advances Animator3D clips; `Particle3DSystem` simulates ParticleEmitter3D. 2D HUD components still composite on top.\n"
-        "- `core.factories` helpers for spawning objects: `factories.create_empty(world, name, dimension='3d'|'2d')`, `create_primitive_3d(world, 'cube'|'sphere'|'capsule'|'plane')`, `create_camera_3d(world)`, `create_light_3d(world, 'directional'|'point'|'spot')`, `create_particle_emitter_3d(world)`, `create_skinned_mesh(world, 'model.glb')`, `create_physics_primitive_3d(world, 'cube'|'sphere'|'capsule'|'plane', body_type='dynamic'|'static')`, `create_sprite(world)` (2D), `create_sprite_physics_2d(world, 'box'|'circle')`, `create_ui_element(world, 'panel'|'button'|'text'|'checkbox')` (2D). Scenes carry `scene.dimension` ('2d'/'3d'); `SceneSerializer` persists it in .scn files."
+        "- `core.factories` helpers for spawning objects: `factories.create_empty(world, name, dimension='3d'|'2d')`, `create_primitive_3d(world, 'cube'|'sphere'|'capsule'|'plane')`, `create_camera_3d(world)`, `create_light_3d(world, 'directional'|'point'|'spot')`, `create_particle_emitter_3d(world)`, `create_skinned_mesh(world, 'model.glb')`, `create_physics_primitive_3d(world, 'cube'|'sphere'|'capsule'|'plane', body_type='dynamic'|'static')`, `create_sprite(world)` (2D), `create_sprite_physics_2d(world, 'box'|'circle')`, `create_ui_element(world, 'panel'|'button'|'text'|'checkbox', dimension='2d'|'3d', ui_mode='screen'|'world')`. Scenes carry `scene.dimension` ('2d'/'3d'); `SceneSerializer` persists it in .scn files."
     ),
     "rendering": (
         "## Rendering, Camera, Animation & Particles\n"
@@ -103,7 +103,8 @@ _API_TOPICS = {
     ),
     "ui": (
         "## UI Components\n"
-        "From `core.components.ui`: `TextRenderer`, `ButtonComponent`, `TextInputComponent`, `SliderComponent`, `ProgressBarComponent`, `CheckBoxComponent`, `ImageRenderer`, `HBoxContainerComponent`, `VBoxContainerComponent`, `GridBoxContainerComponent`.\n"
+        "From `core.components.ui`: `TextRenderer`, `ButtonComponent`, `TextInputComponent`, `SliderComponent`, `ProgressBarComponent`, `CheckBoxComponent`, `ImageRenderer`, `HBoxContainerComponent`, `VBoxContainerComponent`, `GridBoxContainerComponent`, `UICanvasComponent(mode='screen'|'world', pixels_per_unit=100, sort_order=0)`.\n"
+        "`UICanvasComponent` controls rendering/picking for the entity and its descendants: `screen` = HUD overlay (2D `Transform` or screen-mode `Transform3D`, x/y in pixels); `world` = unlit textured quad in the 3D world at the entity's `Transform3D` (requires `Transform3D`, ray-picked for input). In 3D scenes, screen-mode UI needs `Transform3D` with x/y as pixel coords.\n"
         "UISystem invokes callbacks directly on the entity's `ScriptComponent` instance:\n"
         "- `ButtonComponent` -> `on_click(self)`\n"
         "- `CheckBoxComponent` -> `on_toggle(self, checked)`\n"
@@ -112,7 +113,7 @@ _API_TOPICS = {
     ),
     "steering": (
         "## Steering AI Components\n"
-        "From `core.components`: `SteeringAgentComponent(max_speed=150, max_force=300, mass=1, drag=0)`, `SeekBehavior(target_x, target_y, weight=1)`, `FleeBehavior(target_x, target_y, weight=1, panic_distance=200)`, `ArriveBehavior(target_x, target_y, weight=1, slow_radius=100)`, `WanderBehavior(weight=1, circle_distance=60, circle_radius=30, angle_change=30)`, `SeparationBehavior`, `CohesionBehavior`, `AlignmentBehavior`."
+        "From `core.components`: `SteeringAgentComponent(max_speed=150, max_force=300, mass=1, drag=0)`, `SeekBehavior(target_x, target_y, weight=1, target_z=0)`, `FleeBehavior(target_x, target_y, weight=1, panic_distance=200, target_z=0)`, `ArriveBehavior(target_x, target_y, weight=1, slow_radius=100, target_z=0)`, `WanderBehavior(weight=1, circle_distance=60, circle_radius=30, angle_change=30)`, `SeparationBehavior`, `CohesionBehavior`, `AlignmentBehavior`. Works with `Transform` (2D, XY plane) and `Transform3D` (full 3D); set `target_z` for 3D targets."
     ),
     "tilemap": (
         "## Tilemap\n"

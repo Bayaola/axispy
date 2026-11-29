@@ -333,6 +333,37 @@ void main() {
 }
 """
 
+_UI_VERT_SHADER = """
+#version 330
+in vec3 in_pos;
+in vec2 in_uv;
+
+uniform mat4 u_model;
+uniform mat4 u_view;
+uniform mat4 u_proj;
+uniform vec4 u_color;
+
+out vec2 v_uv;
+out vec4 v_color;
+
+void main() {
+    v_uv = in_uv;
+    v_color = u_color;
+    gl_Position = u_proj * u_view * u_model * vec4(in_pos, 1.0);
+}
+"""
+
+_UI_FRAG_SHADER = """
+#version 330
+in vec2 v_uv;
+in vec4 v_color;
+uniform sampler2D u_tex;
+out vec4 fragColor;
+void main() {
+    fragColor = texture(u_tex, v_uv) * v_color;
+}
+"""
+
 
 def _build_cube_vertices() -> np.ndarray:
     """Return float32 interleaved (pos3, normal3, uv2) vertices for a unit cube."""
@@ -600,6 +631,10 @@ class Renderer3D:
             vertex_shader=_PARTICLE_VERT_SHADER,
             fragment_shader=_PARTICLE_FRAG_SHADER,
         )
+        self.ui_program = self.ctx.program(
+            vertex_shader=_UI_VERT_SHADER,
+            fragment_shader=_UI_FRAG_SHADER,
+        )
 
         # Fullscreen quad for 2D UI overlay compositing
         quad_data = np.array(
@@ -618,6 +653,28 @@ class Renderer3D:
             self.quad_program,
             [(self._quad_vbo, "2f 2f", "in_pos", "in_uv")],
         )
+
+        # Unit quad in the XY plane for world-space UI widgets
+        ui_quad_data = np.array(
+            [
+                -0.5, -0.5, 0.0, 0.0, 0.0,
+                 0.5, -0.5, 0.0, 1.0, 0.0,
+                 0.5,  0.5, 0.0, 1.0, 1.0,
+                -0.5, -0.5, 0.0, 0.0, 0.0,
+                 0.5,  0.5, 0.0, 1.0, 1.0,
+                -0.5,  0.5, 0.0, 0.0, 1.0,
+            ],
+            dtype=np.float32,
+        )
+        self._ui_quad_vbo = self.ctx.buffer(ui_quad_data.tobytes())
+        self._ui_quad_vao = self.ctx.vertex_array(
+            self.ui_program,
+            [(self._ui_quad_vbo, "3f 2f", "in_pos", "in_uv")],
+        )
+
+        # Dynamic textures for per-frame UI raster uploads (key -> texture)
+        self._dynamic_textures: OrderedDict[tuple, object] = OrderedDict()
+        self._dynamic_texture_max = 256
 
         self._mesh_vbos: dict[str, object] = {}
         self._mesh_pos_vbos: dict[str, object] = {}
@@ -1285,6 +1342,77 @@ class Renderer3D:
         self.ctx.disable(moderngl.CULL_FACE)
         self._line_vao.render(moderngl.LINES, vertices=len(arr))
 
+    def get_texture_dynamic(self, surface: pygame.Surface, cache_key) -> object:
+        """Return a texture for *surface* that is re-uploaded every call.
+
+        Unlike ``get_texture`` (which caches permanently by surface id), this
+        is for surfaces whose pixels change per-frame, e.g. rasterized UI.
+        *cache_key* should be a stable per-widget identifier (e.g. entity).
+        """
+        w, h = surface.get_size()
+        key = (cache_key, w, h)
+        cached = self._dynamic_textures.get(key)
+        raw = pygame.image.tobytes(surface, "RGBA", True)
+        if cached is not None:
+            tex, cw, ch = cached
+            if (cw, ch) == (w, h):
+                tex.write(raw)
+                self._dynamic_textures.move_to_end(key)
+                return tex
+            try:
+                tex.release()
+            except Exception:
+                pass
+            del self._dynamic_textures[key]
+        tex = self.ctx.texture((w, h), 4, raw)
+        tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        self._dynamic_textures[key] = (tex, w, h)
+        self._dynamic_textures.move_to_end(key)
+        while len(self._dynamic_textures) > self._dynamic_texture_max:
+            old_key, (old_tex, _, _) = self._dynamic_textures.popitem(last=False)
+            try:
+                old_tex.release()
+            except Exception:
+                pass
+        return tex
+
+    def draw_ui_quad(
+        self,
+        model: Matrix4,
+        view: Matrix4,
+        proj: Matrix4,
+        texture_surface: pygame.Surface,
+        cache_key=None,
+        color: tuple[int, int, int, int] = (255, 255, 255, 255),
+    ) -> None:
+        """Draw an unlit, alpha-blended textured quad for world-space UI."""
+        if texture_surface is None:
+            return
+        w, h = texture_surface.get_size()
+        if w <= 0 or h <= 0:
+            return
+        tex = self.get_texture_dynamic(texture_surface, cache_key if cache_key is not None else id(texture_surface))
+        tex.use(location=0)
+
+        prog = self.ui_program
+        prog["u_model"].write(model.to_gl_bytes())
+        prog["u_view"].write(view.to_gl_bytes())
+        prog["u_proj"].write(proj.to_gl_bytes())
+        prog["u_tex"].value = 0
+        prog["u_color"].value = (
+            color[0] / 255.0,
+            color[1] / 255.0,
+            color[2] / 255.0,
+            (color[3] / 255.0) if len(color) >= 4 else 1.0,
+        )
+
+        self.ctx.enable(moderngl.DEPTH_TEST)
+        self.ctx.disable(moderngl.CULL_FACE)
+        self.ctx.enable(moderngl.BLEND)
+        self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
+        self._ui_quad_vao.render(moderngl.TRIANGLES)
+        self.ctx.disable(moderngl.BLEND)
+
     def draw_overlay_surface(self, surface: pygame.Surface | None) -> None:
         """Composite an RGBA pygame.Surface (e.g. 2D UI) over the current framebuffer."""
         if surface is None:
@@ -1316,9 +1444,16 @@ class Renderer3D:
 
     def release(self) -> None:
         self._release_fbo()
+        for tex, _, _ in self._dynamic_textures.values():
+            try:
+                tex.release()
+            except Exception:
+                pass
+        self._dynamic_textures.clear()
         for obj in (
             self._shadow_fbo, self._shadow_depth, self._line_vao, self._line_vbo,
             self._particle_vao, self._particle_vbo, self._particle_texture,
+            self._ui_quad_vao, self._ui_quad_vbo,
         ):
             if obj is not None:
                 try:

@@ -16,6 +16,7 @@ from core.systems.physics3d_system import Physics3DSystem
 from core.systems.script_system import ScriptSystem
 from core.systems.audio_system import AudioSystem
 from core.systems.network_system import NetworkSystem
+from core.systems.ui_render_system import UIRenderSystem
 from core.systems.ui_system import UISystem
 from core.systems.steering_system import SteeringSystem
 from core.systems.timer_system import TimerSystem
@@ -100,6 +101,7 @@ class RuntimePlayer:
         self.event_dispatch_system = None
         self.render_system = None
         self.render3d_system = None
+        self.ui_render_system = None
         self.lighting_system = None
 
         # Scene state
@@ -370,6 +372,8 @@ class RuntimePlayer:
         else:
             self.render_surface = pygame.Surface((self.design_width, self.design_height)) if self.use_virtual_surface else self.screen
         self.render_system = RenderSystem(self.render_surface)
+        self.ui_render_system = UIRenderSystem(self.render_system)
+        self.ui_system.viewport_size = self.render_surface.get_size()
         self.render_system.design_size = (self.design_width, self.design_height)
         self.render_system.set_gpu_renderer(self.gpu_renderer)
         if self.web_mode:
@@ -399,6 +403,7 @@ class RuntimePlayer:
         target_scene.world.add_system(self.render3d_system)
         target_scene.world.add_system(self.render_system)
         target_scene.world.add_system(self.lighting_system)
+        target_scene.world.add_system(self.ui_render_system)
 
     # ------------------------------------------------------------------
     # Scene management
@@ -598,6 +603,7 @@ class RuntimePlayer:
         self.render_surface = pygame.Surface((max(1, rw), max(1, rh)), pygame.SRCALPHA)
         self.render_system.surface = self.render_surface
         self.lighting_system.surface = self.render_surface
+        self.ui_system.viewport_size = self.render_surface.get_size()
 
     def _can_render_direct_gpu(self) -> bool:
         if self.gpu_renderer is None or self.render_system is None or self.scene is None:
@@ -1118,10 +1124,12 @@ class RuntimePlayer:
                         self.render_surface = pygame.Surface((max(1, event.w), max(1, event.h)), pygame.SRCALPHA)
                         self.render_system.surface = self.render_surface
                         self.lighting_system.surface = self.render_surface
+                        self.ui_system.viewport_size = self.render_surface.get_size()
                     elif self.gpu_renderer is None:
                         self.screen = pygame.display.set_mode((event.w, event.h), self.flags)
                         if not self.use_virtual_surface:
                             self.render_system.surface = self.screen
+                            self.ui_system.viewport_size = (max(1, event.w), max(1, event.h))
                     else:
                         self._resize_gpu_render_surface()
                     self.update_presentation_rect()
