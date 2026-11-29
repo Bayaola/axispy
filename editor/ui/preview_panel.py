@@ -82,27 +82,53 @@ class PreviewPanel(QWidget):
         self.header_label.setText("Preview")
 
 class ImagePreview(QWidget):
+    _ZOOM_MIN = 0.1
+    _ZOOM_MAX = 20.0
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.layout = QVBoxLayout(self)
         self.layout.setContentsMargins(0, 0, 0, 0)
-        
+
         self.image_label = QLabel()
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         # Use Ignored policy to prevent the image from forcing the widget size
         self.image_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.layout.addWidget(self.image_label, 1) # Give it all available space
-        
+
+        controls = QHBoxLayout()
+        self.zoom_out_btn = QPushButton("-")
+        self.zoom_out_btn.setFixedWidth(28)
+        self.zoom_out_btn.clicked.connect(lambda: self.set_zoom(self.zoom / 1.25))
+        controls.addWidget(self.zoom_out_btn)
+
+        self.zoom_label = QLabel("Fit")
+        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.zoom_label.setMinimumWidth(48)
+        controls.addWidget(self.zoom_label)
+
+        self.zoom_in_btn = QPushButton("+")
+        self.zoom_in_btn.setFixedWidth(28)
+        self.zoom_in_btn.clicked.connect(lambda: self.set_zoom(self.zoom * 1.25))
+        controls.addWidget(self.zoom_in_btn)
+
+        self.reset_btn = QPushButton("Reset")
+        self.reset_btn.clicked.connect(self.reset_zoom)
+        controls.addWidget(self.reset_btn)
+        controls.addStretch(1)
+        self.layout.addLayout(controls)
+
         self.info_label = QLabel()
         self.info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.layout.addWidget(self.info_label, 0) # No stretch
-        
+
         self.original_pixmap = None
+        self.zoom = 1.0  # 1.0 = fit to widget
 
     def load(self, path):
         self.original_pixmap = QPixmap(path)
         if not self.original_pixmap.isNull():
-            self.update_preview()
+            self.reset_zoom()
             self.info_label.setText(f"{self.original_pixmap.width()}x{self.original_pixmap.height()}")
         else:
             self.image_label.setText("Failed to load image")
@@ -113,12 +139,37 @@ class ImagePreview(QWidget):
         self.update_preview()
         super().resizeEvent(event)
 
+    def wheelEvent(self, event):
+        if event.angleDelta().y() > 0:
+            self.set_zoom(self.zoom * 1.15)
+        elif event.angleDelta().y() < 0:
+            self.set_zoom(self.zoom / 1.15)
+        else:
+            super().wheelEvent(event)
+            return
+        event.accept()
+
+    def set_zoom(self, value):
+        self.zoom = max(self._ZOOM_MIN, min(self._ZOOM_MAX, value))
+        self.zoom_label.setText("Fit" if self.zoom == 1.0 else f"{self.zoom * 100:.0f}%")
+        self.update_preview()
+
+    def reset_zoom(self):
+        self.set_zoom(1.0)
+
     def update_preview(self):
         if self.original_pixmap and not self.original_pixmap.isNull():
-            # Scale to available size
             size = self.image_label.size()
             if size.width() > 1 and size.height() > 1:
-                scaled = self.original_pixmap.scaled(size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                ow, oh = self.original_pixmap.width(), self.original_pixmap.height()
+                fit = min(size.width() / ow, size.height() / oh)
+                target_w = max(1, int(ow * fit * self.zoom))
+                target_h = max(1, int(oh * fit * self.zoom))
+                scaled = self.original_pixmap.scaled(
+                    QSize(target_w, target_h),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation
+                )
                 self.image_label.setPixmap(scaled)
 
     def cleanup(self):
@@ -179,6 +230,9 @@ class SoundPreview(QWidget):
         self.stop()
 
 class AnimationClipPreview(QWidget):
+    _ZOOM_MIN = 0.1
+    _ZOOM_MAX = 20.0
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.layout = QVBoxLayout(self)
@@ -197,7 +251,30 @@ class AnimationClipPreview(QWidget):
         controls.addWidget(self.play_btn)
         controls.addWidget(self.pause_btn)
         controls.addWidget(self.stop_btn)
+        controls.addStretch(1)
         self.layout.addLayout(controls)
+
+        zoom_controls = QHBoxLayout()
+        self.zoom_out_btn = QPushButton("-")
+        self.zoom_out_btn.setFixedWidth(28)
+        self.zoom_out_btn.clicked.connect(lambda: self.set_zoom(self.zoom / 1.25))
+        zoom_controls.addWidget(self.zoom_out_btn)
+
+        self.zoom_label = QLabel("Fit")
+        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.zoom_label.setMinimumWidth(48)
+        zoom_controls.addWidget(self.zoom_label)
+
+        self.zoom_in_btn = QPushButton("+")
+        self.zoom_in_btn.setFixedWidth(28)
+        self.zoom_in_btn.clicked.connect(lambda: self.set_zoom(self.zoom * 1.25))
+        zoom_controls.addWidget(self.zoom_in_btn)
+
+        self.reset_btn = QPushButton("Reset")
+        self.reset_btn.clicked.connect(self.reset_zoom)
+        zoom_controls.addWidget(self.reset_btn)
+        zoom_controls.addStretch(1)
+        self.layout.addLayout(zoom_controls)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.advance_frame)
@@ -206,12 +283,14 @@ class AnimationClipPreview(QWidget):
         self.loop = True
         self.fps = 12.0
         self.anim_path = ""
+        self.zoom = 1.0
 
     def load(self, path):
         self.stop()
         self.frames = []
         self.index = 0
         self.anim_path = path
+        self.reset_zoom()
         self.preview_label.setText("No Preview")
         try:
             with open(path, "r") as f:
@@ -293,12 +372,34 @@ class AnimationClipPreview(QWidget):
         if self.index >= len(self.frames):
             self.index = 0
         frame = self.frames[self.index]
-        scaled = frame.scaled(
-            self.preview_label.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation
-        )
-        self.preview_label.setPixmap(scaled)
+        size = self.preview_label.size()
+        if size.width() > 1 and size.height() > 1:
+            fw, fh = frame.width(), frame.height()
+            fit = min(size.width() / fw, size.height() / fh)
+            scaled = frame.scaled(
+                QSize(max(1, int(fw * fit * self.zoom)), max(1, int(fh * fit * self.zoom))),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation
+            )
+            self.preview_label.setPixmap(scaled)
+
+    def wheelEvent(self, event):
+        if event.angleDelta().y() > 0:
+            self.set_zoom(self.zoom * 1.15)
+        elif event.angleDelta().y() < 0:
+            self.set_zoom(self.zoom / 1.15)
+        else:
+            super().wheelEvent(event)
+            return
+        event.accept()
+
+    def set_zoom(self, value):
+        self.zoom = max(self._ZOOM_MIN, min(self._ZOOM_MAX, value))
+        self.zoom_label.setText("Fit" if self.zoom == 1.0 else f"{self.zoom * 100:.0f}%")
+        self.show_frame()
+
+    def reset_zoom(self):
+        self.set_zoom(1.0)
 
     def advance_frame(self):
         if not self.frames:
@@ -336,6 +437,8 @@ class Model3DPreview(QWidget):
     """Renders a .glb/.gltf/.obj model through Render3DSystem into a QLabel."""
 
     _PREVIEW_SIZE = (320, 220)
+    _ZOOM_MIN = 0.25
+    _ZOOM_MAX = 4.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -356,6 +459,28 @@ class Model3DPreview(QWidget):
         controls.addStretch(1)
         self.layout.addLayout(controls)
 
+        zoom_controls = QHBoxLayout()
+        self.zoom_out_btn = QPushButton("-")
+        self.zoom_out_btn.setFixedWidth(28)
+        self.zoom_out_btn.clicked.connect(lambda: self.set_zoom(self.zoom / 1.25))
+        zoom_controls.addWidget(self.zoom_out_btn)
+
+        self.zoom_label = QLabel("1.0x")
+        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.zoom_label.setMinimumWidth(48)
+        zoom_controls.addWidget(self.zoom_label)
+
+        self.zoom_in_btn = QPushButton("+")
+        self.zoom_in_btn.setFixedWidth(28)
+        self.zoom_in_btn.clicked.connect(lambda: self.set_zoom(self.zoom * 1.25))
+        zoom_controls.addWidget(self.zoom_in_btn)
+
+        self.reset_btn = QPushButton("Reset")
+        self.reset_btn.clicked.connect(self.reset_zoom)
+        zoom_controls.addWidget(self.reset_btn)
+        zoom_controls.addStretch(1)
+        self.layout.addLayout(zoom_controls)
+
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
 
@@ -366,6 +491,9 @@ class Model3DPreview(QWidget):
         self._surface = None
         self._angle = 0.0
         self._vec3 = None
+        self._cam_tr = None
+        self._cam_base_z = 4.0
+        self.zoom = 1.0
 
     def load(self, path):
         self.cleanup()
@@ -403,8 +531,9 @@ class Model3DPreview(QWidget):
         entities = []
 
         cam_ent = world.create_entity("PreviewCamera")
-        cam_tr = cam_ent.add_component(Transform3D(x=0.0, y=0.8, z=4.0))
+        cam_tr = cam_ent.add_component(Transform3D(x=0.0, y=0.8, z=self._cam_base_z))
         cam_tr.look_at(Vector3(0.0, 0.0, 0.0))
+        self._cam_tr = cam_tr
         cam_ent.add_component(Camera3D(clear_color=(24, 28, 38, 255), fov=45.0))
         entities.append(cam_ent)
 
@@ -432,6 +561,32 @@ class Model3DPreview(QWidget):
 
     def _on_rotate_toggled(self, checked):
         self.rotate_chk.setText("Resume Rotation" if checked else "Pause Rotation")
+
+    def wheelEvent(self, event):
+        if event.angleDelta().y() > 0:
+            self.set_zoom(self.zoom * 1.15)
+        elif event.angleDelta().y() < 0:
+            self.set_zoom(self.zoom / 1.15)
+        else:
+            super().wheelEvent(event)
+            return
+        event.accept()
+
+    def set_zoom(self, value):
+        self.zoom = max(self._ZOOM_MIN, min(self._ZOOM_MAX, value))
+        self.zoom_label.setText(f"{self.zoom:.2f}x")
+        self._apply_zoom()
+        self._render_frame()
+
+    def reset_zoom(self):
+        self.set_zoom(1.0)
+
+    def _apply_zoom(self):
+        if self._cam_tr is None or self._vec3 is None:
+            return
+        dist = self._cam_base_z / self.zoom
+        self._cam_tr.position = self._vec3(0.0, 0.8, dist)
+        self._cam_tr.look_at(self._vec3(0.0, 0.0, 0.0))
 
     def _tick(self):
         dt = 0.05
@@ -476,6 +631,10 @@ class Model3DPreview(QWidget):
         self._surface = None
         self._angle = 0.0
         self._vec3 = None
+        self._cam_tr = None
+        self.zoom = 1.0
+        if hasattr(self, "zoom_label"):
+            self.zoom_label.setText("1.0x")
 
     def resizeEvent(self, event):
         self._render_frame()
