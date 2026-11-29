@@ -603,17 +603,12 @@ class AssetManagerDock(QDockWidget):
             return
         if file_path.endswith(".scn"):
             self.load_scene(file_path)
-        elif file_path.endswith(".pfb"):
-            self.instantiate_prefab(file_path)
         elif file_path.endswith(".py"):
             if self.main_window:
                 self.main_window.open_script(file_path)
         elif file_path.endswith(".anim"):
             if self.main_window:
                 self.main_window.open_animation_clip(file_path)
-        elif file_path.endswith((".glb", ".gltf", ".obj")):
-            if self.main_window and hasattr(self.main_window, "instantiate_model"):
-                self.main_window.instantiate_model(file_path)
         elif file_path.endswith(".actrl"):
             if self.main_window:
                 self.main_window.open_animation_controller_editor(file_path)

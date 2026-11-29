@@ -432,7 +432,7 @@ class InspectorDock(QDockWidget):
         while self.layout.count():
             item = self.layout.takeAt(0)
             if item.widget():
-                item.widget().setParent(None)
+                item.widget().deleteLater()
 
         if not self.current_entities:
             self.layout.addWidget(QLabel("No entity selected"))
@@ -821,7 +821,6 @@ class InspectorDock(QDockWidget):
         collapse_btn.blockSignals(True)
         collapse_btn.setChecked(expanded)
         collapse_btn.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
-        content_widget.setVisible(expanded)
         collapse_btn.blockSignals(False)
         header_layout.addWidget(collapse_btn)
 
@@ -867,6 +866,7 @@ class InspectorDock(QDockWidget):
         header_layout.addWidget(remove_btn)
         self.layout.addWidget(header)
         self.layout.addWidget(content_widget)
+        content_widget.setVisible(expanded)
 
         def on_collapse_toggled(is_expanded):
             self._component_section_expanded[name] = is_expanded
@@ -2600,6 +2600,8 @@ class {class_name}:
             components = [components]
         editor = ComponentEditor(components, comp_type, owner_widget=self)
         group = editor.build(fields)
+        if hasattr(self, 'update_callbacks'):
+            self.update_callbacks.append(editor.refresh)
         self._add_component_section(title, comp_type, len(components), group)
         return editor
 
@@ -2949,8 +2951,8 @@ class {class_name}:
         points_list_layout = QVBoxLayout(points_container)
         points_list_layout.setContentsMargins(14, 0, 0, 0)
         points_list_layout.setSpacing(4)
-        points_container.setVisible(True)
         points_section_layout.addWidget(points_container)
+        points_container.setVisible(True)
 
         def on_toggle_points(expanded):
             points_container.setVisible(expanded)
@@ -3470,6 +3472,7 @@ class {class_name}:
         editor.form.addRow("Status", status_label)
         editor.form.addRow("Elapsed", elapsed_label)
         self.update_callbacks.append(update_status)
+        self.update_callbacks.append(editor.refresh)
 
         self._add_component_section("TimerComponent", TimerComponent, len(timers), group)
 
@@ -3783,8 +3786,8 @@ class {class_name}:
             points_list_layout = QVBoxLayout(points_container)
             points_list_layout.setContentsMargins(14, 0, 0, 0)
             points_list_layout.setSpacing(4)
-            points_container.setVisible(True)
             points_section_layout.addWidget(points_container)
+            points_container.setVisible(True)
 
             def on_toggle_points(expanded):
                 points_container.setVisible(expanded)

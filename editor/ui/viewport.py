@@ -1,5 +1,6 @@
 import pygame
 import math
+import numpy as np
 from types import SimpleNamespace
 from PyQt6.QtWidgets import QWidget, QPushButton, QVBoxLayout, QHBoxLayout, QLabel
 from PyQt6.QtGui import QImage, QPainter
@@ -22,7 +23,7 @@ from core.systems.lighting_system import LightingSystem
 from core.serializer import SceneSerializer
 from core.components import (
     Transform, Transform3D, CameraComponent, Camera3D, MeshRenderer,
-    DirectionalLight3D, PointLight3D, SpotLight3D,
+    DirectionalLight3D, PointLight3D, SpotLight3D, SkinnedMeshRenderer,
     SpriteRenderer, BoxCollider2D, CircleCollider2D, PolygonCollider2D, TilemapComponent,
 )
 from core.components.light import PointLight2D, SpotLight2D, LightOccluder2D
@@ -209,6 +210,7 @@ class PygameViewport(QWidget):
         self._orbit_target = Vector3(0.0, 0.0, 0.0)
         self._fly_keys: set[int] = set()
         self._right_mouse_held: bool = False
+        self._pick_tri_cache: dict = {}
         self._sync_editor_camera_3d()
         self.render3d_system.show_editor_grid = True
 
@@ -322,6 +324,83 @@ class PygameViewport(QWidget):
         )
         return view, proj, eye, w, h
 
+    def _get_pick_triangles(self, mesh, skin=None) -> np.ndarray | None:
+        """Return cached local-space pick triangles (T,3,3) for a mesh component."""
+        if skin is not None:
+            key = ("skin", skin.mesh_path or "", skin.mesh_name or "")
+        else:
+            key = ("mesh", mesh.primitive or "cube", mesh.mesh_path or "")
+        if key in self._pick_tri_cache:
+            return self._pick_tri_cache[key]
+        tris = None
+        try:
+            if skin is not None:
+                gmesh = skin.get_mesh()
+                if gmesh is not None and gmesh.vertices is not None and gmesh.vertex_count >= 3:
+                    verts = np.asarray(gmesh.vertices, dtype=np.float64)
+                    tris = verts[:, 0:3].reshape(-1, 3, 3)
+                    if tris.shape[0] == 0:
+                        tris = None
+            else:
+                from core.gpu_3d_renderer import get_mesh_pick_triangles
+                tris = get_mesh_pick_triangles(
+                    primitive=mesh.primitive, mesh_path=mesh.mesh_path
+                )
+        except Exception:
+            tris = None
+        self._pick_tri_cache[key] = tris
+        return tris
+
+    def _ray_triangle_hit(
+        self,
+        ray,
+        world_matrix: Matrix4,
+        tris: np.ndarray,
+        double_sided: bool,
+    ) -> float | None:
+        """Intersect a world-space ray with local-space triangles; return world-space distance or None."""
+        try:
+            inv_m = world_matrix.inverse()
+        except Exception:
+            return None
+        local_origin = inv_m.transform_point(ray.origin)
+        local_dir = inv_m.transform_direction(ray.direction)
+        o = np.array([local_origin.x, local_origin.y, local_origin.z], dtype=np.float64)
+        d = np.array([local_dir.x, local_dir.y, local_dir.z], dtype=np.float64)
+        if not np.all(np.isfinite(d)) or float(d @ d) < 1e-12:
+            return None
+
+        a = tris[:, 0, :]
+        e1 = tris[:, 1, :] - a
+        e2 = tris[:, 2, :] - a
+        # pvec = d x e2 ; det = e1 . pvec
+        pvec = np.cross(np.broadcast_to(d, e2.shape), e2)
+        det = np.einsum("ij,ij->i", e1, pvec)
+        if double_sided:
+            valid = np.abs(det) > 1e-9
+        else:
+            valid = det > 1e-9
+        if not valid.any():
+            return None
+        idx = np.nonzero(valid)[0]
+        det_v = det[idx]
+        inv_det = 1.0 / det_v
+        tvec = o - a[idx]
+        u = np.einsum("ij,ij->i", tvec, pvec[idx]) * inv_det
+        qvec = np.cross(tvec, e1[idx])
+        v = (d @ qvec.T) * inv_det
+        t = np.einsum("ij,ij->i", e2[idx], qvec) * inv_det
+        hit = (u >= 0.0) & (v >= 0.0) & (u + v <= 1.0) & (t > 1e-6)
+        if not hit.any():
+            return None
+        t_hit = float(np.min(t[hit]))
+        local_pt = o + d * t_hit
+        world_pt = world_matrix.transform_point(
+            Vector3(float(local_pt[0]), float(local_pt[1]), float(local_pt[2]))
+        )
+        rel = world_pt - ray.origin
+        return float(rel.dot(ray.direction))
+
     def _pick_entity_3d(self, mouse_pos: tuple[float, float]):
         if not self.scene or not self.scene.world:
             return None
@@ -336,20 +415,33 @@ class PygameViewport(QWidget):
             if tr is None:
                 continue
             mesh = entity.get_component(MeshRenderer)
+            skin = entity.get_component(SkinnedMeshRenderer) if mesh is None else None
             if mesh is not None:
                 if not mesh.visible:
                     continue
-                half = Vector3(0.5, 0.05, 0.5) if mesh.primitive == "plane" else Vector3(0.5, 0.5, 0.5)
+                tris = self._get_pick_triangles(mesh)
+                double_sided = mesh.double_sided
+            elif skin is not None:
+                if not skin.visible or not skin.mesh_path:
+                    continue
+                tris = self._get_pick_triangles(None, skin)
+                double_sided = skin.double_sided
             elif (
                 entity.get_component(Camera3D) is not None
                 or entity.get_component(DirectionalLight3D) is not None
                 or entity.get_component(PointLight3D) is not None
                 or entity.get_component(SpotLight3D) is not None
             ):
-                half = Vector3(0.35, 0.35, 0.35)
+                t_hit = ray.intersect_obb(tr.world_matrix, Vector3(0.35, 0.35, 0.35))
+                if t_hit is not None and t_hit < best_t:
+                    best_t = t_hit
+                    best_entity = entity
+                continue
             else:
                 continue
-            t_hit = ray.intersect_obb(tr.world_matrix, half)
+            if tris is None or tris.shape[0] == 0:
+                continue
+            t_hit = self._ray_triangle_hit(ray, tr.world_matrix, tris, double_sided)
             if t_hit is not None and t_hit < best_t:
                 best_t = t_hit
                 best_entity = entity

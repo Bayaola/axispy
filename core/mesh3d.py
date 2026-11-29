@@ -312,12 +312,14 @@ def _primitive_vertices(gltf, prim, base_dir: str) -> np.ndarray | None:
     out = np.zeros((tri.shape[0] * 3, VERTEX_STRIDE), dtype=np.float32)
     for corner in range(3):
         vi = tri[:, corner]
-        base = corner * tri.shape[0]
-        out[base:base + tri.shape[0], 0:3] = pos[vi]
-        out[base:base + tri.shape[0], 3:6] = norm[vi]
-        out[base:base + tri.shape[0], 6:8] = uv[vi]
-        out[base:base + tri.shape[0], 8:12] = joints[vi]
-        out[base:base + tri.shape[0], 12:16] = weights[vi]
+        # Vertices are emitted as a non-indexed triangle soup, so the three
+        # corners of each triangle must be consecutive rows (stride 3).
+        rows = slice(corner, None, 3)
+        out[rows, 0:3] = pos[vi]
+        out[rows, 3:6] = norm[vi]
+        out[rows, 6:8] = uv[vi]
+        out[rows, 8:12] = joints[vi]
+        out[rows, 12:16] = weights[vi]
     return out
 
 

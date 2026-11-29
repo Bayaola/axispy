@@ -538,6 +538,31 @@ def _load_obj_vertices(path: str) -> np.ndarray | None:
     return np.array(rows, dtype=np.float32)
 
 
+def get_mesh_pick_triangles(primitive: str = "cube", mesh_path: str | None = None) -> np.ndarray | None:
+    """Return local-space pick triangles as a float64 (T, 3, 3) array, or None.
+
+    Uses the same vertex data as the renderer: .obj assets via mesh_path,
+    otherwise the built-in primitive builders. The returned array is a
+    non-indexed triangle soup in entity-local space.
+    """
+    if mesh_path:
+        verts = _load_obj_vertices(mesh_path)
+    else:
+        prim = (primitive or "cube").lower()
+        if prim == "plane":
+            verts = _build_plane_vertices()
+        elif prim == "sphere":
+            verts = _build_sphere_vertices()
+        elif prim == "capsule":
+            verts = _build_capsule_vertices()
+        else:
+            verts = _build_cube_vertices()
+    if verts is None or verts.size == 0:
+        return None
+    tris = verts[:, 0:3].astype(np.float64).reshape(-1, 3, 3)
+    return tris if tris.shape[0] > 0 else None
+
+
 class Renderer3D:
     """Wraps a moderngl Context, PBR-lite shaders, shadow map FBO, meshes, and textures."""
 
