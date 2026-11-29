@@ -432,7 +432,7 @@ class InspectorDock(QDockWidget):
         while self.layout.count():
             item = self.layout.takeAt(0)
             if item.widget():
-                item.widget().setParent(None)
+                item.widget().deleteLater()
 
         if not self.current_entities:
             self.layout.addWidget(QLabel("No entity selected"))

@@ -650,7 +650,7 @@ class ScriptEditorWidget(QWidget):
         widget = self.tabs.widget(index)
         if widget:
             self._find_bars.pop(id(widget), None)
-            widget.setParent(None)
+            widget.deleteLater()
 
     def _normalize_path(self, path: str) -> str:
         if not path:
