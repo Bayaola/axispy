@@ -168,6 +168,14 @@ class ComponentEditor:
         self.on_change = on_change
         self.group = QWidget(parent)
         self.form = QFormLayout(self.group)
+        self._refreshers: list = []
+
+    def _register_refresh(self, fn: Callable[[], None]) -> None:
+        self._refreshers.append(fn)
+
+    def refresh(self) -> None:
+        for fn in self._refreshers:
+            fn()
 
     def _push_undo(self, attr: str, old_values: list[Any], new_value: Any, widget: QWidget | None = None) -> None:
         ref = self.owner_widget or widget or self.group
@@ -252,6 +260,17 @@ class ComponentEditor:
         spin.focused.connect(on_focus)
         spin.valueChanged.connect(on_val_change)
         spin.editingFinished.connect(on_commit)
+
+        def _refresh():
+            vals = [float(getattr(c, attr)) for c in self.components]
+            v0 = vals[0]
+            mixed = any(abs(v - v0) > tolerance for v in vals)
+            spin.blockSignals(True)
+            spin.setValue(int(v0) if as_int else v0)
+            spin.setStyleSheet(_MIXED_STYLE if mixed else "")
+            spin.blockSignals(False)
+
+        self._register_refresh(_refresh)
         return spin
 
     def create_int_spin(
@@ -303,6 +322,17 @@ class ComponentEditor:
         spin.focused.connect(on_focus)
         spin.valueChanged.connect(on_val_change)
         spin.editingFinished.connect(on_commit)
+
+        def _refresh():
+            vals = [int(getattr(c, attr)) for c in self.components]
+            v0 = vals[0]
+            mixed = any(v != v0 for v in vals)
+            spin.blockSignals(True)
+            spin.setValue(v0)
+            spin.setStyleSheet(_MIXED_STYLE if mixed else "")
+            spin.blockSignals(False)
+
+        self._register_refresh(_refresh)
         return spin
 
     def create_check(self, attr: str) -> QCheckBox:
@@ -323,6 +353,21 @@ class ComponentEditor:
             self.apply_value(attr, is_checked, widget=chk)
 
         chk.stateChanged.connect(on_change)
+
+        def _refresh():
+            vals = [bool(getattr(c, attr)) for c in self.components]
+            v0 = vals[0]
+            mixed = any(v != v0 for v in vals)
+            chk.blockSignals(True)
+            if mixed:
+                chk.setTristate(True)
+                chk.setCheckState(Qt.CheckState.PartiallyChecked)
+            else:
+                chk.setTristate(False)
+                chk.setChecked(v0)
+            chk.blockSignals(False)
+
+        self._register_refresh(_refresh)
         return chk
 
     def create_text(self, attr: str, placeholder: str = "") -> UndoableLineEdit:
@@ -357,6 +402,17 @@ class ComponentEditor:
 
         edit.focused.connect(on_focus)
         edit.editingFinished.connect(on_edit_finished)
+
+        def _refresh():
+            vals = [str(getattr(c, attr)) for c in self.components]
+            v0 = vals[0]
+            mixed = any(v != v0 for v in vals)
+            edit.blockSignals(True)
+            edit.setText(v0)
+            edit.setStyleSheet(_MIXED_STYLE if mixed else "")
+            edit.blockSignals(False)
+
+        self._register_refresh(_refresh)
         return edit
 
     def create_combo(self, attr: str, options: Sequence[Any]) -> NoScrollComboBox:
@@ -386,6 +442,22 @@ class ComponentEditor:
             self.apply_value(attr, new_val, widget=combo)
 
         combo.currentIndexChanged.connect(on_changed)
+
+        def _refresh():
+            vals = [getattr(c, attr) for c in self.components]
+            v0 = vals[0]
+            mixed = any(v != v0 for v in vals)
+            combo.blockSignals(True)
+            if uses_pair_data:
+                idx = combo.findData(v0)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+            else:
+                combo.setCurrentText(str(v0))
+            combo.setStyleSheet(_MIXED_STYLE if mixed else "")
+            combo.blockSignals(False)
+
+        self._register_refresh(_refresh)
         return combo
 
     def create_color_edit(self, attr: str, alpha: bool = True) -> QPushButton:
@@ -431,6 +503,11 @@ class ComponentEditor:
                 update_btn_style(new_val)
 
         btn.clicked.connect(on_click)
+
+        def _refresh():
+            update_btn_style(getattr(self.components[0], attr))
+
+        self._register_refresh(_refresh)
         return btn
 
     def create_vec3_edit(
@@ -544,6 +621,17 @@ class ComponentEditor:
         spin.focused.connect(on_focus)
         spin.valueChanged.connect(on_val_change)
         spin.editingFinished.connect(on_commit)
+
+        def _refresh():
+            vals = [_get_comp(c) for c in self.components]
+            v0 = vals[0]
+            mixed = any(abs(v - v0) > tolerance for v in vals)
+            spin.blockSignals(True)
+            spin.setValue(v0)
+            spin.setStyleSheet(_MIXED_STYLE if mixed else "")
+            spin.blockSignals(False)
+
+        self._register_refresh(_refresh)
         return spin
 
     def create_widget(self, field: FieldSpec) -> QWidget:

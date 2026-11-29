@@ -2600,6 +2600,8 @@ class {class_name}:
             components = [components]
         editor = ComponentEditor(components, comp_type, owner_widget=self)
         group = editor.build(fields)
+        if hasattr(self, 'update_callbacks'):
+            self.update_callbacks.append(editor.refresh)
         self._add_component_section(title, comp_type, len(components), group)
         return editor
 
@@ -3470,6 +3472,7 @@ class {class_name}:
         editor.form.addRow("Status", status_label)
         editor.form.addRow("Elapsed", elapsed_label)
         self.update_callbacks.append(update_status)
+        self.update_callbacks.append(editor.refresh)
 
         self._add_component_section("TimerComponent", TimerComponent, len(timers), group)
 
