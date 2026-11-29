@@ -1,4 +1,4 @@
-"""ModernGL 3D hardware renderer for AxisPy (OpenGL window & offscreen FBO)."""
+"""ModernGL 3D hardware renderer for AxisPy (OpenGL window, offscreen FBO, lights & shadows)."""
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -18,6 +18,9 @@ from core.resources import ResourceManager
 
 _r3d_logger = get_logger("renderer_3d")
 
+MAX_POINT_LIGHTS = 8
+MAX_SPOT_LIGHTS = 4
+
 _MESH_VERT_SHADER = """
 #version 330
 in vec3 in_pos;
@@ -27,38 +30,182 @@ in vec2 in_uv;
 uniform mat4 u_model;
 uniform mat4 u_view;
 uniform mat4 u_proj;
+uniform mat4 u_light_vp;
 
+out vec3 v_world_pos;
 out vec3 v_normal;
 out vec2 v_uv;
+out vec4 v_light_space_pos;
 
 void main() {
+    vec4 world_pos = u_model * vec4(in_pos, 1.0);
+    v_world_pos = world_pos.xyz;
     mat3 normal_mat = transpose(inverse(mat3(u_model)));
     v_normal = normalize(normal_mat * in_normal);
     v_uv = in_uv;
-    gl_Position = u_proj * u_view * u_model * vec4(in_pos, 1.0);
+    v_light_space_pos = u_light_vp * world_pos;
+    gl_Position = u_proj * u_view * world_pos;
 }
 """
 
-_MESH_FRAG_SHADER = """
+_MESH_FRAG_SHADER = f"""
 #version 330
+in vec3 v_world_pos;
 in vec3 v_normal;
 in vec2 v_uv;
+in vec4 v_light_space_pos;
 
 uniform sampler2D u_tex;
+uniform sampler2D u_shadow_map;
+
 uniform vec3 u_color;
-uniform vec3 u_light_dir;
+uniform vec3 u_camera_pos;
+uniform vec3 u_ambient_color;
+
+uniform int u_has_dir_light;
+uniform vec3 u_dir_light_dir;
+uniform vec3 u_dir_light_color;
+
+uniform int u_use_shadows;
+uniform int u_receive_shadows;
+uniform float u_shadow_bias;
+
+uniform int u_num_point_lights;
+uniform vec3 u_point_pos[{MAX_POINT_LIGHTS}];
+uniform vec3 u_point_color[{MAX_POINT_LIGHTS}];
+uniform float u_point_range[{MAX_POINT_LIGHTS}];
+
+uniform int u_num_spot_lights;
+uniform vec3 u_spot_pos[{MAX_SPOT_LIGHTS}];
+uniform vec3 u_spot_dir[{MAX_SPOT_LIGHTS}];
+uniform vec3 u_spot_color[{MAX_SPOT_LIGHTS}];
+uniform float u_spot_range[{MAX_SPOT_LIGHTS}];
+uniform vec2 u_spot_cos[{MAX_SPOT_LIGHTS}];
 
 out vec4 fragColor;
 
-void main() {
+float compute_shadow(vec4 light_space_pos, vec3 normal, vec3 to_light) {{
+    vec3 proj = light_space_pos.xyz / max(light_space_pos.w, 0.0001);
+    proj = proj * 0.5 + 0.5;
+    if (proj.z > 1.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) {{
+        return 1.0;
+    }}
+    float bias = max(u_shadow_bias * (1.0 - dot(normal, to_light)), u_shadow_bias * 0.35);
+    vec2 texel_size = 1.0 / vec2(textureSize(u_shadow_map, 0));
+    float lit = 0.0;
+    for (int x = -1; x <= 1; ++x) {{
+        for (int y = -1; y <= 1; ++y) {{
+            float closest = texture(u_shadow_map, proj.xy + vec2(x, y) * texel_size).r;
+            lit += (proj.z - bias <= closest) ? 1.0 : 0.0;
+        }}
+    }}
+    return lit / 9.0;
+}}
+
+vec3 eval_blinn_phong(vec3 l_dir, vec3 l_color, vec3 n, vec3 v, vec3 albedo) {{
+    float diff = max(dot(n, l_dir), 0.0);
+    vec3 h = normalize(l_dir + v);
+    float spec = pow(max(dot(n, h), 0.0), 32.0) * 0.25;
+    return (albedo * diff + vec3(spec)) * l_color;
+}}
+
+void main() {{
     vec4 texel = texture(u_tex, v_uv);
+    vec3 albedo = texel.rgb * u_color;
     vec3 n = normalize(v_normal);
-    vec3 l = normalize(u_light_dir);
-    float diff = max(dot(n, l), 0.0);
-    float hemi = 0.5 + 0.5 * n.y;
-    float lighting = 0.28 + 0.18 * hemi + 0.68 * diff;
-    vec3 rgb = texel.rgb * u_color * lighting;
-    fragColor = vec4(rgb, texel.a);
+    vec3 v = normalize(u_camera_pos - v_world_pos);
+
+    if (u_has_dir_light == 0 && u_num_point_lights == 0 && u_num_spot_lights == 0) {{
+        // Default fallback lighting when a scene has no explicit light entities
+        vec3 l = normalize(vec3(0.45, 0.85, 0.55));
+        float diff = max(dot(n, l), 0.0);
+        float hemi = 0.5 + 0.5 * n.y;
+        float lighting = 0.28 + 0.18 * hemi + 0.68 * diff;
+        fragColor = vec4(albedo * lighting, texel.a);
+        return;
+    }}
+
+    vec3 total = albedo * u_ambient_color;
+
+    if (u_has_dir_light != 0) {{
+        vec3 l_dir = normalize(u_dir_light_dir);
+        float shadow = 1.0;
+        if (u_use_shadows != 0 && u_receive_shadows != 0) {{
+            shadow = compute_shadow(v_light_space_pos, n, l_dir);
+        }}
+        total += shadow * eval_blinn_phong(l_dir, u_dir_light_color, n, v, albedo);
+    }}
+
+    for (int i = 0; i < {MAX_POINT_LIGHTS}; ++i) {{
+        if (i >= u_num_point_lights) break;
+        vec3 delta = u_point_pos[i] - v_world_pos;
+        float dist = length(delta);
+        float rng = max(u_point_range[i], 0.001);
+        if (dist < rng) {{
+            float att = clamp(1.0 - dist / rng, 0.0, 1.0);
+            att = att * att;
+            total += att * eval_blinn_phong(delta / max(dist, 0.0001), u_point_color[i], n, v, albedo);
+        }}
+    }}
+
+    for (int i = 0; i < {MAX_SPOT_LIGHTS}; ++i) {{
+        if (i >= u_num_spot_lights) break;
+        vec3 delta = u_spot_pos[i] - v_world_pos;
+        float dist = length(delta);
+        float rng = max(u_spot_range[i], 0.001);
+        if (dist < rng) {{
+            vec3 to_light = delta / max(dist, 0.0001);
+            float theta = dot(to_light, normalize(-u_spot_dir[i]));
+            float cos_in = u_spot_cos[i].x;
+            float cos_out = u_spot_cos[i].y;
+            float cone = clamp((theta - cos_out) / max(cos_in - cos_out, 0.0001), 0.0, 1.0);
+            float att = clamp(1.0 - dist / rng, 0.0, 1.0);
+            att = att * att * cone;
+            total += att * eval_blinn_phong(to_light, u_spot_color[i], n, v, albedo);
+        }}
+    }}
+
+    fragColor = vec4(total, texel.a);
+}}
+"""
+
+_SHADOW_VERT_SHADER = """
+#version 330
+in vec3 in_pos;
+
+uniform mat4 u_model;
+uniform mat4 u_light_vp;
+
+void main() {
+    gl_Position = u_light_vp * u_model * vec4(in_pos, 1.0);
+}
+"""
+
+_SHADOW_FRAG_SHADER = """
+#version 330
+void main() {
+}
+"""
+
+_LINE_VERT_SHADER = """
+#version 330
+in vec3 in_pos;
+in vec3 in_color;
+uniform mat4 u_view;
+uniform mat4 u_proj;
+out vec3 v_color;
+void main() {
+    v_color = in_color;
+    gl_Position = u_proj * u_view * vec4(in_pos, 1.0);
+}
+"""
+
+_LINE_FRAG_SHADER = """
+#version 330
+in vec3 v_color;
+out vec4 fragColor;
+void main() {
+    fragColor = vec4(v_color, 1.0);
 }
 """
 
@@ -86,19 +233,12 @@ void main() {
 
 def _build_cube_vertices() -> np.ndarray:
     """Return float32 interleaved (pos3, normal3, uv2) vertices for a unit cube."""
-    # 6 faces x 2 triangles x 3 vertices = 36 vertices, outward CCW winding
     faces = [
-        # +Z front
         ((-0.5, -0.5, 0.5), (0.5, -0.5, 0.5), (0.5, 0.5, 0.5), (-0.5, 0.5, 0.5), (0.0, 0.0, 1.0)),
-        # -Z back
         ((0.5, -0.5, -0.5), (-0.5, -0.5, -0.5), (-0.5, 0.5, -0.5), (0.5, 0.5, -0.5), (0.0, 0.0, -1.0)),
-        # +X right
         ((0.5, -0.5, 0.5), (0.5, -0.5, -0.5), (0.5, 0.5, -0.5), (0.5, 0.5, 0.5), (1.0, 0.0, 0.0)),
-        # -X left
         ((-0.5, -0.5, -0.5), (-0.5, -0.5, 0.5), (-0.5, 0.5, 0.5), (-0.5, 0.5, -0.5), (-1.0, 0.0, 0.0)),
-        # +Y top
         ((-0.5, 0.5, 0.5), (0.5, 0.5, 0.5), (0.5, 0.5, -0.5), (-0.5, 0.5, -0.5), (0.0, 1.0, 0.0)),
-        # -Y bottom
         ((-0.5, -0.5, -0.5), (0.5, -0.5, -0.5), (0.5, -0.5, 0.5), (-0.5, -0.5, 0.5), (0.0, -1.0, 0.0)),
     ]
     uvs = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
@@ -190,16 +330,25 @@ def _load_obj_vertices(path: str) -> np.ndarray | None:
 
 
 class Renderer3D:
-    """Wraps a moderngl Context, built-in shaders, geometry VAOs, textures, and offscreen FBO."""
+    """Wraps a moderngl Context, PBR-lite shaders, shadow map FBO, meshes, and textures."""
 
-    def __init__(self, ctx, standalone: bool = False, max_textures: int = 256):
+    def __init__(self, ctx, standalone: bool = False, max_textures: int = 256, shadow_size: int = 1024):
         self.ctx = ctx
         self.standalone = bool(standalone)
         self.max_textures = max(1, int(max_textures))
+        self.shadow_size = max(256, int(shadow_size))
 
         self.mesh_program = self.ctx.program(
             vertex_shader=_MESH_VERT_SHADER,
             fragment_shader=_MESH_FRAG_SHADER,
+        )
+        self.shadow_program = self.ctx.program(
+            vertex_shader=_SHADOW_VERT_SHADER,
+            fragment_shader=_SHADOW_FRAG_SHADER,
+        )
+        self.line_program = self.ctx.program(
+            vertex_shader=_LINE_VERT_SHADER,
+            fragment_shader=_LINE_FRAG_SHADER,
         )
         self.quad_program = self.ctx.program(
             vertex_shader=_QUAD_VERT_SHADER,
@@ -224,7 +373,11 @@ class Renderer3D:
             [(self._quad_vbo, "2f 2f", "in_pos", "in_uv")],
         )
 
-        self._mesh_cache: dict[str, tuple[object, object]] = {}
+        self._mesh_vbos: dict[str, object] = {}
+        self._mesh_pos_vbos: dict[str, object] = {}
+        self._mesh_vaos: dict[str, object] = {}
+        self._shadow_vaos: dict[str, object] = {}
+
         self._texture_cache: OrderedDict[tuple[int, int, int], object] = OrderedDict()
         self._texture_keys_by_surf_id: dict[int, set[tuple[int, int, int]]] = {}
         self._tracked_surf_ids: set[int] = set()
@@ -237,6 +390,23 @@ class Renderer3D:
         self._fbo_color = None
         self._fbo_depth = None
         self._fbo_size: tuple[int, int] = (0, 0)
+
+        # Shadow depth texture + FBO (sampled directly as sampler2D for cross-GPU PCF)
+        self._shadow_depth = self.ctx.depth_texture((self.shadow_size, self.shadow_size))
+        self._shadow_depth.compare_func = ""
+        self._shadow_depth.filter = (moderngl.NEAREST, moderngl.NEAREST)
+        self._shadow_depth.repeat_x = False
+        self._shadow_depth.repeat_y = False
+        self._shadow_fbo = self.ctx.framebuffer(depth_attachment=self._shadow_depth)
+
+        # Dynamic line buffer for editor grid & selection wireframes
+        self._line_vbo = None
+        self._line_vao = None
+        self._line_capacity = 0
+
+        # Active lighting state for the current frame
+        self._light_vp = Matrix4.identity()
+        self._use_shadows = False
 
     @staticmethod
     def is_available() -> bool:
@@ -269,11 +439,7 @@ class Renderer3D:
         for y in range(size):
             for x in range(size):
                 even = ((x // cell) + (y // cell)) % 2 == 0
-                if even:
-                    arr[y, x] = (235, 240, 248, 255)
-                else:
-                    arr[y, x] = (72, 132, 204, 255)
-        # Colored border accent to make rotation immediately readable
+                arr[y, x] = (235, 240, 248, 255) if even else (72, 132, 204, 255)
         arr[0:2, :, :] = (255, 196, 64, 255)
         arr[-2:, :, :] = (255, 196, 64, 255)
         arr[:, 0:2, :] = (255, 196, 64, 255)
@@ -338,31 +504,41 @@ class Renderer3D:
 
     # -- Mesh VAO cache ------------------------------------------------------
 
+    def _ensure_mesh_vbo(self, primitive: str = "cube", mesh_path: str | None = None) -> tuple[str, object]:
+        key = f"file:{mesh_path}" if mesh_path else f"prim:{(primitive or 'cube').lower()}"
+        vbo = self._mesh_vbos.get(key)
+        if vbo is None:
+            verts = _load_obj_vertices(mesh_path) if mesh_path else None
+            if verts is None:
+                prim = (primitive or "cube").lower()
+                verts = _build_plane_vertices() if prim == "plane" else _build_cube_vertices()
+            vbo = self.ctx.buffer(verts.tobytes())
+            pos_vbo = self.ctx.buffer(np.ascontiguousarray(verts[:, 0:3], dtype=np.float32).tobytes())
+            self._mesh_vbos[key] = vbo
+            self._mesh_pos_vbos[key] = pos_vbo
+        return key, vbo
+
     def get_mesh_vao(self, primitive: str = "cube", mesh_path: str | None = None):
-        if mesh_path:
-            key = f"file:{mesh_path}"
-        else:
-            key = f"prim:{(primitive or 'cube').lower()}"
-        cached = self._mesh_cache.get(key)
-        if cached is not None:
-            return cached[1]
+        key, vbo = self._ensure_mesh_vbo(primitive=primitive, mesh_path=mesh_path)
+        vao = self._mesh_vaos.get(key)
+        if vao is None:
+            vao = self.ctx.vertex_array(
+                self.mesh_program,
+                [(vbo, "3f 3f 2f", "in_pos", "in_normal", "in_uv")],
+            )
+            self._mesh_vaos[key] = vao
+        return vao
 
-        verts = None
-        if mesh_path:
-            verts = _load_obj_vertices(mesh_path)
-        if verts is None:
-            prim = (primitive or "cube").lower()
-            if prim == "plane":
-                verts = _build_plane_vertices()
-            else:
-                verts = _build_cube_vertices()
-
-        vbo = self.ctx.buffer(verts.tobytes())
-        vao = self.ctx.vertex_array(
-            self.mesh_program,
-            [(vbo, "3f 3f 2f", "in_pos", "in_normal", "in_uv")],
-        )
-        self._mesh_cache[key] = (vbo, vao)
+    def get_shadow_vao(self, primitive: str = "cube", mesh_path: str | None = None):
+        key, _vbo = self._ensure_mesh_vbo(primitive=primitive, mesh_path=mesh_path)
+        vao = self._shadow_vaos.get(key)
+        if vao is None:
+            pos_vbo = self._mesh_pos_vbos[key]
+            vao = self.ctx.vertex_array(
+                self.shadow_program,
+                [(pos_vbo, "3f", "in_pos")],
+            )
+            self._shadow_vaos[key] = vao
         return vao
 
     # -- Offscreen FBO target ------------------------------------------------
@@ -406,6 +582,99 @@ class Renderer3D:
         img = pygame.image.frombuffer(np.ascontiguousarray(arr).tobytes(), (w, h), "RGB")
         target_surface.blit(img, (0, 0))
 
+    # -- Shadow Pass & Lighting Uniforms -------------------------------------
+
+    def begin_shadow_pass(self, light_vp: Matrix4) -> None:
+        self._light_vp = light_vp
+        self._use_shadows = True
+        self._shadow_fbo.use()
+        self.ctx.viewport = (0, 0, self.shadow_size, self.shadow_size)
+        self.ctx.clear(depth=1.0)
+        self.ctx.enable(moderngl.DEPTH_TEST)
+        self.ctx.disable(moderngl.BLEND)
+        # Front-face culling reduces shadow acne on closed meshes
+        self.ctx.enable(moderngl.CULL_FACE)
+        self.ctx.front_face = "ccw"
+        self.shadow_program["u_light_vp"].write(light_vp.to_gl_bytes())
+
+    def draw_shadow_mesh(
+        self,
+        model: Matrix4,
+        primitive: str = "cube",
+        mesh_path: str | None = None,
+        double_sided: bool = False,
+    ) -> None:
+        vao = self.get_shadow_vao(primitive=primitive, mesh_path=mesh_path)
+        if double_sided:
+            self.ctx.disable(moderngl.CULL_FACE)
+        else:
+            self.ctx.enable(moderngl.CULL_FACE)
+        self.shadow_program["u_model"].write(model.to_gl_bytes())
+        vao.render(moderngl.TRIANGLES)
+
+    def set_lighting(
+        self,
+        camera_pos: tuple[float, float, float],
+        dir_light: dict | None = None,
+        point_lights: list[dict] | None = None,
+        spot_lights: list[dict] | None = None,
+        use_shadows: bool = False,
+    ) -> None:
+        self._use_shadows = bool(use_shadows and dir_light is not None)
+        prog = self.mesh_program
+        prog["u_camera_pos"].value = camera_pos
+
+        if dir_light is not None:
+            prog["u_has_dir_light"].value = 1
+            prog["u_dir_light_dir"].value = dir_light["to_light"]
+            prog["u_dir_light_color"].value = dir_light["color"]
+            prog["u_ambient_color"].value = dir_light["ambient"]
+            prog["u_shadow_bias"].value = float(dir_light.get("shadow_bias", 0.0025))
+            prog["u_use_shadows"].value = 1 if self._use_shadows else 0
+            prog["u_light_vp"].write(self._light_vp.to_gl_bytes())
+        else:
+            prog["u_has_dir_light"].value = 0
+            prog["u_dir_light_dir"].value = (0.45, 0.85, 0.55)
+            prog["u_dir_light_color"].value = (1.0, 1.0, 1.0)
+            prog["u_ambient_color"].value = (0.25, 0.25, 0.28)
+            prog["u_shadow_bias"].value = 0.0025
+            prog["u_use_shadows"].value = 0
+            prog["u_light_vp"].write(Matrix4.identity().to_gl_bytes())
+
+        pts = (point_lights or [])[:MAX_POINT_LIGHTS]
+        prog["u_num_point_lights"].value = len(pts)
+        if pts:
+            pos_arr = [(0.0, 0.0, 0.0)] * MAX_POINT_LIGHTS
+            col_arr = [(0.0, 0.0, 0.0)] * MAX_POINT_LIGHTS
+            rng_arr = [1.0] * MAX_POINT_LIGHTS
+            for idx, p in enumerate(pts):
+                pos_arr[idx] = p["pos"]
+                col_arr[idx] = p["color"]
+                rng_arr[idx] = float(p["range"])
+            prog["u_point_pos"].value = pos_arr
+            prog["u_point_color"].value = col_arr
+            prog["u_point_range"].value = rng_arr
+
+        spots = (spot_lights or [])[:MAX_SPOT_LIGHTS]
+        prog["u_num_spot_lights"].value = len(spots)
+        if spots:
+            s_pos = [(0.0, 0.0, 0.0)] * MAX_SPOT_LIGHTS
+            s_dir = [(0.0, -1.0, 0.0)] * MAX_SPOT_LIGHTS
+            s_col = [(0.0, 0.0, 0.0)] * MAX_SPOT_LIGHTS
+            s_rng = [1.0] * MAX_SPOT_LIGHTS
+            s_cos = [(0.9, 0.8)] * MAX_SPOT_LIGHTS
+            for idx, s in enumerate(spots):
+                s_pos[idx] = s["pos"]
+                s_dir[idx] = s["dir"]
+                s_col[idx] = s["color"]
+                s_rng[idx] = float(s["range"])
+                s_cos[idx] = s["cos"]
+            prog["u_spot_pos"].value = s_pos
+            prog["u_spot_dir"].value = s_dir
+            prog["u_spot_color"].value = s_col
+            prog["u_spot_range"].value = s_rng
+            prog["u_spot_cos"].value = s_cos
+
     # -- Frame & mesh drawing ------------------------------------------------
 
     def begin_target(
@@ -443,22 +712,24 @@ class Renderer3D:
         color: tuple[int, int, int] = (255, 255, 255),
         double_sided: bool = False,
         use_checker_fallback: bool = True,
-        light_dir: tuple[float, float, float] = (0.45, 0.85, 0.55),
+        receive_shadows: bool = True,
     ) -> None:
         vao = self.get_mesh_vao(primitive=primitive, mesh_path=mesh_path)
         tex = self.get_texture(texture_surface, fallback_checker=use_checker_fallback)
         tex.use(location=0)
+        self._shadow_depth.use(location=1)
 
         self.mesh_program["u_model"].write(model.to_gl_bytes())
         self.mesh_program["u_view"].write(view.to_gl_bytes())
         self.mesh_program["u_proj"].write(proj.to_gl_bytes())
         self.mesh_program["u_tex"].value = 0
+        self.mesh_program["u_shadow_map"].value = 1
+        self.mesh_program["u_receive_shadows"].value = 1 if receive_shadows else 0
         self.mesh_program["u_color"].value = (
             color[0] / 255.0,
             color[1] / 255.0,
             color[2] / 255.0,
         )
-        self.mesh_program["u_light_dir"].value = light_dir
 
         self.ctx.enable(moderngl.DEPTH_TEST)
         self.ctx.disable(moderngl.BLEND)
@@ -469,6 +740,39 @@ class Renderer3D:
             self.ctx.front_face = "ccw"
 
         vao.render(moderngl.TRIANGLES)
+
+    def draw_lines(
+        self,
+        vertices_xyz_rgb: np.ndarray,
+        view: Matrix4,
+        proj: Matrix4,
+        depth_test: bool = True,
+    ) -> None:
+        """Draw 3D line segments from float32 array of shape (N, 6): x, y, z, r, g, b."""
+        if vertices_xyz_rgb is None or len(vertices_xyz_rgb) == 0:
+            return
+        arr = np.ascontiguousarray(vertices_xyz_rgb, dtype=np.float32)
+        byte_len = arr.nbytes
+        if self._line_vbo is None or byte_len > self._line_capacity:
+            if self._line_vao is not None:
+                self._line_vao.release()
+            if self._line_vbo is not None:
+                self._line_vbo.release()
+            self._line_capacity = max(byte_len, 4096)
+            self._line_vbo = self.ctx.buffer(reserve=self._line_capacity)
+            self._line_vao = self.ctx.vertex_array(
+                self.line_program,
+                [(self._line_vbo, "3f 3f", "in_pos", "in_color")],
+            )
+        self._line_vbo.write(arr.tobytes())
+        self.line_program["u_view"].write(view.to_gl_bytes())
+        self.line_program["u_proj"].write(proj.to_gl_bytes())
+        if depth_test:
+            self.ctx.enable(moderngl.DEPTH_TEST)
+        else:
+            self.ctx.disable(moderngl.DEPTH_TEST)
+        self.ctx.disable(moderngl.CULL_FACE)
+        self._line_vao.render(moderngl.LINES, vertices=len(arr))
 
     def draw_overlay_surface(self, surface: pygame.Surface | None) -> None:
         """Composite an RGBA pygame.Surface (e.g. 2D UI) over the current framebuffer."""
@@ -501,17 +805,40 @@ class Renderer3D:
 
     def release(self) -> None:
         self._release_fbo()
-        for _, vao in self._mesh_cache.values():
+        for obj in (self._shadow_fbo, self._shadow_depth, self._line_vao, self._line_vbo):
+            if obj is not None:
+                try:
+                    obj.release()
+                except Exception:
+                    pass
+        self._shadow_fbo = None
+        self._shadow_depth = None
+        self._line_vao = None
+        self._line_vbo = None
+        for vao in self._mesh_vaos.values():
             try:
                 vao.release()
             except Exception:
                 pass
-        for vbo, _ in self._mesh_cache.values():
+        for vao in self._shadow_vaos.values():
+            try:
+                vao.release()
+            except Exception:
+                pass
+        for vbo in self._mesh_vbos.values():
             try:
                 vbo.release()
             except Exception:
                 pass
-        self._mesh_cache.clear()
+        for vbo in self._mesh_pos_vbos.values():
+            try:
+                vbo.release()
+            except Exception:
+                pass
+        self._mesh_vaos.clear()
+        self._shadow_vaos.clear()
+        self._mesh_vbos.clear()
+        self._mesh_pos_vbos.clear()
         for tex in list(self._texture_cache.values()):
             try:
                 tex.release()
@@ -527,6 +854,8 @@ class Renderer3D:
             self._quad_vao,
             self._quad_vbo,
             self.mesh_program,
+            self.shadow_program,
+            self.line_program,
             self.quad_program,
         ):
             if obj is not None:

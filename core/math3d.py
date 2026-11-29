@@ -569,3 +569,151 @@ class Matrix4:
             dtype=np.float64,
         )
         return cls(m)
+
+    @staticmethod
+    def project_to_screen(
+        world_pos: Vector3,
+        view: "Matrix4",
+        proj: "Matrix4",
+        width: int,
+        height: int,
+    ) -> tuple[float, float, float] | None:
+        """Project a world-space point to top-left screen pixels (sx, sy, ndc_z), or None if behind camera."""
+        vp = proj._m @ view._m
+        vec = np.array([world_pos.x, world_pos.y, world_pos.z, 1.0], dtype=np.float64)
+        clip = vp @ vec
+        w = float(clip[3])
+        if w <= 1e-6:
+            return None
+        inv_w = 1.0 / w
+        ndc_x = float(clip[0]) * inv_w
+        ndc_y = float(clip[1]) * inv_w
+        ndc_z = float(clip[2]) * inv_w
+        sx = (ndc_x * 0.5 + 0.5) * max(1, int(width))
+        sy = (1.0 - (ndc_y * 0.5 + 0.5)) * max(1, int(height))
+        return (sx, sy, ndc_z)
+
+    @staticmethod
+    def screen_to_ray(
+        sx: float,
+        sy: float,
+        width: int,
+        height: int,
+        view: "Matrix4",
+        proj: "Matrix4",
+    ) -> "Ray":
+        """Build a world-space Ray from top-left screen coordinates (sx, sy)."""
+        w = max(1.0, float(width))
+        h = max(1.0, float(height))
+        ndc_x = (2.0 * float(sx) / w) - 1.0
+        ndc_y = 1.0 - (2.0 * float(sy) / h)
+        inv_vp = np.linalg.inv(proj._m @ view._m)
+
+        near_clip = inv_vp @ np.array([ndc_x, ndc_y, -1.0, 1.0], dtype=np.float64)
+        far_clip = inv_vp @ np.array([ndc_x, ndc_y, 1.0, 1.0], dtype=np.float64)
+        near_w = near_clip[3] if abs(near_clip[3]) > 1e-9 else 1.0
+        far_w = far_clip[3] if abs(far_clip[3]) > 1e-9 else 1.0
+        origin = Vector3(
+            float(near_clip[0] / near_w),
+            float(near_clip[1] / near_w),
+            float(near_clip[2] / near_w),
+        )
+        far_pt = Vector3(
+            float(far_clip[0] / far_w),
+            float(far_clip[1] / far_w),
+            float(far_clip[2] / far_w),
+        )
+        direction = (far_pt - origin).normalize()
+        return Ray(origin, direction)
+
+
+class Ray:
+    """3D ray defined by an origin and normalized direction."""
+
+    __slots__ = ("origin", "direction")
+
+    def __init__(self, origin: Vector3, direction: Vector3):
+        self.origin = origin.copy()
+        d = direction.normalize()
+        self.direction = d if d.sqr_magnitude() > 0.0 else Vector3.forward()
+
+    def point_at(self, t: float) -> Vector3:
+        return self.origin + (self.direction * float(t))
+
+    def intersect_plane(self, plane_point: Vector3, plane_normal: Vector3) -> float | None:
+        denom = self.direction.dot(plane_normal)
+        if abs(denom) < 1e-7:
+            return None
+        t = (plane_point - self.origin).dot(plane_normal) / denom
+        return t if t >= 0.0 else None
+
+    def intersect_aabb(self, bmin: Vector3, bmax: Vector3) -> float | None:
+        return self._intersect_aabb_raw(self.origin, self.direction, bmin, bmax)
+
+    def intersect_obb(
+        self,
+        world_matrix: Matrix4,
+        half_extents: Vector3 | None = None,
+    ) -> float | None:
+        """Intersect this world-space ray with an oriented box centered at local origin."""
+        if half_extents is None:
+            half_extents = Vector3(0.5, 0.5, 0.5)
+        try:
+            inv_m = world_matrix.inverse()
+        except np.linalg.LinAlgError:
+            return None
+        local_origin = inv_m.transform_point(self.origin)
+        local_dir = inv_m.transform_direction(self.direction)
+        bmin = Vector3(-abs(half_extents.x), -abs(half_extents.y), -abs(half_extents.z))
+        bmax = Vector3(abs(half_extents.x), abs(half_extents.y), abs(half_extents.z))
+        return self._intersect_aabb_raw(local_origin, local_dir, bmin, bmax)
+
+    @staticmethod
+    def _intersect_aabb_raw(
+        origin: Vector3,
+        direction: Vector3,
+        bmin: Vector3,
+        bmax: Vector3,
+    ) -> float | None:
+        tmin = -float("inf")
+        tmax = float("inf")
+        for o, d, mn, mx in (
+            (origin.x, direction.x, bmin.x, bmax.x),
+            (origin.y, direction.y, bmin.y, bmax.y),
+            (origin.z, direction.z, bmin.z, bmax.z),
+        ):
+            if abs(d) < 1e-9:
+                if o < mn or o > mx:
+                    return None
+            else:
+                inv_d = 1.0 / d
+                t1 = (mn - o) * inv_d
+                t2 = (mx - o) * inv_d
+                if t1 > t2:
+                    t1, t2 = t2, t1
+                tmin = max(tmin, t1)
+                tmax = min(tmax, t2)
+                if tmin > tmax:
+                    return None
+        if tmax < 0.0:
+            return None
+        return max(0.0, tmin)
+
+    def closest_point_on_line(
+        self, line_origin: Vector3, line_dir: Vector3
+    ) -> tuple[float, float] | None:
+        """Return (t_ray, t_line) for the closest points between this ray and an infinite 3D line."""
+        u = self.direction
+        v = line_dir.normalize()
+        w = self.origin - line_origin
+        a = u.dot(u)
+        b = u.dot(v)
+        c = v.dot(v)
+        d = u.dot(w)
+        e = v.dot(w)
+        denom = a * c - b * b
+        if abs(denom) < 1e-8:
+            return None
+        t_ray = (b * e - c * d) / denom
+        t_line = (a * e - b * d) / denom
+        return (t_ray, t_line)

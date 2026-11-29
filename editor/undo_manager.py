@@ -1,4 +1,4 @@
-from core.components import Transform, SpriteRenderer
+from core.components import Transform, Transform3D, SpriteRenderer
 from core.components import TilemapComponent
 
 class Command:
@@ -208,6 +208,33 @@ class TransformCommand(Command):
                 t.rotation = state['rotation']
                 t.scale_x = state['scale_x']
                 t.scale_y = state['scale_y']
+
+class Transform3DCommand(Command):
+    def __init__(self, entities, initial_states, final_states):
+        self.entities = list(entities)
+        self.initial_states = initial_states
+        self.final_states = final_states
+
+    @staticmethod
+    def _apply(entities, states):
+        for i, entity in enumerate(entities):
+            state = states[i]
+            if not state:
+                continue
+            t = entity.get_component(Transform3D)
+            if t is None:
+                continue
+            t.set_position(state["x"], state["y"], state["z"])
+            t.rotation = state["rotation"]
+            t.scale_x = state["scale_x"]
+            t.scale_y = state["scale_y"]
+            t.scale_z = state["scale_z"]
+
+    def undo(self):
+        self._apply(self.entities, self.initial_states)
+
+    def redo(self):
+        self._apply(self.entities, self.final_states)
 
 class PropertyChangeCommand(Command):
     def __init__(self, entities, component_type, attr_name, old_values, new_value):

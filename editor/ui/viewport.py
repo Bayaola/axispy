@@ -17,13 +17,22 @@ from core.systems.timer_system import TimerSystem
 from core.systems.event_dispatch_system import EventDispatchSystem
 from core.systems.lighting_system import LightingSystem
 from core.serializer import SceneSerializer
-from core.components import Transform, Transform3D, CameraComponent, Camera3D, MeshRenderer, SpriteRenderer, BoxCollider2D, CircleCollider2D, PolygonCollider2D, TilemapComponent
+from core.components import (
+    Transform, Transform3D, CameraComponent, Camera3D, MeshRenderer,
+    DirectionalLight3D, PointLight3D, SpotLight3D,
+    SpriteRenderer, BoxCollider2D, CircleCollider2D, PolygonCollider2D, TilemapComponent,
+)
 from core.components.light import PointLight2D, SpotLight2D, LightOccluder2D
+from core.math3d import Matrix4, Ray
 from core.vector import Vector2, Vector3
 from core.input import Input
 from core.input_map import InputMap
 from editor.ui.gizmo import Gizmo
-from editor.undo_manager import TransformCommand, DeleteEntitiesCommand, PropertyChangeCommand, MultiPropertyChangeCommand, TilemapEditCommand
+from editor.ui.gizmo3d import Gizmo3D
+from editor.undo_manager import (
+    TransformCommand, Transform3DCommand, DeleteEntitiesCommand,
+    PropertyChangeCommand, MultiPropertyChangeCommand, TilemapEditCommand,
+)
 
 
 _QT_KEY_MAP = {
@@ -160,6 +169,7 @@ class PygameViewport(QWidget):
         
         # Gizmo
         self.gizmo = Gizmo()
+        self.gizmo3d = Gizmo3D()
         
         # Use a QTimer to simulate the game loop for the editor preview
         self.timer = QTimer(self)
@@ -185,12 +195,15 @@ class PygameViewport(QWidget):
         self.panning = False
         self.last_mouse_pos = None
 
-        # 3D editor orbit camera
+        # 3D editor orbit / fly camera
         self._orbit_yaw = 35.0
         self._orbit_pitch = 22.0
         self._orbit_distance = 4.2
         self._orbit_target = Vector3(0.0, 0.0, 0.0)
+        self._fly_keys: set[int] = set()
+        self._right_mouse_held: bool = False
         self._sync_editor_camera_3d()
+        self.render3d_system.show_editor_grid = True
 
         # Enable mouse tracking to receive mouse move events even without button press
         self.setMouseTracking(True)
@@ -275,7 +288,111 @@ class PygameViewport(QWidget):
         if not self.scene or not self.scene.world:
             return False
         cache = getattr(self.scene.world, "_component_cache", {})
-        return bool(cache.get(MeshRenderer) or cache.get(Camera3D) or cache.get(Transform3D))
+        return bool(
+            cache.get(MeshRenderer)
+            or cache.get(Camera3D)
+            or cache.get(Transform3D)
+            or cache.get(DirectionalLight3D)
+            or cache.get(PointLight3D)
+            or cache.get(SpotLight3D)
+        )
+
+    def _get_editor_camera_3d_matrices(self) -> tuple[Matrix4, Matrix4, Vector3, int, int]:
+        w, h = self.surface.get_size()
+        w = max(1, int(w))
+        h = max(1, int(h))
+        eye = self.render3d_system.editor_eye.copy()
+        target = self.render3d_system.editor_target.copy()
+        up = self.render3d_system.editor_up.copy()
+        view = Matrix4.look_at(eye, target, up)
+        proj = Matrix4.perspective(
+            self.render3d_system.editor_fov,
+            w / max(1, h),
+            self.render3d_system.editor_near,
+            self.render3d_system.editor_far,
+        )
+        return view, proj, eye, w, h
+
+    def _pick_entity_3d(self, mouse_pos: tuple[float, float]):
+        if not self.scene or not self.scene.world:
+            return None
+        view, proj, _eye, w, h = self._get_editor_camera_3d_matrices()
+        ray = Matrix4.screen_to_ray(mouse_pos[0], mouse_pos[1], w, h, view, proj)
+        best_entity = None
+        best_t = float("inf")
+        for entity in self.scene.world.entities:
+            if not entity.is_visible():
+                continue
+            tr = entity.get_component(Transform3D)
+            if tr is None:
+                continue
+            mesh = entity.get_component(MeshRenderer)
+            if mesh is not None:
+                if not mesh.visible:
+                    continue
+                half = Vector3(0.5, 0.05, 0.5) if mesh.primitive == "plane" else Vector3(0.5, 0.5, 0.5)
+            elif (
+                entity.get_component(Camera3D) is not None
+                or entity.get_component(DirectionalLight3D) is not None
+                or entity.get_component(PointLight3D) is not None
+                or entity.get_component(SpotLight3D) is not None
+            ):
+                half = Vector3(0.35, 0.35, 0.35)
+            else:
+                continue
+            t_hit = ray.intersect_obb(tr.world_matrix, half)
+            if t_hit is not None and t_hit < best_t:
+                best_t = t_hit
+                best_entity = entity
+        return best_entity
+
+    def _frame_selected_3d(self):
+        targets = [
+            e.get_component(Transform3D)
+            for e in self.selected_entities
+            if e is not None and e.get_component(Transform3D) is not None
+        ]
+        if targets:
+            acc = Vector3.zero()
+            for t in targets:
+                acc += t.world_position
+            self._orbit_target = acc / float(len(targets))
+        else:
+            self._orbit_target = Vector3.zero()
+        self._orbit_distance = 4.2
+        self._sync_editor_camera_3d()
+        self.mark_dirty()
+
+    def _step_fly_camera_3d(self, dt: float = 1.0 / 60.0) -> bool:
+        if not self._fly_keys or not self._right_mouse_held or not self._is_3d_scene():
+            return False
+        fwd = (self._orbit_target - self.render3d_system.editor_eye).normalize()
+        if fwd.sqr_magnitude() == 0.0:
+            fwd = Vector3.forward()
+        right = fwd.cross(Vector3.up()).normalize()
+        if right.sqr_magnitude() == 0.0:
+            right = Vector3.right()
+        up = right.cross(fwd).normalize()
+
+        move = Vector3.zero()
+        if Qt.Key.Key_W.value in self._fly_keys:
+            move += fwd
+        if Qt.Key.Key_S.value in self._fly_keys:
+            move -= fwd
+        if Qt.Key.Key_D.value in self._fly_keys:
+            move += right
+        if Qt.Key.Key_A.value in self._fly_keys:
+            move -= right
+        if Qt.Key.Key_E.value in self._fly_keys:
+            move += up
+        if Qt.Key.Key_Q.value in self._fly_keys:
+            move -= up
+        if move.sqr_magnitude() == 0.0:
+            return False
+        speed = 5.0 * dt
+        self._orbit_target += move.normalize() * speed
+        self._sync_editor_camera_3d()
+        return True
 
     def _sync_editor_camera_3d(self):
         yaw = math.radians(self._orbit_yaw)
@@ -484,6 +601,7 @@ class PygameViewport(QWidget):
 
     def set_gizmo_mode(self, mode):
         self.gizmo.set_mode(mode)
+        self.gizmo3d.set_mode(mode)
         self._sync_toolbar_mode_buttons()
         self.mark_dirty()
 
@@ -713,6 +831,10 @@ class PygameViewport(QWidget):
         self.render_system.use_camera_components = True
         self.render_system.skip_ui_render = False
         self.render3d_system.use_camera_components = True
+        self.render3d_system.show_editor_grid = False
+        self.render3d_system.selected_entities = []
+        self._fly_keys.clear()
+        self._right_mouse_held = False
         # Clear editor camera override so lighting uses camera components
         self.lighting_system.editor_camera_x = None
         self.lighting_system.editor_camera_y = None
@@ -780,7 +902,11 @@ class PygameViewport(QWidget):
         self.render_system.use_camera_components = False
         self.render_system.skip_ui_render = True
         self.render3d_system.use_camera_components = False
+        self.render3d_system.show_editor_grid = True
+        self.render3d_system.selected_entities = []
         self.selected_entities = []
+        self.gizmo.set_targets([])
+        self.gizmo3d.set_targets([])
         self.mark_dirty()
         if hasattr(self, 'btn_play'):
             self.btn_play.setChecked(False)
@@ -815,6 +941,9 @@ class PygameViewport(QWidget):
             self.update()
             return
 
+        if self._step_fly_camera_3d(1.0 / 60.0):
+            self._dirty = True
+
         if not force and not self._dirty:
             return
         self._dirty = False
@@ -829,11 +958,18 @@ class PygameViewport(QWidget):
         self.lighting_system.editor_camera_x = self.camera_x
         self.lighting_system.editor_camera_y = self.camera_y
         self.lighting_system.editor_camera_zoom = self.camera_zoom
+        is_3d = self._is_3d_scene()
+        if is_3d:
+            self.render3d_system.show_editor_grid = True
+            self.render3d_system.selected_entities = list(self.selected_entities)
+        else:
+            self.render3d_system.show_editor_grid = False
+            self.render3d_system.selected_entities = []
         if self.scene:
             self.scene.update(1/60.0)
             
         # Draw game resolution boundary and render UI inside it
-        if self._is_3d_scene():
+        if is_3d:
             if self.scene:
                 rect = pygame.Rect(0, 0, self.surface.get_width(), self.surface.get_height())
                 self.render_system.render_ui(self.scene.world.entities, viewport_rect=rect)
@@ -903,8 +1039,13 @@ class PygameViewport(QWidget):
             self._draw_physics_debug()
 
         # Draw Gizmo
-        gizmo_cam_x, gizmo_cam_y, gizmo_zoom = self._get_gizmo_camera()
-        self.gizmo.render(self.surface, gizmo_cam_x, gizmo_cam_y, gizmo_zoom)
+        if is_3d:
+            self.gizmo3d.set_targets(self.selected_entities)
+            view, proj, eye, w, h = self._get_editor_camera_3d_matrices()
+            self.gizmo3d.render(self.surface, view, proj, w, h, eye)
+        else:
+            gizmo_cam_x, gizmo_cam_y, gizmo_zoom = self._get_gizmo_camera()
+            self.gizmo.render(self.surface, gizmo_cam_x, gizmo_cam_y, gizmo_zoom)
 
         # Tilemap overlays (grid + hover) in editor mode
         if self.tilemap_edit_mode:
@@ -2199,6 +2340,33 @@ class PygameViewport(QWidget):
                 return
 
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._is_3d_scene():
+                view, proj, eye, w, h = self._get_editor_camera_3d_matrices()
+                self.gizmo3d.set_targets(self.selected_entities)
+                if self.gizmo3d.handle_event("MOUSEBUTTONDOWN", mouse_pos, view, proj, w, h, eye):
+                    self.gizmo_interaction_active = True
+                    self.capture_start_states()
+                    self.last_mouse_pos = event.position()
+                    return
+
+                clicked_entity = self._pick_entity_3d(mouse_pos)
+                ctrl_pressed = event.modifiers() & Qt.KeyboardModifier.ControlModifier
+                if clicked_entity:
+                    if ctrl_pressed:
+                        if clicked_entity in self.selected_entities:
+                            self.selected_entities.remove(clicked_entity)
+                        else:
+                            self.selected_entities.append(clicked_entity)
+                    else:
+                        self.selected_entities = [clicked_entity]
+                elif not ctrl_pressed:
+                    self.selected_entities = []
+                self.gizmo3d.set_targets(self.selected_entities)
+                self.entity_selected.emit(self.selected_entities)
+                self.last_mouse_pos = event.position()
+                super().mousePressEvent(event)
+                return
+
             if self.physics_debug_mode:
                 handle = self._hit_test_collider_handle(mouse_pos)
                 if handle:
@@ -2281,6 +2449,8 @@ class PygameViewport(QWidget):
                 
         elif event.button() == Qt.MouseButton.MiddleButton or event.button() == Qt.MouseButton.RightButton:
             self.panning = True
+            if event.button() == Qt.MouseButton.RightButton:
+                self._right_mouse_held = True
             self.last_mouse_pos = event.position()
             
         super().mousePressEvent(event)
@@ -2329,21 +2499,40 @@ class PygameViewport(QWidget):
             return
 
         # Handle Gizmo hover/drag
-        gizmo_cam_x, gizmo_cam_y, gizmo_zoom = self._get_gizmo_camera()
-        if self.gizmo.handle_event("MOUSEMOTION", mouse_pos, gizmo_cam_x, gizmo_cam_y, gizmo_zoom):
-            if self.gizmo.active_axis != Gizmo.AXIS_NONE and self.selected_entities:
-                if self.selected_entities:
+        if self._is_3d_scene():
+            view, proj, eye, w, h = self._get_editor_camera_3d_matrices()
+            self.gizmo3d.set_targets(self.selected_entities)
+            if self.gizmo3d.handle_event("MOUSEMOTION", mouse_pos, view, proj, w, h, eye):
+                if self.gizmo3d.active_axis != Gizmo3D.AXIS_NONE and self.selected_entities:
                     self.entity_modified.emit(self.selected_entities[0])
-            # Even if gizmo handled it, update last_mouse_pos for next frame consistency
-            self.last_mouse_pos = event.position()
-            return
+                self.last_mouse_pos = event.position()
+                return
+        else:
+            gizmo_cam_x, gizmo_cam_y, gizmo_zoom = self._get_gizmo_camera()
+            if self.gizmo.handle_event("MOUSEMOTION", mouse_pos, gizmo_cam_x, gizmo_cam_y, gizmo_zoom):
+                if self.gizmo.active_axis != Gizmo.AXIS_NONE and self.selected_entities:
+                    if self.selected_entities:
+                        self.entity_modified.emit(self.selected_entities[0])
+                # Even if gizmo handled it, update last_mouse_pos for next frame consistency
+                self.last_mouse_pos = event.position()
+                return
 
         if self.panning and self.last_mouse_pos:
             dx = event.position().x() - self.last_mouse_pos.x()
             dy = event.position().y() - self.last_mouse_pos.y()
             if self._is_3d_scene():
-                self._orbit_yaw -= dx * 0.45
-                self._orbit_pitch = max(-89.0, min(89.0, self._orbit_pitch + dy * 0.45))
+                shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                middle_held = bool(event.buttons() & Qt.MouseButton.MiddleButton)
+                if shift_held or (middle_held and not self._right_mouse_held):
+                    fwd = (self._orbit_target - self.render3d_system.editor_eye).normalize()
+                    right = fwd.cross(Vector3.up()).normalize()
+                    up = right.cross(fwd).normalize()
+                    pan_scale = max(0.002, self._orbit_distance * 0.002)
+                    self._orbit_target -= right * (dx * pan_scale)
+                    self._orbit_target += up * (dy * pan_scale)
+                else:
+                    self._orbit_yaw -= dx * 0.45
+                    self._orbit_pitch = max(-89.0, min(89.0, self._orbit_pitch + dy * 0.45))
                 self._sync_editor_camera_3d()
             else:
                 self.camera_x -= dx / self.camera_zoom
@@ -2425,19 +2614,22 @@ class PygameViewport(QWidget):
 
             # Check if we need to commit changes
             if self.gizmo_interaction_active or self.dragging:
-                 self.commit_transform()
-            
-            gizmo_cam_x, gizmo_cam_y, gizmo_zoom = self._get_gizmo_camera()
-            self.gizmo.handle_event("MOUSEBUTTONUP", mouse_pos, gizmo_cam_x, gizmo_cam_y, gizmo_zoom)
+                self.commit_transform()
+
+            if self._is_3d_scene():
+                view, proj, eye, w, h = self._get_editor_camera_3d_matrices()
+                self.gizmo3d.handle_event("MOUSEBUTTONUP", mouse_pos, view, proj, w, h, eye)
+            else:
+                gizmo_cam_x, gizmo_cam_y, gizmo_zoom = self._get_gizmo_camera()
+                self.gizmo.handle_event("MOUSEBUTTONUP", mouse_pos, gizmo_cam_x, gizmo_cam_y, gizmo_zoom)
             self.gizmo_interaction_active = False
             self.dragging = False
             
         elif event.button() == Qt.MouseButton.MiddleButton or event.button() == Qt.MouseButton.RightButton:
             self.panning = False
-            # Don't clear last_mouse_pos here as move event needs it for continuity? 
-            # Actually standard practice is clear on release if dragging ended.
-            # But we set it on move.
-            pass
+            if event.button() == Qt.MouseButton.RightButton:
+                self._right_mouse_held = False
+                self._fly_keys.clear()
             
         super().mouseReleaseEvent(event)
 
@@ -2508,9 +2700,24 @@ class PygameViewport(QWidget):
             event.accept()
             return
 
+        if event.key() in (
+            Qt.Key.Key_W.value,
+            Qt.Key.Key_A.value,
+            Qt.Key.Key_S.value,
+            Qt.Key.Key_D.value,
+            Qt.Key.Key_Q.value,
+            Qt.Key.Key_E.value,
+        ) and self._is_3d_scene():
+            self._fly_keys.add(event.key())
+            if self._right_mouse_held:
+                event.accept()
+                return
+
         self.mark_dirty()
         if event.key() == Qt.Key.Key_F3:
             self.toggle_physics_debug()
+        elif event.key() == Qt.Key.Key_F and self._is_3d_scene():
+            self._frame_selected_3d()
         elif event.key() == Qt.Key.Key_Delete:
             if self.selected_entities:
                 deletable_entities = [entity for entity in self.selected_entities if not self._is_protected_entity(entity)]
@@ -2534,6 +2741,7 @@ class PygameViewport(QWidget):
                 # Deselect and hide gizmo
                 self.selected_entities = []
                 self.gizmo.set_targets([])
+                self.gizmo3d.set_targets([])
                 self.entity_selected.emit([])
                 
                 # Notify main window to refresh hierarchy
@@ -2548,6 +2756,7 @@ class PygameViewport(QWidget):
                 # Deselect and hide gizmo
                 self.selected_entities = []
                 self.gizmo.set_targets([])
+                self.gizmo3d.set_targets([])
                 self.entity_selected.emit([])
                 
         elif event.key() == Qt.Key.Key_T:
@@ -2560,6 +2769,8 @@ class PygameViewport(QWidget):
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event):
+        if not event.isAutoRepeat():
+            self._fly_keys.discard(event.key())
         if self.simulating:
             pg_key = _qt_key_to_pygame(event.key())
             if pg_key is not None and not event.isAutoRepeat():
@@ -2572,6 +2783,8 @@ class PygameViewport(QWidget):
         super().keyReleaseEvent(event)
 
     def focusOutEvent(self, event):
+        self._fly_keys.clear()
+        self._right_mouse_held = False
         if self.simulating:
             self._pie_pressed_keys.clear()
             self._pie_mouse_buttons = [False, False, False]
@@ -2587,9 +2800,23 @@ class PygameViewport(QWidget):
     def capture_start_states(self):
         self.transform_start_states = []
         for entity in self.selected_entities:
+            t3d = entity.get_component(Transform3D)
+            if t3d is not None:
+                self.transform_start_states.append({
+                    'kind': '3d',
+                    'x': t3d.x,
+                    'y': t3d.y,
+                    'z': t3d.z,
+                    'rotation': t3d.rotation,
+                    'scale_x': t3d.scale_x,
+                    'scale_y': t3d.scale_y,
+                    'scale_z': t3d.scale_z,
+                })
+                continue
             t = entity.get_component(Transform)
             if t:
                 self.transform_start_states.append({
+                    'kind': '2d',
                     'x': t.x,
                     'y': t.y,
                     'rotation': t.rotation,
@@ -2602,14 +2829,43 @@ class PygameViewport(QWidget):
     def commit_transform(self):
         if not self.transform_start_states:
             return
-            
+
         final_states = []
-        changed = False
-        
+        changed_2d = False
+        changed_3d = False
+        entities_2d = []
+        starts_2d = []
+        finals_2d = []
+        entities_3d = []
+        starts_3d = []
+        finals_3d = []
+
         for i, entity in enumerate(self.selected_entities):
+            start = self.transform_start_states[i] if i < len(self.transform_start_states) else None
+            t3d = entity.get_component(Transform3D)
+            if t3d is not None and start and start.get('kind') == '3d':
+                state = {
+                    'kind': '3d',
+                    'x': t3d.x,
+                    'y': t3d.y,
+                    'z': t3d.z,
+                    'rotation': t3d.rotation,
+                    'scale_x': t3d.scale_x,
+                    'scale_y': t3d.scale_y,
+                    'scale_z': t3d.scale_z,
+                }
+                final_states.append(state)
+                entities_3d.append(entity)
+                starts_3d.append(start)
+                finals_3d.append(state)
+                if state != start:
+                    changed_3d = True
+                continue
+
             t = entity.get_component(Transform)
             if t:
                 state = {
+                    'kind': '2d',
                     'x': t.x,
                     'y': t.y,
                     'rotation': t.rotation,
@@ -2617,19 +2873,20 @@ class PygameViewport(QWidget):
                     'scale_y': t.scale_y
                 }
                 final_states.append(state)
-                
-                # Check if changed
-                if i < len(self.transform_start_states):
-                    start = self.transform_start_states[i]
-                    if start and state != start:
-                        changed = True
+                if start and start.get('kind', '2d') == '2d':
+                    entities_2d.append(entity)
+                    starts_2d.append(start)
+                    finals_2d.append(state)
+                    if state != start:
+                        changed_2d = True
             else:
                 final_states.append(None)
-        
-        if changed:
-            mw = self.window()
-            if hasattr(mw, 'undo_manager'):
-                cmd = TransformCommand(self.selected_entities, self.transform_start_states, final_states)
-                mw.undo_manager.push(cmd)
-                
+
+        mw = self.window()
+        if hasattr(mw, 'undo_manager'):
+            if changed_3d and entities_3d:
+                mw.undo_manager.push(Transform3DCommand(entities_3d, starts_3d, finals_3d))
+            if changed_2d and entities_2d:
+                mw.undo_manager.push(TransformCommand(entities_2d, starts_2d, finals_2d))
+
         self.transform_start_states = []

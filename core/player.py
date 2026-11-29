@@ -212,7 +212,17 @@ class RuntimePlayer:
             try:
                 with open(self.scene_path, "r", encoding="utf-8") as f:
                     raw = f.read()
-                if any(tok in raw for tok in ('"Transform3D"', '"Camera3D"', '"MeshRenderer"')):
+                if any(
+                    tok in raw
+                    for tok in (
+                        '"Transform3D"',
+                        '"Camera3D"',
+                        '"MeshRenderer"',
+                        '"DirectionalLight3D"',
+                        '"PointLight3D"',
+                        '"SpotLight3D"',
+                    )
+                ):
                     return True
             except Exception:
                 pass

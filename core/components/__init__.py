@@ -30,6 +30,7 @@ from core.components.steering import (
     SeparationBehavior, CohesionBehavior, AlignmentBehavior,
 )
 from core.components.light import PointLight2D, SpotLight2D, LightOccluder2D
+from core.components.light3d import DirectionalLight3D, PointLight3D, SpotLight3D
 
 __all__ = [
     "Transform", "Transform3D", "CameraComponent", "Camera3D", "MeshRenderer", "Rigidbody2D",
@@ -48,4 +49,5 @@ __all__ = [
     "SeekBehavior", "FleeBehavior", "ArriveBehavior", "WanderBehavior",
     "SeparationBehavior", "CohesionBehavior", "AlignmentBehavior",
     "PointLight2D", "SpotLight2D", "LightOccluder2D",
+    "DirectionalLight3D", "PointLight3D", "SpotLight3D",
 ]

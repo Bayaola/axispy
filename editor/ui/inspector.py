@@ -1,7 +1,12 @@
 from PyQt6.QtWidgets import QDockWidget, QWidget, QVBoxLayout, QLabel, QFormLayout, QLineEdit, QDoubleSpinBox, QPushButton, QMenu, QFileDialog, QMessageBox, QScrollArea, QCheckBox, QHBoxLayout, QComboBox, QDialog, QDialogButtonBox, QGroupBox, QSpinBox, QListWidget, QListWidgetItem, QColorDialog, QToolButton, QInputDialog, QAbstractButton
 from PyQt6.QtGui import QCursor, QPixmap, QPainter, QPen, QColor, QIcon, QFont
 from PyQt6.QtCore import Qt, QDir, QSize, QRect, pyqtSignal, QTimer
-from core.components import Transform, CameraComponent, SpriteRenderer, Rigidbody2D, BoxCollider2D, CircleCollider2D, PolygonCollider2D, AnimatorComponent, ParticleEmitterComponent, TilemapComponent
+from core.components import (
+    Transform, Transform3D, CameraComponent, Camera3D, MeshRenderer,
+    SpriteRenderer, Rigidbody2D, BoxCollider2D, CircleCollider2D, PolygonCollider2D,
+    AnimatorComponent, ParticleEmitterComponent, TilemapComponent,
+    DirectionalLight3D, PointLight3D, SpotLight3D,
+)
 from core.components.ui import (
     TextRenderer, ButtonComponent, TextInputComponent, SliderComponent,
     ProgressBarComponent, CheckBoxComponent, ImageRenderer,
@@ -43,6 +48,7 @@ from editor.ui.component_editor import (
     TextField,
     UndoableDoubleSpinBox,
     UndoableLineEdit,
+    Vec3Field,
 )
 
 class AnimationClipEditorDialog(QDialog):
@@ -458,8 +464,10 @@ class InspectorDock(QDockWidget):
         ordered_common_types = []
         if Transform in common_types:
             ordered_common_types.append(Transform)
+        if Transform3D in common_types:
+            ordered_common_types.append(Transform3D)
         for comp_type in first_entity.components.keys():
-            if comp_type != Transform and comp_type in common_types:
+            if comp_type not in (Transform, Transform3D) and comp_type in common_types:
                 ordered_common_types.append(comp_type)
         remaining = [comp_type for comp_type in common_types if comp_type not in ordered_common_types]
         remaining.sort(key=lambda comp_type: comp_type.__name__)
@@ -469,8 +477,14 @@ class InspectorDock(QDockWidget):
             components = [e.components[comp_type] for e in self.current_entities]
             if comp_type == Transform:
                 self.add_transform_ui(components)
+            elif comp_type == Transform3D:
+                self.add_transform3d_ui(components)
             elif comp_type == CameraComponent:
                 self.add_camera_ui(components)
+            elif comp_type == Camera3D:
+                self.add_camera3d_ui(components)
+            elif comp_type == MeshRenderer:
+                self.add_mesh_renderer_ui(components)
             elif comp_type == SpriteRenderer:
                 self.add_sprite_ui(components)
             elif comp_type == ScriptComponent:
@@ -549,6 +563,12 @@ class InspectorDock(QDockWidget):
                 self.add_spot_light_ui(components)
             elif comp_type == LightOccluder2D:
                 self.add_light_occluder_ui(components)
+            elif comp_type == DirectionalLight3D:
+                self.add_directional_light3d_ui(components)
+            elif comp_type == PointLight3D:
+                self.add_point_light3d_ui(components)
+            elif comp_type == SpotLight3D:
+                self.add_spot_light3d_ui(components)
 
         # Add Component Button
         self.add_btn = QPushButton("Add Component")
@@ -751,6 +771,12 @@ class InspectorDock(QDockWidget):
         "PointLight2D": ("fa5s.lightbulb", "#ffd700"),
         "SpotLight2D": ("fa5s.caret-down", "#ffd700"),
         "LightOccluder2D": ("fa5s.square", "#8b8b8b"),
+        "Transform3D": ("fa5s.cube", None),
+        "Camera3D": ("fa5s.video", "#78c878"),
+        "MeshRenderer": ("fa5s.cubes", "#64b4ff"),
+        "DirectionalLight3D": ("fa5s.sun", "#ffd700"),
+        "PointLight3D": ("fa5s.lightbulb", "#ffd700"),
+        "SpotLight3D": ("fa5s.bullseye", "#ffd700"),
     }
 
     def _add_component_section(self, name, component_type, count, content_widget):
@@ -1046,6 +1072,34 @@ class InspectorDock(QDockWidget):
             actions_added = True
         else:
             nav_menu.deleteLater()
+
+        # 3D Submenu
+        menu_3d = menu.addMenu(self._component_icon("fa5s.cube", "#64b4ff"), "3D")
+        actions_3d_added = False
+
+        if all(Transform3D not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.cube", "#64b4ff"), "Transform 3D", lambda: self.batch_add_component(Transform3D))
+            actions_3d_added = True
+        if all(MeshRenderer not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.cubes", "#64b4ff"), "Mesh Renderer", lambda: self.batch_add_component(MeshRenderer))
+            actions_3d_added = True
+        if all(Camera3D not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.video", "#78c878"), "Camera 3D", lambda: self.batch_add_component(Camera3D))
+            actions_3d_added = True
+        if all(DirectionalLight3D not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.sun", "#ffd700"), "Directional Light 3D", lambda: self.batch_add_component(DirectionalLight3D))
+            actions_3d_added = True
+        if all(PointLight3D not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.lightbulb", "#ffd700"), "Point Light 3D", lambda: self.batch_add_component(PointLight3D))
+            actions_3d_added = True
+        if all(SpotLight3D not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.bullseye", "#ffd700"), "Spot Light 3D", lambda: self.batch_add_component(SpotLight3D))
+            actions_3d_added = True
+
+        if actions_3d_added:
+            actions_added = True
+        else:
+            menu_3d.deleteLater()
 
         # Lighting Submenu
         light_menu = menu.addMenu(self._component_icon("fa5s.lightbulb", "#ffd700"), "Lighting")
@@ -3829,3 +3883,67 @@ class {class_name}:
             layout.addWidget(points_section)
 
         self._add_component_section("LightOccluder2D", LightOccluder2D, len(components), group)
+
+    def add_transform3d_ui(self, transforms):
+        self._build_schema_ui("Transform3D", Transform3D, transforms, (
+            Vec3Field("position", "Position", attrs=("x", "y", "z"), step=0.1, decimals=3),
+            Vec3Field("rotation", "Rotation", attrs=("rotation_x", "rotation_y", "rotation_z"), min_val=-3600.0, max_val=3600.0, step=1.0, decimals=2),
+            Vec3Field("scale", "Scale", attrs=("scale_x", "scale_y", "scale_z"), min_val=0.001, max_val=10000.0, step=0.1, decimals=3),
+        ))
+
+    def add_camera3d_ui(self, cameras):
+        self._build_schema_ui("Camera3D", Camera3D, cameras, (
+            BoolField("active", "Active"),
+            ComboField("projection", "Projection", [
+                ("Perspective", Camera3D.PROJECTION_PERSPECTIVE),
+                ("Orthographic", Camera3D.PROJECTION_ORTHOGRAPHIC),
+            ]),
+            FloatField("fov", "FOV", 1.0, 179.0, 1.0, decimals=1),
+            FloatField("ortho_size", "Ortho Size", 0.01, 10000.0, 0.5, decimals=2),
+            FloatField("near", "Near Clip", 0.001, 1000.0, 0.05, decimals=3),
+            FloatField("far", "Far Clip", 0.1, 100000.0, 10.0, decimals=1),
+            IntField("priority", "Priority", -100, 100, 1),
+            ColorField("clear_color", "Clear Color", alpha=True),
+        ))
+
+    def add_mesh_renderer_ui(self, renderers):
+        self._build_schema_ui("MeshRenderer", MeshRenderer, renderers, (
+            ComboField("primitive", "Primitive", ["cube", "plane"]),
+            TextField("mesh_path", "Mesh Path", placeholder="Optional .obj asset path"),
+            TextField("texture_path", "Texture Path", placeholder="Optional image texture path"),
+            ColorField("color", "Color", alpha=False),
+            BoolField("visible", "Visible"),
+            BoolField("double_sided", "Double Sided"),
+            BoolField("cast_shadows", "Cast Shadows"),
+            BoolField("receive_shadows", "Receive Shadows"),
+            BoolField("use_checker_fallback", "Checker Fallback"),
+        ))
+
+    def add_directional_light3d_ui(self, lights):
+        self._build_schema_ui("DirectionalLight3D", DirectionalLight3D, lights, (
+            BoolField("active", "Active"),
+            ColorField("color", "Color", alpha=False),
+            FloatField("intensity", "Intensity", 0.0, 20.0, 0.1, decimals=2),
+            FloatField("ambient_intensity", "Ambient", 0.0, 5.0, 0.05, decimals=2),
+            BoolField("cast_shadows", "Cast Shadows"),
+            FloatField("shadow_distance", "Shadow Distance", 1.0, 200.0, 1.0, decimals=1),
+            FloatField("shadow_bias", "Shadow Bias", 0.0, 0.1, 0.0005, decimals=4, tolerance=1e-5),
+        ))
+
+    def add_point_light3d_ui(self, lights):
+        self._build_schema_ui("PointLight3D", PointLight3D, lights, (
+            BoolField("active", "Active"),
+            ColorField("color", "Color", alpha=False),
+            FloatField("intensity", "Intensity", 0.0, 50.0, 0.1, decimals=2),
+            FloatField("range", "Range", 0.1, 500.0, 0.5, decimals=2),
+        ))
+
+    def add_spot_light3d_ui(self, lights):
+        self._build_schema_ui("SpotLight3D", SpotLight3D, lights, (
+            BoolField("active", "Active"),
+            ColorField("color", "Color", alpha=False),
+            FloatField("intensity", "Intensity", 0.0, 50.0, 0.1, decimals=2),
+            FloatField("range", "Range", 0.1, 500.0, 0.5, decimals=2),
+            FloatField("inner_angle", "Inner Angle", 1.0, 89.0, 1.0, decimals=1),
+            FloatField("outer_angle", "Outer Angle", 1.5, 90.0, 1.0, decimals=1),
+        ))

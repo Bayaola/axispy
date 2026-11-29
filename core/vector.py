@@ -207,4 +207,4 @@ class Vector2:
         return cls(1.0, 0.0)
 
 
-from core.math3d import Vector3, Quaternion, Matrix4  # noqa: E402, F401
+from core.math3d import Vector3, Quaternion, Matrix4, Ray  # noqa: E402, F401

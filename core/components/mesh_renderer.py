@@ -21,6 +21,8 @@ class MeshRenderer(Component):
         double_sided: bool = False,
         visible: bool = True,
         use_checker_fallback: bool = True,
+        cast_shadows: bool = True,
+        receive_shadows: bool = True,
     ):
         self.entity = None
         self.primitive = str(primitive or self.PRIMITIVE_CUBE).lower()
@@ -30,6 +32,8 @@ class MeshRenderer(Component):
         self.double_sided = bool(double_sided)
         self.visible = bool(visible)
         self.use_checker_fallback = bool(use_checker_fallback)
+        self.cast_shadows = bool(cast_shadows)
+        self.receive_shadows = bool(receive_shadows)
         self._surface: pygame.Surface | None = None
         self._loaded_texture_path: str | None = None
         if self.texture_path:

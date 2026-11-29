@@ -49,6 +49,7 @@ from core.components import (
     SeparationBehavior, CohesionBehavior, AlignmentBehavior,
 )
 from core.components.light import PointLight2D, SpotLight2D, LightOccluder2D
+from core.components.light3d import DirectionalLight3D, PointLight3D, SpotLight3D
 
 class SceneSerializer:
     _component_codecs_by_name = {}
@@ -155,6 +156,9 @@ class SceneSerializer:
         cls.register_component_codec(PointLight2D, cls._point_light_to_data, cls._point_light_from_data)
         cls.register_component_codec(SpotLight2D, cls._spot_light_to_data, cls._spot_light_from_data)
         cls.register_component_codec(LightOccluder2D, cls._light_occluder_to_data, cls._light_occluder_from_data)
+        cls.register_component_codec(DirectionalLight3D, cls._directional_light3d_to_data, cls._directional_light3d_from_data)
+        cls.register_component_codec(PointLight3D, cls._point_light3d_to_data, cls._point_light3d_from_data)
+        cls.register_component_codec(SpotLight3D, cls._spot_light3d_to_data, cls._spot_light3d_from_data)
 
     @staticmethod
     def save_animation_controller(path: str, controller: AnimationController):
@@ -458,6 +462,8 @@ class SceneSerializer:
             "double_sided": component.double_sided,
             "visible": component.visible,
             "use_checker_fallback": component.use_checker_fallback,
+            "cast_shadows": component.cast_shadows,
+            "receive_shadows": component.receive_shadows,
         }
 
     @staticmethod
@@ -470,6 +476,72 @@ class SceneSerializer:
             double_sided=data.get("double_sided", False),
             visible=data.get("visible", True),
             use_checker_fallback=data.get("use_checker_fallback", True),
+            cast_shadows=data.get("cast_shadows", True),
+            receive_shadows=data.get("receive_shadows", True),
+        )
+
+    @staticmethod
+    def _directional_light3d_to_data(component: DirectionalLight3D) -> dict:
+        return {
+            "color": list(component.color),
+            "intensity": component.intensity,
+            "ambient_intensity": component.ambient_intensity,
+            "cast_shadows": component.cast_shadows,
+            "shadow_distance": component.shadow_distance,
+            "shadow_bias": component.shadow_bias,
+            "active": component.active,
+        }
+
+    @staticmethod
+    def _directional_light3d_from_data(data: dict) -> DirectionalLight3D:
+        return DirectionalLight3D(
+            color=tuple(data.get("color", (255, 250, 240))),
+            intensity=data.get("intensity", 1.0),
+            ambient_intensity=data.get("ambient_intensity", 0.25),
+            cast_shadows=data.get("cast_shadows", True),
+            shadow_distance=data.get("shadow_distance", 18.0),
+            shadow_bias=data.get("shadow_bias", 0.0025),
+            active=data.get("active", True),
+        )
+
+    @staticmethod
+    def _point_light3d_to_data(component: PointLight3D) -> dict:
+        return {
+            "color": list(component.color),
+            "intensity": component.intensity,
+            "range": component.range,
+            "active": component.active,
+        }
+
+    @staticmethod
+    def _point_light3d_from_data(data: dict) -> PointLight3D:
+        return PointLight3D(
+            color=tuple(data.get("color", (255, 220, 180))),
+            intensity=data.get("intensity", 1.5),
+            range=data.get("range", 12.0),
+            active=data.get("active", True),
+        )
+
+    @staticmethod
+    def _spot_light3d_to_data(component: SpotLight3D) -> dict:
+        return {
+            "color": list(component.color),
+            "intensity": component.intensity,
+            "range": component.range,
+            "inner_angle": component.inner_angle,
+            "outer_angle": component.outer_angle,
+            "active": component.active,
+        }
+
+    @staticmethod
+    def _spot_light3d_from_data(data: dict) -> SpotLight3D:
+        return SpotLight3D(
+            color=tuple(data.get("color", (255, 255, 220))),
+            intensity=data.get("intensity", 2.0),
+            range=data.get("range", 16.0),
+            inner_angle=data.get("inner_angle", 20.0),
+            outer_angle=data.get("outer_angle", 35.0),
+            active=data.get("active", True),
         )
 
     @staticmethod
