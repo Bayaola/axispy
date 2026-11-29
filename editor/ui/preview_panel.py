@@ -437,7 +437,7 @@ class Model3DPreview(QWidget):
     """Renders a .glb/.gltf/.obj model through Render3DSystem into a QLabel."""
 
     _PREVIEW_SIZE = (320, 220)
-    _ZOOM_MIN = 0.25
+    _ZOOM_MIN = 0.05
     _ZOOM_MAX = 4.0
 
     def __init__(self, parent=None):
