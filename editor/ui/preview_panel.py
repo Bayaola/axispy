@@ -1,5 +1,5 @@
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel, QPushButton, QHBoxLayout, QScrollArea, QSizePolicy
-from PyQt6.QtGui import QPixmap, QIcon, QImageReader
+from PyQt6.QtGui import QPixmap, QIcon, QImage, QImageReader
 from PyQt6.QtCore import Qt, QSize, QTimer
 import pygame
 import os
@@ -32,6 +32,7 @@ class PreviewPanel(QWidget):
         self.image_extensions = ['.png', '.jpg', '.jpeg', '.bmp', '.gif']
         self.sound_extensions = ['.wav', '.ogg', '.mp3']
         self.anim_extensions = ['.anim']
+        self.model3d_extensions = ['.glb', '.gltf', '.obj']
 
     def set_file(self, file_path):
         self.clear()
@@ -55,6 +56,10 @@ class PreviewPanel(QWidget):
             self.preview_layout.addWidget(self.current_preview)
         elif ext in self.anim_extensions:
             self.current_preview = AnimationClipPreview(self)
+            self.current_preview.load(file_path)
+            self.preview_layout.addWidget(self.current_preview)
+        elif ext in self.model3d_extensions:
+            self.current_preview = Model3DPreview(self)
             self.current_preview.load(file_path)
             self.preview_layout.addWidget(self.current_preview)
         else:
@@ -326,3 +331,152 @@ class AnimationClipPreview(QWidget):
 
     def cleanup(self):
         self.timer.stop()
+
+class Model3DPreview(QWidget):
+    """Renders a .glb/.gltf/.obj model through Render3DSystem into a QLabel."""
+
+    _PREVIEW_SIZE = (320, 220)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.layout = QVBoxLayout(self)
+        self.layout.setContentsMargins(0, 0, 0, 0)
+
+        self.preview_label = QLabel("Loading 3D preview...")
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setMinimumSize(*self._PREVIEW_SIZE)
+        self.layout.addWidget(self.preview_label)
+
+        controls = QHBoxLayout()
+        self.rotate_chk = QPushButton("Pause Rotation")
+        self.rotate_chk.setCheckable(True)
+        self.rotate_chk.setChecked(True)
+        self.rotate_chk.clicked.connect(self._on_rotate_toggled)
+        controls.addWidget(self.rotate_chk)
+        controls.addStretch(1)
+        self.layout.addLayout(controls)
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+
+        self._r3d = None
+        self._anim = None
+        self._entities = []
+        self._model_tr = None
+        self._surface = None
+        self._angle = 0.0
+        self._vec3 = None
+
+    def load(self, path):
+        self.cleanup()
+        ext = os.path.splitext(path)[1].lower()
+
+        try:
+            from core.gpu_3d_renderer import Renderer3D
+            if not Renderer3D.is_available():
+                raise RuntimeError("moderngl/OpenGL is not available")
+
+            if not pygame.get_init():
+                pygame.init()
+
+            from core.components import (
+                Animator3D, Camera3D, MeshRenderer, SkinnedMeshRenderer,
+                Transform3D,
+            )
+            from core.components.light3d import DirectionalLight3D
+            from core.ecs import World
+            from core.math3d import Vector3
+            from core.systems import Animation3DSystem, Render3DSystem
+        except Exception as e:
+            self.preview_label.setText(f"3D preview unavailable: {e}")
+            return
+
+        self._vec3 = Vector3
+
+        w, h = self._PREVIEW_SIZE
+        surface = pygame.Surface((w, h))
+        self._surface = surface
+        self._r3d = Render3DSystem(target_surface=surface, use_fbo=True)
+        self._anim = Animation3DSystem()
+
+        world = World()
+        entities = []
+
+        cam_ent = world.create_entity("PreviewCamera")
+        cam_tr = cam_ent.add_component(Transform3D(x=0.0, y=0.8, z=4.0))
+        cam_tr.look_at(Vector3(0.0, 0.0, 0.0))
+        cam_ent.add_component(Camera3D(clear_color=(24, 28, 38, 255), fov=45.0))
+        entities.append(cam_ent)
+
+        light_ent = world.create_entity("PreviewLight")
+        light_ent.add_component(Transform3D())
+        light_ent.add_component(DirectionalLight3D(intensity=1.2, ambient_intensity=0.35))
+        entities.append(light_ent)
+
+        model_ent = world.create_entity("PreviewModel")
+        model_tr = model_ent.add_component(Transform3D())
+        self._model_tr = model_tr
+        if ext in (".glb", ".gltf"):
+            model_ent.add_component(SkinnedMeshRenderer(mesh_path=path))
+            model_ent.add_component(Animator3D())
+        else:
+            model_ent.add_component(MeshRenderer(mesh_path=path))
+        entities.append(model_ent)
+
+        self._entities = entities
+        if self._anim is not None:
+            self._anim.update(0.0, entities)
+        self._r3d.update(0.0, entities)
+        self._render_frame()
+        self._timer.start(50)
+
+    def _on_rotate_toggled(self, checked):
+        self.rotate_chk.setText("Resume Rotation" if checked else "Pause Rotation")
+
+    def _tick(self):
+        dt = 0.05
+        if self.rotate_chk.isChecked() and self._model_tr is not None and self._vec3 is not None:
+            self._angle = (self._angle + 45.0 * dt) % 360.0
+            self._model_tr.euler_angles = self._vec3(0.0, self._angle, 0.0)
+        if self._anim is not None:
+            self._anim.update(dt, self._entities)
+        if self._r3d is not None:
+            self._r3d.update(dt, self._entities)
+        self._render_frame()
+
+    def _render_frame(self):
+        if self._surface is None:
+            return
+        try:
+            data = pygame.image.tobytes(self._surface, "RGB")
+        except Exception:
+            return
+        w, h = self._surface.get_size()
+        image = QImage(data, w, h, w * 3, QImage.Format.Format_RGB888)
+        pixmap = QPixmap.fromImage(image)
+        scaled = pixmap.scaled(
+            self.preview_label.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.preview_label.setPixmap(scaled)
+        self.preview_label.setText("")
+
+    def cleanup(self):
+        self._timer.stop()
+        if self._r3d is not None:
+            try:
+                self._r3d.release()
+            except Exception:
+                pass
+            self._r3d = None
+        self._anim = None
+        self._entities = []
+        self._model_tr = None
+        self._surface = None
+        self._angle = 0.0
+        self._vec3 = None
+
+    def resizeEvent(self, event):
+        self._render_frame()
+        super().resizeEvent(event)
