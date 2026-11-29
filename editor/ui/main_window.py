@@ -677,7 +677,7 @@ class MainWindow(QMainWindow):
         dimension = "3d" if self._scene_is_3d() else "2d"
         kwargs = {}
         if kind in ("skinned_mesh", "mesh_object"):
-            filt = "3D Models (*.glb *.gltf *.obj)" if kind == "mesh_object" else "glTF Models (*.glb *.gltf)"
+            filt = "3D Models (*.glb *.gltf)" if kind == "skinned_mesh" else "Wavefront OBJ (*.obj)"
             default_dir = self.project_path or ""
             path, _ = QFileDialog.getOpenFileName(self, "Select Model", default_dir, filt)
             if not path:
@@ -709,9 +709,9 @@ class MainWindow(QMainWindow):
         self.on_entity_selected()
         self.viewport.mark_dirty()
 
-    def instantiate_model(self, path: str):
+    def instantiate_model(self, path: str, parent=None):
         """Spawn a model entity at the current view center (asset manager entry point)."""
-        self._spawn_model(path, position=self._spawn_position())
+        self._spawn_model(path, position=self._spawn_position(), parent=parent)
 
     def _on_model_dropped(self, path: str, x: float, y: float):
         dimension = "3d" if self._scene_is_3d() else "2d"
@@ -724,7 +724,7 @@ class MainWindow(QMainWindow):
                 position = self._spawn_position()
         self._spawn_model(path, position=position)
 
-    def _spawn_model(self, path: str, position=None):
+    def _spawn_model(self, path: str, position=None, parent=None):
         from core import factories
         dimension = "3d" if self._scene_is_3d() else "2d"
         ext = os.path.splitext(path)[1].lower()
@@ -732,7 +732,7 @@ class MainWindow(QMainWindow):
         try:
             entity = factories.spawn_by_kind(
                 self.scene.world, kind, dimension, args=(path,),
-                position=position, mesh_path=path,
+                position=position, parent=parent, mesh_path=path,
             )
         except Exception as e:
             QMessageBox.critical(self, "Import Failed", str(e))

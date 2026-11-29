@@ -268,7 +268,7 @@ def creation_options(dimension: str) -> list[dict]:
             ]},
             {"label": "Particle Emitter 3D", "icon": "fa5s.magic", "kind": "particles3d"},
             {"label": "Skinned Mesh (.glb/.gltf)…", "icon": "fa5s.project-diagram", "kind": "skinned_mesh"},
-            {"label": "Mesh Object (.obj/.gltf)…", "icon": "fa5s.file-import", "kind": "mesh_object"},
+            {"label": "Mesh Object (.obj)…", "icon": "fa5s.file-import", "kind": "mesh_object"},
             {"label": "Physics Object 3D", "icon": "fa5s.magnet", "submenu": [
                 {"label": "Cube + Rigidbody", "kind": "physics3d", "args": ("cube",)},
                 {"label": "Sphere + Rigidbody", "kind": "physics3d", "args": ("sphere",)},

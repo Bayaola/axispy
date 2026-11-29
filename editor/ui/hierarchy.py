@@ -86,14 +86,31 @@ class HierarchyDock(QDockWidget):
             
         return new_name
 
+    _MODEL_DROP_EXTS = (".glb", ".gltf", ".obj")
+
+    def _model_paths_from_mime(self, mime):
+        if not mime or not mime.hasUrls():
+            return []
+        paths = []
+        for url in mime.urls():
+            local = url.toLocalFile()
+            if local and local.lower().endswith(self._MODEL_DROP_EXTS):
+                paths.append(local)
+        return paths
+
+    def _accepts_drop(self, mime) -> bool:
+        if mime.hasUrls():
+            return bool(self._model_paths_from_mime(mime))
+        return mime.hasFormat("application/x-qabstractitemmodeldatalist")
+
     def dragEnterEvent(self, event):
-        if event.mimeData().hasFormat("application/x-qabstractitemmodeldatalist"):
+        if self._accepts_drop(event.mimeData()):
             event.accept()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if event.mimeData().hasFormat("application/x-qabstractitemmodeldatalist"):
+        if self._accepts_drop(event.mimeData()):
             event.accept()
         else:
             event.ignore()
@@ -174,6 +191,12 @@ class HierarchyDock(QDockWidget):
                 
         self.tree.blockSignals(False)
 
+    def _spawn_dropped_model(self, path: str, parent_entity=None):
+        mw = self.main_window
+        if mw is None or not hasattr(mw, "instantiate_model"):
+            return
+        mw.instantiate_model(path, parent=parent_entity)
+
     def _get_entity_from_item(self, item):
         if not item:
             return None
@@ -183,6 +206,19 @@ class HierarchyDock(QDockWidget):
         return self.scene.world.get_entity_by_id(entity_id)
 
     def dropEvent(self, event):
+        # External file drop: spawn model entities, ignore other file types
+        if event.mimeData().hasUrls():
+            model_paths = self._model_paths_from_mime(event.mimeData())
+            if not model_paths:
+                event.ignore()
+                return
+            target_item = self.tree.itemAt(event.position().toPoint())
+            target_entity = self._get_entity_from_item(target_item) if target_item else None
+            for path in model_paths:
+                self._spawn_dropped_model(path, target_entity)
+            event.acceptProposedAction()
+            return
+
         # Get the dragged item before Qt can interfere
         dragged_item = self.tree.currentItem()
         if not dragged_item:
@@ -389,7 +425,7 @@ class HierarchyDock(QDockWidget):
         dimension = self._scene_dimension()
         kwargs = {}
         if kind in ("skinned_mesh", "mesh_object"):
-            filt = "3D Models (*.glb *.gltf *.obj)" if kind == "mesh_object" else "glTF Models (*.glb *.gltf)"
+            filt = "Wavefront OBJ (*.obj)" if kind == "mesh_object" else "glTF Models (*.glb *.gltf)"
             default_dir = getattr(self.main_window, "project_path", "") or ""
             path, _ = QFileDialog.getOpenFileName(self, "Select Model", default_dir, filt)
             if not path:
