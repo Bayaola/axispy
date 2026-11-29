@@ -589,6 +589,7 @@ class ResourceManager:
             }
 
         from core.components.sprite_renderer import SpriteRenderer
+        from core.components.mesh_renderer import MeshRenderer
         from core.components.sound import SoundComponent
         from core.components.ui import TextRenderer, ImageRenderer
         from core.components.animator import AnimatorComponent
@@ -606,6 +607,9 @@ class ResourceManager:
             for comp in comps.values():
                 if isinstance(comp, SpriteRenderer) and comp.image_path:
                     image_paths.add(comp.image_path)
+
+                elif isinstance(comp, MeshRenderer) and comp.texture_path:
+                    image_paths.add(comp.texture_path)
 
                 elif isinstance(comp, ImageRenderer) and comp.image_path:
                     image_paths.add(comp.image_path)

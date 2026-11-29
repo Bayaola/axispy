@@ -10,7 +10,10 @@ from core.resources import ResourceManager
 _serializer_logger = get_logger("serializer")
 from core.components import (
     Transform,
+    Transform3D,
     CameraComponent,
+    Camera3D,
+    MeshRenderer,
     SpriteRenderer,
     AnimatorComponent,
     ScriptComponent,
@@ -108,7 +111,10 @@ class SceneSerializer:
             return
         cls._default_codecs_registered = True
         cls.register_component_codec(Transform, cls._transform_to_data, cls._transform_from_data)
+        cls.register_component_codec(Transform3D, cls._transform3d_to_data, cls._transform3d_from_data)
         cls.register_component_codec(CameraComponent, cls._camera_to_data, cls._camera_from_data)
+        cls.register_component_codec(Camera3D, cls._camera3d_to_data, cls._camera3d_from_data)
+        cls.register_component_codec(MeshRenderer, cls._mesh_renderer_to_data, cls._mesh_renderer_from_data)
         cls.register_component_codec(SpriteRenderer, cls._sprite_to_data, cls._sprite_from_data)
         cls.register_component_codec(AnimatorComponent, cls._animator_to_data, cls._animator_from_data)
         cls.register_component_codec(ScriptComponent, cls._script_to_data, cls._script_from_data)
@@ -368,6 +374,102 @@ class SceneSerializer:
             rotation=data.get("rotation", 0),
             scale_x=data.get("scale_x", 1.0),
             scale_y=data.get("scale_y", 1.0)
+        )
+
+    @staticmethod
+    def _transform3d_to_data(component: Transform3D) -> dict:
+        euler = component.euler_angles
+        return {
+            "x": component.x,
+            "y": component.y,
+            "z": component.z,
+            "rotation_x": euler.x,
+            "rotation_y": euler.y,
+            "rotation_z": euler.z,
+            "rotation_quat": component.rotation.to_tuple(),
+            "scale_x": component.scale_x,
+            "scale_y": component.scale_y,
+            "scale_z": component.scale_z,
+        }
+
+    @staticmethod
+    def _transform3d_from_data(data: dict) -> Transform3D:
+        from core.math3d import Quaternion
+        quat_data = data.get("rotation_quat")
+        rot = None
+        if isinstance(quat_data, (list, tuple)) and len(quat_data) == 4:
+            rot = Quaternion(quat_data[0], quat_data[1], quat_data[2], quat_data[3])
+        return Transform3D(
+            x=data.get("x", 0.0),
+            y=data.get("y", 0.0),
+            z=data.get("z", 0.0),
+            rotation_x=data.get("rotation_x", 0.0),
+            rotation_y=data.get("rotation_y", 0.0),
+            rotation_z=data.get("rotation_z", 0.0),
+            scale_x=data.get("scale_x", 1.0),
+            scale_y=data.get("scale_y", 1.0),
+            scale_z=data.get("scale_z", 1.0),
+            rotation=rot,
+        )
+
+    @staticmethod
+    def _camera3d_to_data(component: Camera3D) -> dict:
+        return {
+            "active": component.active,
+            "projection": component.projection,
+            "fov": component.fov,
+            "ortho_size": component.ortho_size,
+            "near": component.near,
+            "far": component.far,
+            "priority": component.priority,
+            "viewport_x": component.viewport_x,
+            "viewport_y": component.viewport_y,
+            "viewport_width": component.viewport_width,
+            "viewport_height": component.viewport_height,
+            "clear_color": list(component.clear_color),
+        }
+
+    @staticmethod
+    def _camera3d_from_data(data: dict) -> Camera3D:
+        return Camera3D(
+            active=data.get("active", True),
+            projection=data.get("projection", "perspective"),
+            fov=data.get("fov", 60.0),
+            ortho_size=data.get("ortho_size", 5.0),
+            near=data.get("near", 0.1),
+            far=data.get("far", 1000.0),
+            priority=data.get("priority", 0),
+            viewport_x=data.get("viewport_x", 0.0),
+            viewport_y=data.get("viewport_y", 0.0),
+            viewport_width=data.get("viewport_width", 1.0),
+            viewport_height=data.get("viewport_height", 1.0),
+            clear_color=tuple(data.get("clear_color", (33, 33, 45, 255))),
+        )
+
+    @staticmethod
+    def _mesh_renderer_to_data(component: MeshRenderer) -> dict:
+        mesh_path = getattr(component, "mesh_path", None)
+        tex_path = getattr(component, "texture_path", None)
+        return {
+            "primitive": component.primitive,
+            "mesh_path": ResourceManager.portable_path(mesh_path) if mesh_path else mesh_path,
+            "texture_path": ResourceManager.portable_path(tex_path) if tex_path else tex_path,
+            "color": list(component.color),
+            "double_sided": component.double_sided,
+            "visible": component.visible,
+            "use_checker_fallback": component.use_checker_fallback,
+        }
+
+    @staticmethod
+    def _mesh_renderer_from_data(data: dict) -> MeshRenderer:
+        return MeshRenderer(
+            primitive=data.get("primitive", "cube"),
+            mesh_path=data.get("mesh_path", None),
+            texture_path=data.get("texture_path", None),
+            color=tuple(data.get("color", (255, 255, 255))),
+            double_sided=data.get("double_sided", False),
+            visible=data.get("visible", True),
+            use_checker_fallback=data.get("use_checker_fallback", True),
         )
 
     @staticmethod

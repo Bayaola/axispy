@@ -6,7 +6,7 @@ from PyQt6.QtGui import QImage, QPainter
 from PyQt6.QtCore import QTimer, Qt, pyqtSignal, QSize
 import qtawesome as qta
 from core.scene import Scene
-from core.systems import RenderSystem, AnimationSystem, ParticleSystem
+from core.systems import RenderSystem, Render3DSystem, AnimationSystem, ParticleSystem
 from core.systems.physics_system import PhysicsSystem
 from core.systems.script_system import ScriptSystem
 from core.systems.audio_system import AudioSystem
@@ -17,9 +17,9 @@ from core.systems.timer_system import TimerSystem
 from core.systems.event_dispatch_system import EventDispatchSystem
 from core.systems.lighting_system import LightingSystem
 from core.serializer import SceneSerializer
-from core.components import Transform, CameraComponent, SpriteRenderer, BoxCollider2D, CircleCollider2D, PolygonCollider2D, TilemapComponent
+from core.components import Transform, Transform3D, CameraComponent, Camera3D, MeshRenderer, SpriteRenderer, BoxCollider2D, CircleCollider2D, PolygonCollider2D, TilemapComponent
 from core.components.light import PointLight2D, SpotLight2D, LightOccluder2D
-from core.vector import Vector2
+from core.vector import Vector2, Vector3
 from core.input import Input
 from core.input_map import InputMap
 from editor.ui.gizmo import Gizmo
@@ -149,6 +149,8 @@ class PygameViewport(QWidget):
         self.ui_system = UISystem()
         self.render_system = RenderSystem(self.surface)
         self.render_system.use_camera_components = False
+        self.render3d_system = Render3DSystem(target_surface=self.surface, use_fbo=True)
+        self.render3d_system.use_camera_components = False
         self.lighting_system = LightingSystem(self.surface, self.project_config)
         self.lighting_system.enabled = True
         
@@ -182,6 +184,13 @@ class PygameViewport(QWidget):
         self.camera_zoom = 1.0
         self.panning = False
         self.last_mouse_pos = None
+
+        # 3D editor orbit camera
+        self._orbit_yaw = 35.0
+        self._orbit_pitch = 22.0
+        self._orbit_distance = 4.2
+        self._orbit_target = Vector3(0.0, 0.0, 0.0)
+        self._sync_editor_camera_3d()
 
         # Enable mouse tracking to receive mouse move events even without button press
         self.setMouseTracking(True)
@@ -262,9 +271,29 @@ class PygameViewport(QWidget):
             self.tilemap_active_layer = 0
         self.mark_dirty()
 
+    def _is_3d_scene(self) -> bool:
+        if not self.scene or not self.scene.world:
+            return False
+        cache = getattr(self.scene.world, "_component_cache", {})
+        return bool(cache.get(MeshRenderer) or cache.get(Camera3D) or cache.get(Transform3D))
+
+    def _sync_editor_camera_3d(self):
+        yaw = math.radians(self._orbit_yaw)
+        pitch = math.radians(max(-89.0, min(89.0, self._orbit_pitch)))
+        dist = max(0.5, float(self._orbit_distance))
+        cos_p = math.cos(pitch)
+        eye = Vector3(
+            self._orbit_target.x + dist * cos_p * math.sin(yaw),
+            self._orbit_target.y + dist * math.sin(pitch),
+            self._orbit_target.z + dist * cos_p * math.cos(yaw),
+        )
+        self.render3d_system.editor_eye = eye
+        self.render3d_system.editor_target = self._orbit_target.copy()
+
     def bind_scene(self, scene: Scene):
         self.scene = scene
         self.render_system.surface = self.surface
+        self.render3d_system.target_surface = self.surface
         self.lighting_system.surface = self.surface
         scene.world.systems = [
             system for system in scene.world.systems
@@ -280,6 +309,7 @@ class PygameViewport(QWidget):
                     EventDispatchSystem,
                     AnimationSystem,
                     ParticleSystem,
+                    Render3DSystem,
                     RenderSystem,
                     UISystem,
                     LightingSystem,
@@ -289,6 +319,7 @@ class PygameViewport(QWidget):
         scene.world.add_system(self.animation_system)
         scene.world.add_system(self.particle_system)
         scene.world.add_system(self.ui_system)
+        scene.world.add_system(self.render3d_system)
         scene.world.add_system(self.render_system)
         scene.world.add_system(self.lighting_system)
         self.apply_scene_view_state(getattr(scene, "editor_view_state", {}))
@@ -681,6 +712,7 @@ class PygameViewport(QWidget):
         # Switch render system to use camera components
         self.render_system.use_camera_components = True
         self.render_system.skip_ui_render = False
+        self.render3d_system.use_camera_components = True
         # Clear editor camera override so lighting uses camera components
         self.lighting_system.editor_camera_x = None
         self.lighting_system.editor_camera_y = None
@@ -747,6 +779,7 @@ class PygameViewport(QWidget):
         # Restore editor render mode
         self.render_system.use_camera_components = False
         self.render_system.skip_ui_render = True
+        self.render3d_system.use_camera_components = False
         self.selected_entities = []
         self.mark_dirty()
         if hasattr(self, 'btn_play'):
@@ -800,7 +833,11 @@ class PygameViewport(QWidget):
             self.scene.update(1/60.0)
             
         # Draw game resolution boundary and render UI inside it
-        if hasattr(self, 'game_resolution') and self.game_resolution:
+        if self._is_3d_scene():
+            if self.scene:
+                rect = pygame.Rect(0, 0, self.surface.get_width(), self.surface.get_height())
+                self.render_system.render_ui(self.scene.world.entities, viewport_rect=rect)
+        elif hasattr(self, 'game_resolution') and self.game_resolution:
             tl_x, tl_y = self._world_to_screen(0.0, 0.0)
             br_x, br_y = self._world_to_screen(float(self.game_resolution[0]), float(self.game_resolution[1]))
             rect = pygame.Rect(
@@ -1092,6 +1129,8 @@ class PygameViewport(QWidget):
             # Update the render system and lighting system with the new surface
             if self.render_system:
                 self.render_system.surface = self.surface
+            if self.render3d_system:
+                self.render3d_system.target_surface = self.surface
             if self.lighting_system:
                 self.lighting_system.surface = self.surface
         self.mark_dirty()
@@ -2302,12 +2341,17 @@ class PygameViewport(QWidget):
         if self.panning and self.last_mouse_pos:
             dx = event.position().x() - self.last_mouse_pos.x()
             dy = event.position().y() - self.last_mouse_pos.y()
-            self.camera_x -= dx / self.camera_zoom
-            self.camera_y -= dy / self.camera_zoom
-            
-            if self.render_system:
-                self.render_system.camera_x = self.camera_x
-                self.render_system.camera_y = self.camera_y
+            if self._is_3d_scene():
+                self._orbit_yaw -= dx * 0.45
+                self._orbit_pitch = max(-89.0, min(89.0, self._orbit_pitch + dy * 0.45))
+                self._sync_editor_camera_3d()
+            else:
+                self.camera_x -= dx / self.camera_zoom
+                self.camera_y -= dy / self.camera_zoom
+
+                if self.render_system:
+                    self.render_system.camera_x = self.camera_x
+                    self.render_system.camera_y = self.camera_y
                 
         elif self.dragging and self.selected_entities and self.last_mouse_pos:
             dx = (event.position().x() - self.last_mouse_pos.x()) / self.camera_zoom
@@ -2403,6 +2447,14 @@ class PygameViewport(QWidget):
             dx = 1 if event.angleDelta().x() > 0 else (-1 if event.angleDelta().x() < 0 else 0)
             self._pie_event_queue.append(SimpleNamespace(type=pygame.MOUSEWHEEL, x=dx, y=dy))
             event.accept()
+            return
+
+        if self._is_3d_scene():
+            factor = 0.9 if event.angleDelta().y() > 0 else 1.1
+            self._orbit_distance = max(0.8, min(100.0, self._orbit_distance * factor))
+            self._sync_editor_camera_3d()
+            self.mark_dirty()
+            super().wheelEvent(event)
             return
 
         zoom_factor = 1.1 if event.angleDelta().y() > 0 else 0.9

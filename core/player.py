@@ -7,7 +7,7 @@ import math
 import time
 from collections import deque
 from core.scene import Scene
-from core.systems import RenderSystem, AnimationSystem, ParticleSystem, LightingSystem
+from core.systems import RenderSystem, Render3DSystem, AnimationSystem, ParticleSystem, LightingSystem
 from core.systems.physics_system import PhysicsSystem
 from core.systems.script_system import ScriptSystem
 from core.systems.audio_system import AudioSystem
@@ -26,6 +26,7 @@ from core.resources import ResourceManager
 from core.scene_transition import SceneTransition
 from core.logger import get_logger
 from core.gpu_renderer import GPURenderer
+from core.gpu_3d_renderer import Renderer3D
 
 # Check if running in editor mode
 EDITOR_MODE = os.environ.get("AXISPY_EDITOR_MODE") == "1"
@@ -54,6 +55,8 @@ class RuntimePlayer:
         self.web_mode = web_mode
         self.gpu_acceleration = gpu_acceleration
         self.gpu_renderer: GPURenderer | None = None
+        self.renderer_3d: Renderer3D | None = None
+        self.use_3d_mode: bool = False
         self.project_dir = ""
         self.project_config: dict = {}
 
@@ -91,6 +94,7 @@ class RuntimePlayer:
         self.timer_system = None
         self.event_dispatch_system = None
         self.render_system = None
+        self.render3d_system = None
         self.lighting_system = None
 
         # Scene state
@@ -199,7 +203,24 @@ class RuntimePlayer:
         audio_buffer = 4096
         pygame.mixer.pre_init(44100, -16, 2, audio_buffer)
 
+    def _detect_3d_mode(self) -> bool:
+        if self.web_mode or not Renderer3D.is_available():
+            return False
+        if str(self.project_config.get("mode", "")).lower() == "3d":
+            return True
+        if self.scene_path and os.path.exists(self.scene_path):
+            try:
+                with open(self.scene_path, "r", encoding="utf-8") as f:
+                    raw = f.read()
+                if any(tok in raw for tok in ('"Transform3D"', '"Camera3D"', '"MeshRenderer"')):
+                    return True
+            except Exception:
+                pass
+        return False
+
     def _should_use_gpu(self) -> bool:
+        if self.use_3d_mode:
+            return False
         if self.web_mode or not GPURenderer.is_available():
             return False
         if self.gpu_acceleration is not None:
@@ -223,6 +244,32 @@ class RuntimePlayer:
                 icon_surface = pygame.image.load(self.game_icon_path)
             except Exception as e:
                 _player_logger.warning("Failed to load game icon", path=self.game_icon_path, error=str(e))
+
+        if self.use_3d_mode and os.environ.get("SDL_VIDEODRIVER", "").lower() != "dummy":
+            try:
+                pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
+                pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
+                pygame.display.gl_set_attribute(
+                    pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE
+                )
+                pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
+                self.flags = pygame.OPENGL | pygame.DOUBLEBUF
+                if self.window_resizable:
+                    self.flags |= pygame.RESIZABLE
+                if self.window_fullscreen:
+                    self.flags |= pygame.FULLSCREEN
+                self.screen = pygame.display.set_mode((self.window_width, self.window_height), self.flags)
+                if icon_surface is not None:
+                    try:
+                        pygame.display.set_icon(icon_surface)
+                    except Exception as e:
+                        _player_logger.warning("Failed to set game icon", path=self.game_icon_path, error=str(e))
+                pygame.display.set_caption(self.window_title)
+                self.renderer_3d = Renderer3D.create_from_current_context()
+                return
+            except Exception as e:
+                _player_logger.warning("OpenGL 3D display init failed, falling back to standalone FBO", error=str(e))
+                self.renderer_3d = None
 
         if self._should_use_gpu():
             try:
@@ -266,7 +313,11 @@ class RuntimePlayer:
         self.event_dispatch_system = EventDispatchSystem()
 
         self.use_virtual_surface = self.stretch_mode != "disabled"
-        if self.gpu_renderer is not None:
+        if self.renderer_3d is not None:
+            surf_w, surf_h = self._display_size()
+            self.use_virtual_surface = False
+            self.render_surface = pygame.Surface((max(1, surf_w), max(1, surf_h)), pygame.SRCALPHA)
+        elif self.gpu_renderer is not None:
             surf_w, surf_h = (self.design_width, self.design_height) if self.use_virtual_surface else self._display_size()
             self.render_surface = pygame.Surface((max(1, surf_w), max(1, surf_h)), pygame.SRCALPHA)
         else:
@@ -277,6 +328,11 @@ class RuntimePlayer:
         if self.web_mode:
             self.render_system.smooth_present = False
         self.lighting_system = LightingSystem(self.render_surface, self.project_config)
+        if self.renderer_3d is not None:
+            self.render3d_system = Render3DSystem(renderer=self.renderer_3d, use_fbo=False)
+            self.render3d_system.viewport_size = self._display_size()
+        else:
+            self.render3d_system = Render3DSystem(target_surface=self.render_surface, use_fbo=True)
 
     def _attach_systems(self, target_scene: Scene):
         target_scene.world.add_system(self.physics_system)
@@ -289,6 +345,7 @@ class RuntimePlayer:
         target_scene.world.add_system(self.steering_system)
         target_scene.world.add_system(self.timer_system)
         target_scene.world.add_system(self.event_dispatch_system)
+        target_scene.world.add_system(self.render3d_system)
         target_scene.world.add_system(self.render_system)
         target_scene.world.add_system(self.lighting_system)
 
@@ -809,6 +866,7 @@ class RuntimePlayer:
         self._resolve_project_dir()
         self._read_config()
         self._apply_web_overrides()
+        self.use_3d_mode = self._detect_3d_mode()
         self._init_display()
         self._create_systems()
 
@@ -865,7 +923,13 @@ class RuntimePlayer:
                 if event.type == pygame.QUIT:
                     self.running = False
                 elif event.type == pygame.VIDEORESIZE and self.window_resizable:
-                    if self.gpu_renderer is None:
+                    if self.renderer_3d is not None:
+                        self.screen = pygame.display.set_mode((event.w, event.h), self.flags)
+                        self.render3d_system.viewport_size = (max(1, event.w), max(1, event.h))
+                        self.render_surface = pygame.Surface((max(1, event.w), max(1, event.h)), pygame.SRCALPHA)
+                        self.render_system.surface = self.render_surface
+                        self.lighting_system.surface = self.render_surface
+                    elif self.gpu_renderer is None:
                         self.screen = pygame.display.set_mode((event.w, event.h), self.flags)
                         if not self.use_virtual_surface:
                             self.render_system.surface = self.screen
@@ -918,7 +982,15 @@ class RuntimePlayer:
             alpha = self.accumulator / self.fixed_dt
 
             DebugOverlay.update(frame_dt, self.scene.world)
-            if self._can_render_direct_gpu():
+            if self.renderer_3d is not None:
+                self.render_surface.fill((0, 0, 0, 0))
+                self.render3d_system.viewport_size = self._display_size()
+                self.scene.world.render(frame_dt, alpha)
+                self._scene_transition.draw(self.render_surface)
+                DebugOverlay.draw(self.render_surface)
+                self.renderer_3d.draw_overlay_surface(self.render_surface)
+                pygame.display.flip()
+            elif self._can_render_direct_gpu():
                 self._render_frame_direct_gpu(frame_dt, alpha)
             else:
                 if self.render_system.surface.get_flags() & pygame.SRCALPHA:
@@ -938,6 +1010,9 @@ class RuntimePlayer:
                 await asyncio.sleep(0)
             
         self._teardown_scene()
+        if self.render3d_system is not None:
+            self.render3d_system.release()
+            self.renderer_3d = None
         if self.gpu_renderer is not None:
             self.gpu_renderer.close()
             self.gpu_renderer = None

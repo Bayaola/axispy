@@ -13,3 +13,5 @@ aiortc>=1.14.0
 buildozer>=1.5.0
 qtawesome>=1.4.1
 cython>=3.2.4
+numpy>=2.0.0
+moderngl>=5.13.0

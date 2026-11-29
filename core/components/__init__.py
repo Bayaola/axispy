@@ -1,5 +1,8 @@
 from core.components.transform import Transform
+from core.components.transform3d import Transform3D
 from core.components.camera import CameraComponent
+from core.components.camera3d import Camera3D
+from core.components.mesh_renderer import MeshRenderer
 from core.components.rigidbody import Rigidbody2D
 from core.components.colliders import BoxCollider2D, CircleCollider2D, PolygonCollider2D
 from core.components.sprite_renderer import SpriteRenderer
@@ -29,7 +32,7 @@ from core.components.steering import (
 from core.components.light import PointLight2D, SpotLight2D, LightOccluder2D
 
 __all__ = [
-    "Transform", "CameraComponent", "Rigidbody2D",
+    "Transform", "Transform3D", "CameraComponent", "Camera3D", "MeshRenderer", "Rigidbody2D",
     "BoxCollider2D", "CircleCollider2D", "PolygonCollider2D",
     "SpriteRenderer", "AnimatorComponent", "ParticleEmitterComponent",
     "ScriptComponent", "SoundComponent",
