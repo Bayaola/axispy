@@ -10,6 +10,7 @@ from core.components import (
     CapsuleCollider3D, DirectionalLight3D, PointLight3D, SpotLight3D,
     ParticleEmitter3D, SkinnedMeshRenderer, Animator3D,
 )
+from core.components.ui import ButtonComponent
 
 
 # -- Scene dimension ---------------------------------------------------------
@@ -172,4 +173,39 @@ def test_creation_options_structure():
     assert {"primitive", "light3d", "physics3d"} <= sub_kinds
 
     opts2d = factories.creation_options("2d")
-    assert any(o["kind"] == "sprite" for o in opts2d[1]["submenu"])
+    kinds = {o.get("kind") for o in opts2d}
+    assert "empty" in kinds and "sprite" not in kinds  # sprite is nested
+    sub_kinds = {s["kind"] for o in opts2d for s in o.get("submenu", [])}
+    assert {"sprite", "sprite_physics", "ui"} <= sub_kinds
+
+
+def test_create_sprite_physics_2d():
+    from core.components import Rigidbody2D, BoxCollider2D, CircleCollider2D
+    world = Scene("w").world
+    e = factories.create_sprite_physics_2d(world, "box")
+    assert e.get_component(SpriteRenderer) is not None
+    assert e.get_component(Rigidbody2D) is not None
+    assert e.get_component(BoxCollider2D) is not None
+    assert e.get_component(CircleCollider2D) is None
+
+    e2 = factories.create_sprite_physics_2d(world, "circle")
+    assert e2.get_component(CircleCollider2D) is not None
+
+
+def test_create_ui_element():
+    from core.components.ui import TextRenderer, ButtonComponent, ImageRenderer, CheckBoxComponent
+    world = Scene("w").world
+    panel = factories.create_ui_element(world, "panel")
+    assert panel.get_component(Transform) is not None
+    assert panel.get_component(ImageRenderer) is not None
+    assert factories.create_ui_element(world, "button").get_component(ButtonComponent)
+    assert factories.create_ui_element(world, "text").get_component(TextRenderer)
+    assert factories.create_ui_element(world, "checkbox").get_component(CheckBoxComponent)
+
+
+def test_spawn_by_kind_2d_presets():
+    world = Scene("w", dimension="2d").world
+    e = factories.spawn_by_kind(world, "sprite_physics", "2d", args=("circle",))
+    assert e.get_component(SpriteRenderer) is not None
+    u = factories.spawn_by_kind(world, "ui", "2d", args=("button",))
+    assert u.get_component(ButtonComponent) is not None

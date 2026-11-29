@@ -55,6 +55,69 @@ def create_sprite(world: "World", name: str = "Sprite", color=(255, 255, 255),
     return entity
 
 
+def create_sprite_physics_2d(world: "World", shape: str = "box",
+                             name: str = "Physics Sprite",
+                             color=(200, 200, 200), width: int = 64, height: int = 64,
+                             image_path: str | None = None, position=None,
+                             body_type: str = "dynamic") -> "Entity":
+    """Create a 2D sprite with Rigidbody2D and a matching collider."""
+    from core.components import (
+        Transform, SpriteRenderer, Rigidbody2D, BoxCollider2D, CircleCollider2D,
+    )
+    entity = world.create_entity(name)
+    kwargs = {}
+    if position is not None:
+        try:
+            kwargs["x"], kwargs["y"] = float(position[0]), float(position[1])
+        except Exception:
+            pass
+    entity.add_component(Transform(**kwargs))
+    entity.add_component(SpriteRenderer(color=color, width=width, height=height,
+                                         image_path=image_path))
+    entity.add_component(Rigidbody2D(body_type=body_type))
+    if str(shape).lower() == "circle":
+        entity.add_component(CircleCollider2D(radius=min(width, height) / 2.0))
+    else:
+        entity.add_component(BoxCollider2D(width=float(width), height=float(height)))
+    return entity
+
+
+_UI_ELEMENT_SPECS = {
+    "panel": ("UI Panel", "image"),
+    "button": ("UI Button", "button"),
+    "text": ("UI Text", "text"),
+    "checkbox": ("UI Check Box", "checkbox"),
+}
+
+
+def create_ui_element(world: "World", kind: str = "panel",
+                      name: str | None = None, position=None) -> "Entity":
+    """Create a 2D UI element entity (Transform + UI component)."""
+    from core.components import Transform
+    from core.components.ui import (
+        TextRenderer, ButtonComponent, CheckBoxComponent, ImageRenderer,
+    )
+    kind = str(kind or "panel").lower()
+    label, comp_kind = _UI_ELEMENT_SPECS.get(kind, _UI_ELEMENT_SPECS["panel"])
+    entity = world.create_entity(name or label)
+    kwargs = {}
+    if position is not None:
+        try:
+            kwargs["x"], kwargs["y"] = float(position[0]), float(position[1])
+        except Exception:
+            pass
+    entity.add_component(Transform(**kwargs))
+    if comp_kind == "button":
+        entity.add_component(ButtonComponent(text="Button"))
+    elif comp_kind == "text":
+        entity.add_component(TextRenderer(text="Text"))
+    elif comp_kind == "checkbox":
+        entity.add_component(CheckBoxComponent())
+    else:
+        entity.add_component(ImageRenderer(color=(58, 66, 86), width=200.0, height=120.0))
+    return entity
+
+
 # -- 3D primitives ----------------------------------------------------------
 
 _PRIMITIVES = ("cube", "plane", "sphere", "capsule")
@@ -217,6 +280,14 @@ def creation_options(dimension: str) -> list[dict]:
         {"label": "Create Empty", "icon": "fa5s.cube", "kind": "empty"},
         {"label": "2D Object", "icon": "fa5s.image", "submenu": [
             {"label": "Sprite", "kind": "sprite"},
+            {"label": "Sprite + Box Physics", "kind": "sprite_physics", "args": ("box",)},
+            {"label": "Sprite + Circle Physics", "kind": "sprite_physics", "args": ("circle",)},
+        ]},
+        {"label": "UI Element", "icon": "fa5s.window-restore", "submenu": [
+            {"label": "Panel", "kind": "ui", "args": ("panel",)},
+            {"label": "Button", "kind": "ui", "args": ("button",)},
+            {"label": "Text", "kind": "ui", "args": ("text",)},
+            {"label": "Check Box", "kind": "ui", "args": ("checkbox",)},
         ]},
     ]
 
@@ -230,6 +301,13 @@ def spawn_by_kind(world: "World", kind: str, dimension: str,
                               position=position)
     elif kind == "sprite":
         entity = create_sprite(world, name=name or "Sprite", position=position, **kwargs)
+    elif kind == "sprite_physics":
+        entity = create_sprite_physics_2d(
+            world, shape=args[0] if args else "box",
+            name=name or "Physics Sprite", position=position, **kwargs)
+    elif kind == "ui":
+        entity = create_ui_element(world, kind=args[0] if args else "panel",
+                                   name=name, position=position)
     elif kind == "primitive":
         entity = create_primitive_3d(world, args[0] if args else "cube",
                                      name=name, position=position, **kwargs)

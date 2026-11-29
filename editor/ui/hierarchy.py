@@ -395,10 +395,17 @@ class HierarchyDock(QDockWidget):
             if not path:
                 return
             kwargs["mesh_path"] = path
+        position = None
+        if kind == "ui" and dimension == "2d":
+            try:
+                gw, gh = self.main_window.viewport.game_resolution
+                position = (gw / 2.0, gh / 2.0)
+            except Exception:
+                pass
         try:
             entity = factories.spawn_by_kind(
                 self.scene.world, kind, dimension, args=args,
-                parent=parent_entity, **kwargs,
+                parent=parent_entity, position=position, **kwargs,
             )
         except Exception as e:
             QMessageBox.critical(self, "Create Failed", str(e))

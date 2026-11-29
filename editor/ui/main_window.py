@@ -681,10 +681,18 @@ class MainWindow(QMainWindow):
             if not path:
                 return
             kwargs["mesh_path"] = path
+        position = self._spawn_position()
+        if kind == "ui" and dimension == "2d":
+            # UI elements live in screen space, not world space
+            try:
+                gw, gh = self.viewport.game_resolution
+                position = (gw / 2.0, gh / 2.0)
+            except Exception:
+                pass
         try:
             entity = factories.spawn_by_kind(
                 self.scene.world, kind, dimension, args=args,
-                position=self._spawn_position(), **kwargs,
+                position=position, **kwargs,
             )
         except Exception as e:
             QMessageBox.critical(self, "Create Failed", str(e))
