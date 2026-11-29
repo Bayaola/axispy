@@ -1,5 +1,7 @@
 import json
 import os
+import threading
+import time
 import pygame
 import pytest
 
@@ -120,3 +122,156 @@ class TestExporterRuntimePruningAndTemplates:
         exported_images = os.path.join(ctx.output_path, "project", "assets", "images")
         assert not os.path.exists(os.path.join(exported_images, "small.png"))
         assert os.path.exists(os.path.join(exported_images, "giant.png"))
+
+
+class TestWebExporter:
+    def test_web_export_avoids_duplicate_assets_excludes_build_and_creates_fallback_icon(self, tmp_path):
+        project = _make_export_project(tmp_path)
+        (project / "assets" / "images" / "hero.png").write_bytes(b"fake")
+        (project / "assets" / ".ai_cache").mkdir(parents=True)
+        (project / "assets" / ".ai_cache" / "cached.json").write_text("{}", encoding="utf-8")
+        # Simulate an output folder inside the project directory with stale artifacts
+        build_dir = project / "build"
+        (build_dir / "web" / "stale").mkdir(parents=True)
+        (build_dir / "web" / "stale" / "old.txt").write_text("old", encoding="utf-8")
+
+        ctx = WebExporter().export(str(project), str(build_dir))
+
+        # Top-level duplicate assets folder must not exist for web exports
+        assert not os.path.exists(os.path.join(ctx.output_path, "assets"))
+        assert os.path.isfile(os.path.join(ctx.output_path, "project", "assets", "images", "hero.png"))
+        assert not os.path.exists(os.path.join(ctx.output_path, "project", "assets", ".ai_cache"))
+
+        # Manifest must exclude build output directories
+        manifest_paths = {entry["path"] for entry in ctx.metadata["manifest"]["files"]}
+        assert not any(p.startswith("build/") for p in manifest_paths)
+
+        # Fallback PNG icon must exist even when project.config omits game_icon
+        icon_path = ctx.metadata["web_icon_path"]
+        assert os.path.isfile(icon_path)
+        with open(icon_path, "rb") as f:
+            assert f.read(8) == b"\x89PNG\r\n\x1a\n"
+
+    def test_web_export_with_pygbag_passes_local_icon_and_no_opt(self, tmp_path, monkeypatch):
+        project = _make_export_project(tmp_path)
+        out_dir = tmp_path / "out_pygbag"
+        exporter = WebExporter()
+
+        monkeypatch.setattr(exporter, "_resolve_module_command", lambda mod: ["python", "-m", "pygbag"])
+        monkeypatch.setenv("AXISPY_CDN_SKIP", "1")
+        captured = {}
+
+        def _fake_run(args, cwd, env, context, timeout=None):
+            captured["args"] = list(args)
+            captured["cwd"] = cwd
+            captured["timeout"] = timeout
+            web_build = os.path.join(context.output_path, "build", "web")
+            os.makedirs(web_build, exist_ok=True)
+            with open(os.path.join(web_build, "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html></html>")
+            return 0, "ok"
+
+        monkeypatch.setattr(exporter, "_run_cancellable_subprocess", _fake_run)
+        ctx = exporter.export_with_pygbag(str(project), str(out_dir))
+
+        args = captured["args"]
+        assert "--build" in args
+        assert "--no_opt" in args
+        assert "--cdn" in args
+        cdn_arg = args[args.index("--cdn") + 1]
+        assert cdn_arg == "./cdn/0.9.3/"
+        assert "--icon" in args
+        icon_arg = args[args.index("--icon") + 1]
+        assert os.path.isfile(icon_arg)
+        assert "--template" in args
+        tmpl_arg = args[args.index("--template") + 1]
+        assert os.path.isfile(tmpl_arg)
+        assert os.path.isfile(os.path.join(ctx.metadata["web_dist_path"], "index.html"))
+
+    def test_web_export_with_pygbag_supports_cancel_and_timeout(self, tmp_path, monkeypatch):
+        import sys
+        project = _make_export_project(tmp_path)
+        exporter = WebExporter()
+        monkeypatch.setenv("AXISPY_CDN_SKIP", "1")
+
+        # Fake pygbag command that sleeps until killed
+        monkeypatch.setattr(
+            exporter,
+            "_resolve_module_command",
+            lambda mod: [sys.executable, "-c", "import time,sys; print('started', flush=True); time.sleep(30)"],
+        )
+
+        # Verify cancellation terminates subprocess promptly
+        timer = threading.Timer(0.3, exporter.cancelled.set)
+        timer.start()
+        t0 = time.monotonic()
+        try:
+            with pytest.raises(ExportCancelled):
+                exporter.export_with_pygbag(str(project), str(tmp_path / "out_cancel"))
+        finally:
+            timer.cancel()
+        assert time.monotonic() - t0 < 5.0
+
+        # Verify timeout raises RuntimeError with log path
+        exporter_timeout = WebExporter()
+        monkeypatch.setattr(
+            exporter_timeout,
+            "_resolve_module_command",
+            lambda mod: [sys.executable, "-c", "import time; print('stalled', flush=True); time.sleep(30)"],
+        )
+        monkeypatch.setenv("AXISPY_PYGBAG_TIMEOUT", "0.3")
+        with pytest.raises(RuntimeError, match="pygbag build timed out"):
+            exporter_timeout.export_with_pygbag(str(project), str(tmp_path / "out_timeout"))
+
+
+    def test_bundle_cdn_runtime_downloads_manifest_and_skips_cached(self, tmp_path, monkeypatch):
+        """_bundle_cdn_runtime creates the cdn directory tree and downloads all manifest files."""
+        from unittest.mock import patch, MagicMock
+        import io
+
+        exporter = WebExporter()
+        web_build = tmp_path / "build" / "web"
+        web_build.mkdir(parents=True)
+
+        downloaded_urls = []
+
+        def _fake_urlopen(req, timeout=None):
+            url = req.full_url if hasattr(req, 'full_url') else str(req)
+            downloaded_urls.append(url)
+            resp = MagicMock()
+            resp.read.return_value = b"fake-content-" + url.encode()[-20:]
+            resp.__enter__ = lambda s: io.BytesIO(b"fake-content-" + url.encode()[-20:])
+            resp.__exit__ = lambda s, *a: None
+            return resp
+
+        with patch("urllib.request.urlopen", _fake_urlopen):
+            cdn_root = exporter._bundle_cdn_runtime(str(web_build))
+
+        # Verify cdn_root points to the right place
+        assert cdn_root.endswith(os.path.join("cdn", "0.9.3"))
+        assert os.path.isdir(cdn_root)
+
+        # Verify key files exist
+        assert os.path.isfile(os.path.join(cdn_root, "pythons.js"))
+        assert os.path.isfile(os.path.join(cdn_root, "cpython312", "main.wasm"))
+        assert os.path.isfile(os.path.join(cdn_root, "cpython312", "main.js"))
+        assert os.path.isfile(os.path.join(cdn_root, "cpython312", "main.data"))
+
+        # vt.js and xterm files should be one level up (in cdn/)
+        cdn_parent = os.path.dirname(cdn_root)  # cdn/
+        assert os.path.isfile(os.path.join(cdn_parent, "vt.js"))
+        assert os.path.isfile(os.path.join(cdn_parent, "vtx.js"))
+        assert os.path.isfile(os.path.join(cdn_parent, "vt", "xterm.js"))
+
+        # Package index and wheel should also be in cdn/
+        assert os.path.isfile(os.path.join(cdn_parent, "index-0.9.3-cp312.json"))
+        assert os.path.isdir(os.path.join(cdn_parent, "cp312"))
+
+        # All manifest entries should have been downloaded
+        assert len(downloaded_urls) == len(exporter._CDN_MANIFEST)
+
+        # Second call should skip all files (already cached)
+        downloaded_urls.clear()
+        with patch("urllib.request.urlopen", _fake_urlopen):
+            exporter._bundle_cdn_runtime(str(web_build))
+        assert len(downloaded_urls) == 0, "Cached files should be skipped"

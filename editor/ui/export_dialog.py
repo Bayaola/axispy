@@ -239,18 +239,19 @@ class ExportDialog(QDialog):
             return
         os.makedirs(output_path, exist_ok=True)
         build_mode = self.build_mode_combo.currentText()
-        exporter_type = self._exporter_by_name[target_name]
         if target_name == "Mobile":
             output_format = self.mobile_format_combo.currentText().lower()
-            exporter = exporter_type(build_mode=build_mode, output_format=output_format)
+            exporter = MobileExporter(build_mode=build_mode, output_format=output_format)
         elif target_name == "Desktop":
             desktop_target_os = self.desktop_target_os_combo.currentText().lower()
-            exporter = exporter_type(build_mode=build_mode, target_os=desktop_target_os)
+            exporter = DesktopExporter(build_mode=build_mode, target_os=desktop_target_os)
         elif target_name == "Server":
             server_target_os = self.server_target_os_combo.currentText().lower()
-            exporter = exporter_type(build_mode=build_mode, target_os=server_target_os)
+            exporter = ServerExporter(build_mode=build_mode, target_os=server_target_os)
+        elif target_name == "Web":
+            exporter = WebExporter(build_mode=build_mode)
         else:
-            exporter = exporter_type(build_mode=build_mode)
+            raise ValueError(f"Unsupported export target: {target_name}")
 
         self.export_button.setEnabled(False)
         self.stop_export_button.setVisible(True)
@@ -407,9 +408,13 @@ class ExportDialog(QDialog):
         self.status_label.setText("Server stopped.")
 
     def _on_close(self):
+        if self._current_exporter is not None:
+            self._current_exporter.cancelled.set()
         self._stop_server()
         self.reject()
 
     def closeEvent(self, event):
+        if self._current_exporter is not None:
+            self._current_exporter.cancelled.set()
         self._stop_server()
         super().closeEvent(event)

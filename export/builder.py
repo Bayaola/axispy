@@ -8,9 +8,13 @@ import os
 import re
 import shutil
 import platform
+import struct
 import subprocess
 import sys
 import threading
+import time
+import urllib.request
+import zlib
 from core.logger import get_logger
 
 
@@ -225,6 +229,18 @@ class WebTemplateRegistry:
             '    platform.window.transfer.hidden = True\n'
             '    platform.window.canvas.style.visibility = "visible"\n'
             '\n'
+            '    import os as _os\n'
+            '    _cdn_cfg = "{{cookiecutter.cdn}}"\n'
+            '    if _cdn_cfg and not _cdn_cfg.startswith(("http://", "https://", "//")):\n'
+            '        _href = platform.window.location.href.split("?", 1)[0].split("#", 1)[0]\n'
+            '        _base_dir = _href.rsplit("/", 1)[0] + "/"\n'
+            '        _cdn_rel = _cdn_cfg.rstrip("/")\n'
+            '        if "/0." in _cdn_rel:\n'
+            '            _pkg_rel = _cdn_rel.rsplit("/", 1)[0] + "/"\n'
+            '        else:\n'
+            '            _pkg_rel = _cdn_rel + "/"\n'
+            '        _os.environ.setdefault("PYGPI", _base_dir + _pkg_rel)\n'
+            '\n'
             '    bundle = "{{cookiecutter.archive}}"\n'
             '    appdir = Path(f"/data/data/{bundle}")\n'  # noqa — raw brace intentional
             '    appdir.mkdir()\n'
@@ -288,6 +304,32 @@ class WebTemplateRegistry:
             '--><script type="application/javascript">\n'
             '// END BLOCK\n'
             '\n'
+            '(function() {\n'
+            '    var _cdnUrl = new URL("{{cookiecutter.cdn}}", window.location.href).href;\n'
+            '    var _pkgBase = _cdnUrl.replace(/0\\.[^/]+\\/?$/, "");\n'
+            '    var _prefixes = ["https://pygame-web.github.io/cdn/", "http://pygame-web.github.io/cdn/"];\n'
+            '    var _origFetch = window.fetch.bind(window);\n'
+            '    function _rewriteCdnUrl(u) {\n'
+            '        for (var i = 0; i < _prefixes.length; i++) {\n'
+            '            if (u.indexOf(_prefixes[i]) === 0) {\n'
+            '                return _pkgBase + u.slice(_prefixes[i].length);\n'
+            '            }\n'
+            '        }\n'
+            '        return u;\n'
+            '    }\n'
+            '    window.fetch = function(input, init) {\n'
+            '        if (typeof input === "string") {\n'
+            '            input = _rewriteCdnUrl(input);\n'
+            '        } else if (typeof Request !== "undefined" && input instanceof Request) {\n'
+            '            var rewritten = _rewriteCdnUrl(input.url);\n'
+            '            if (rewritten !== input.url) {\n'
+            '                input = new Request(rewritten, input);\n'
+            '            }\n'
+            '        }\n'
+            '        return _origFetch(input, init);\n'
+            '    };\n'
+            '})();\n'
+            '\n'
             'config = {\n'
             '    xtermjs : "{{cookiecutter.xtermjs}}" ,\n'
             '    _sdl2 : "canvas",\n'
@@ -298,7 +340,7 @@ class WebTemplateRegistry:
             '    can_close : {{cookiecutter.can_close}},\n'
             '    archive : "{{cookiecutter.archive}}",\n'
             '    gui_debug : 2,\n'
-            '    cdn : "{{cookiecutter.cdn}}",\n'
+            '    cdn : new URL("{{cookiecutter.cdn}}", window.location.href).href,\n'
             '    autorun : {{cookiecutter.autorun}},\n'
             '    PYBUILD : "{{cookiecutter.PYBUILD}}",\n'
             f'    fb_ar   : {fb_ar},\n'
@@ -348,7 +390,6 @@ class WebTemplateRegistry:
 
         template += (
             '    </style>\n'
-            '    <script src="{{cookiecutter.cdn}}/browserfs.min.js"></script>\n'
             '</head>\n'
             '\n'
             '<body>\n'
@@ -503,7 +544,10 @@ class Exporter:
         os.makedirs(context.output_path, exist_ok=True)
 
     def _capture_manifest(self, context: BuildContext):
-        manifest = self._collect_file_manifest(context.project_path)
+        manifest = self._collect_file_manifest(
+            context.project_path,
+            excluded_paths={context.output_path},
+        )
         manifest_path = os.path.join(context.output_path, "build_manifest.json")
         with open(manifest_path, "w", encoding="utf-8") as file:
             json.dump(manifest, file, indent=2)
@@ -577,17 +621,29 @@ class Exporter:
             return ""
 
     def _prepare_web_icon(self, icon_path: str, output_path: str):
-        if not icon_path:
+        if not icon_path or not os.path.isfile(icon_path):
             return ""
+        converted_icon = os.path.join(output_path, "favicon.png")
         if importlib.util.find_spec("PIL") is None:
-            self.logger.warning(
-                "Game icon skipped for web because Pillow is not installed",
-                icon_path=icon_path
-            )
+            if icon_path.lower().endswith(".png"):
+                try:
+                    shutil.copy2(icon_path, converted_icon)
+                    if os.path.exists(converted_icon):
+                        return converted_icon
+                except Exception as error:
+                    self.logger.warning(
+                        "Failed to copy PNG game icon for web",
+                        icon_path=icon_path,
+                        error=str(error)
+                    )
+            else:
+                self.logger.warning(
+                    "Game icon skipped for web because Pillow is not installed",
+                    icon_path=icon_path
+                )
             return ""
         try:
             from PIL import Image
-            converted_icon = os.path.join(output_path, "favicon.png")
             with Image.open(icon_path) as image:
                 resized_image = image.resize((32, 32), Image.Resampling.LANCZOS)
                 resized_image.save(converted_icon, format="PNG")
@@ -600,6 +656,35 @@ class Exporter:
                 error=str(error)
             )
         return ""
+
+    @staticmethod
+    def _write_fallback_web_icon(dest_path: str, size: int = 16):
+        """Write a minimal valid solid-color RGBA PNG without external dependencies."""
+        def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+            chunk = chunk_type + data
+            return struct.pack(">I", len(data)) + chunk + struct.pack(">I", zlib.crc32(chunk) & 0xFFFFFFFF)
+
+        ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+        row = b"\x00" + (b"\x40\x9e\xc7\xff" * size)
+        idat = zlib.compress(row * size, level=6)
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"IDAT", idat)
+            + _png_chunk(b"IEND", b"")
+        )
+        with open(dest_path, "wb") as f:
+            f.write(png_bytes)
+        return dest_path
+
+    def _ensure_web_icon(self, icon_path: str, output_path: str) -> str:
+        web_icon = self._prepare_web_icon(icon_path, output_path)
+        if web_icon and os.path.isfile(web_icon):
+            return web_icon
+        fallback_path = os.path.join(output_path, "favicon.png")
+        if os.path.isfile(fallback_path):
+            return fallback_path
+        return self._write_fallback_web_icon(fallback_path)
 
     def _write_platform_template(self, context: BuildContext):
         template = {
@@ -618,9 +703,25 @@ class Exporter:
             file.write("ok")
         context.metadata["build_stamp"] = stamp_path
 
-    def _collect_file_manifest(self, root_path: str):
+    _MANIFEST_EXCLUDED_DIRS = frozenset({
+        ".git", ".github", ".axispy", ".venv", "venv",
+        "__pycache__", ".pytest_cache", ".mypy_cache", ".ai_cache",
+        "build", "dist",
+    })
+
+    def _collect_file_manifest(self, root_path: str, excluded_paths: set[str] | None = None):
         manifest = {"project_root": root_path, "files": []}
-        for current_root, _, files in os.walk(root_path):
+        excluded_abs = [os.path.abspath(p) for p in (excluded_paths or ()) if p]
+        for current_root, dirnames, files in os.walk(root_path):
+            kept_dirs = []
+            for dirname in sorted(dirnames):
+                if dirname in self._MANIFEST_EXCLUDED_DIRS:
+                    continue
+                child_abs = os.path.abspath(os.path.join(current_root, dirname))
+                if any(self._is_same_or_inside(child_abs, ex) for ex in excluded_abs):
+                    continue
+                kept_dirs.append(dirname)
+            dirnames[:] = kept_dirs
             for filename in sorted(files):
                 full_path = os.path.join(current_root, filename)
                 rel_path = os.path.relpath(full_path, root_path)
@@ -636,6 +737,166 @@ class Exporter:
                 )
         manifest["files"].sort(key=lambda item: item["path"])
         return manifest
+
+    @staticmethod
+    def _is_same_or_inside(path: str, target: str) -> bool:
+        try:
+            return os.path.commonpath([path, target]) == target
+        except ValueError:
+            return False
+
+    def _prune_images_if_atlas_ready(self, project_payload: str):
+        atlas_manifest = os.path.join(project_payload, "assets", ".atlas", "sprites_atlas.json")
+        images_root = os.path.join(project_payload, "assets", "images")
+        if not os.path.exists(atlas_manifest) or not os.path.isdir(images_root):
+            return 0
+        try:
+            with open(atlas_manifest, "r", encoding="utf-8") as file:
+                manifest_data = json.load(file)
+        except Exception:
+            return 0
+        page_rels = manifest_data.get("pages")
+        if not isinstance(page_rels, list) or not page_rels:
+            atlas_rel = manifest_data.get("atlas_image")
+            page_rels = [atlas_rel] if atlas_rel else []
+        if not page_rels or not all(
+            os.path.exists(os.path.normpath(os.path.join(project_payload, rel)))
+            for rel in page_rels
+            if rel
+        ):
+            return 0
+        source_signature = manifest_data.get("source_signature", {})
+        if not isinstance(source_signature, dict):
+            return 0
+        source_files = self._collect_image_source_files(images_root)
+        actual_signature = self._compute_image_signature(project_payload, source_files)
+        if source_signature.get("count") != actual_signature.get("count"):
+            return 0
+        if source_signature.get("hash") != actual_signature.get("hash"):
+            return 0
+        packed_sprites = manifest_data.get("sprites", {})
+        if not isinstance(packed_sprites, dict):
+            return 0
+        packed_keys = {k.replace("\\", "/") for k in packed_sprites}
+        pruned = 0
+        for abs_path in source_files:
+            rel_path = os.path.relpath(os.path.normpath(abs_path), os.path.normpath(project_payload)).replace("\\", "/")
+            if rel_path not in packed_keys:
+                continue
+            try:
+                os.remove(abs_path)
+                pruned += 1
+            except Exception:
+                continue
+        return pruned
+
+    def _collect_image_source_files(self, images_root: str):
+        valid_exts = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
+        files = []
+        for root, _, names in os.walk(images_root):
+            for name in names:
+                if os.path.splitext(name)[1].lower() in valid_exts:
+                    files.append(os.path.join(root, name))
+        files.sort()
+        return files
+
+    def _compute_image_signature(self, project_payload: str, source_files: list[str]):
+        hasher = hashlib.sha1()
+        normalized_project = os.path.normpath(project_payload)
+        for abs_path in source_files:
+            normalized_abs = os.path.normpath(abs_path)
+            rel_path = os.path.relpath(normalized_abs, normalized_project).replace("\\", "/")
+            try:
+                stat_info = os.stat(normalized_abs)
+            except OSError:
+                continue
+            hasher.update(rel_path.encode("utf-8"))
+            hasher.update(b"|")
+            hasher.update(str(int(stat_info.st_size)).encode("utf-8"))
+            hasher.update(b"|")
+            hasher.update(str(int(stat_info.st_mtime_ns)).encode("utf-8"))
+            hasher.update(b"\n")
+        return {
+            "count": len(source_files),
+            "hash": hasher.hexdigest()
+        }
+
+    def _run_cancellable_subprocess(
+        self,
+        args: list[str],
+        cwd: str,
+        env: dict,
+        context: BuildContext,
+        timeout: float | None = None,
+    ) -> tuple[int, str]:
+        """Run a subprocess while honoring context.cancelled and optional timeout."""
+        proc = subprocess.Popen(
+            args,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        stdout_lines: list[str] = []
+        stderr_lines: list[str] = []
+
+        def _drain(stream, bucket: list[str]):
+            if stream is None:
+                return
+            try:
+                for line in stream:
+                    bucket.append(line)
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_lines), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_lines), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        start_time = time.monotonic()
+
+        def _terminate():
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+
+        def _combine() -> str:
+            out = "".join(stdout_lines)
+            err = "".join(stderr_lines)
+            if out and err:
+                return out + "\n" + err
+            return out or err
+
+        while proc.poll() is None:
+            if context.cancelled.is_set():
+                _terminate()
+                raise ExportCancelled("Export cancelled by user")
+            if timeout is not None and (time.monotonic() - start_time) > timeout:
+                _terminate()
+                raise subprocess.TimeoutExpired(args, timeout, output=_combine())
+            time.sleep(0.1)
+
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        if context.cancelled.is_set():
+            raise ExportCancelled("Export cancelled by user")
+        return proc.returncode, _combine()
 
     def _hash_file(self, file_path: str):
         digest = hashlib.sha256()
@@ -829,6 +1090,14 @@ class Exporter:
 class WebExporter(Exporter):
     platform = "web"
 
+    def _cook_assets(self, context: BuildContext):
+        # Web runtime loads assets from <output>/project/assets via AXISPY_PROJECT_PATH.
+        # Skip duplicating project/assets into <output>/assets so pygbag does not pack them twice.
+        stale_assets = os.path.join(context.output_path, "assets")
+        if os.path.exists(stale_assets):
+            shutil.rmtree(stale_assets)
+        context.metadata["cooked_assets"] = os.path.join(context.output_path, "project", "assets")
+
     def _copy_runtime(self, context: BuildContext):
         super()._copy_runtime(context)
         self._copy_project_payload(context)
@@ -871,12 +1140,117 @@ class WebExporter(Exporter):
             file.write("asyncio.run(main())\n")
         context.metadata["web_launcher_path"] = launcher_path
         context.metadata["web_entry_scene"] = entry_scene
-        
-        # Prepare web favicon
+
+        # Always ensure a local favicon.png exists so pygbag never blocks trying to fetch one online.
         game_icon = self._read_game_icon_path(context.project_path)
-        web_icon = self._prepare_web_icon(game_icon, context.output_path)
-        if web_icon:
-            context.metadata["web_icon_path"] = web_icon
+        context.metadata["web_icon_path"] = self._ensure_web_icon(game_icon, context.output_path)
+
+    # ── CDN bundling ──────────────────────────────────────────────────
+    # pygbag's default CDN (pygame-web.github.io) is frequently unreachable.
+    # Instead of depending on it at runtime, we download the entire WASM
+    # interpreter, loader JS, and pygame wheel into the build output so
+    # the exported page works fully offline.
+
+    _CDN_GH_RAW = "https://raw.githubusercontent.com/pygame-web/cdn/main"
+
+    # Files are listed as (remote_suffix, local_subdir).
+    # remote_suffix is appended to _CDN_GH_RAW;
+    # local_subdir is the directory under <cdn_root> where the file is placed.
+    _CDN_MANIFEST: list[tuple[str, str]] = [
+        # Core loader
+        ("/0.9.3/pythons.js",         ""),
+        ("/0.9.3/cpythonrc.py",       ""),
+        ("/0.9.3/empty.ogg",          ""),
+        ("/0.9.3/empty.html",         ""),
+        ("/0.9.3/favicon.png",        ""),
+        # WASM interpreter (cpython 3.12)
+        ("/0.9.3/cpython312/main.js",   "cpython312"),
+        ("/0.9.3/cpython312/main.wasm", "cpython312"),
+        ("/0.9.3/cpython312/main.data", "cpython312"),
+        # Terminal / xterm
+        ("/vt.js",                      ".."),          # one level above 0.9.3/
+        ("/vtx.js",                     ".."),
+        ("/vt/xterm.js",                "../vt"),
+        ("/vt/xterm.css",               "../vt"),
+        ("/vt/xterm-addon-image.js",    "../vt"),
+        # Package index
+        ("/index-0.9.3-cp312.json",     ".."),
+        # pygame-ce wheel (always required)
+        ("/cp312/pygame_ce-2.5.7-cp312-cp312-wasm32_bi_emscripten.whl", "../cp312"),
+    ]
+
+    # Relative CDN value passed to pygbag --cdn so {{cookiecutter.cdn}} becomes
+    # a local path.  pythons.js auto-detects its CDN base from its own <script src>.
+    _CDN_RELATIVE = "./cdn/0.9.3/"
+
+    def _bundle_cdn_runtime(
+        self,
+        web_build_path: str,
+        *,
+        pybuild: str = "3.12",
+        progress_callback: "Callable[[str, int, int], None] | None" = None,
+    ) -> str:
+        """Download pygbag CDN runtime files into *web_build_path*/cdn/.
+
+        Returns the cdn root directory (``<web_build_path>/cdn/0.9.3/``).
+        Files already present on disk are skipped (size-checked).
+
+        *progress_callback(filename, current_index, total)* is called for each
+        file so the UI can report progress.
+        """
+        cdn_root = os.path.join(web_build_path, "cdn", "0.9.3")
+        os.makedirs(cdn_root, exist_ok=True)
+
+        manifest = list(self._CDN_MANIFEST)
+        # If a different PYBUILD was requested, swap cpython312 entries.
+        # For now we only ship 3.12; this guard keeps the code extensible.
+        py_tag = "cpython" + pybuild.replace(".", "")
+        if py_tag != "cpython312":
+            swapped: list[tuple[str, str]] = []
+            for suffix, subdir in manifest:
+                suffix = suffix.replace("cpython312", py_tag).replace("cp312", "cp" + pybuild.replace(".", ""))
+                subdir = subdir.replace("cpython312", py_tag).replace("cp312", "cp" + pybuild.replace(".", ""))
+                swapped.append((suffix, subdir))
+            manifest = swapped
+
+        total = len(manifest)
+        for idx, (remote_suffix, local_subdir) in enumerate(manifest, 1):
+            filename = remote_suffix.rsplit("/", 1)[-1]
+            if progress_callback:
+                progress_callback(filename, idx, total)
+
+            dest_dir = os.path.normpath(os.path.join(cdn_root, local_subdir)) if local_subdir else cdn_root
+            os.makedirs(dest_dir, exist_ok=True)
+            dest_path = os.path.join(dest_dir, filename)
+
+            # Skip if already downloaded (basic size > 0 check)
+            if os.path.isfile(dest_path) and os.path.getsize(dest_path) > 0:
+                if self.logger:
+                    self.logger.info(f"CDN file already cached: {filename}")
+                continue
+
+            url = self._CDN_GH_RAW + remote_suffix
+            if self.logger:
+                self.logger.info(f"Downloading CDN file: {filename}", url=url)
+
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "axispy-export/1.0"})
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    with open(dest_path, "wb") as out:
+                        shutil.copyfileobj(resp, out)
+            except Exception as e:
+                if self.logger:
+                    self.logger.error(f"Failed to download CDN file: {filename}", url=url, error=str(e))
+                raise RuntimeError(
+                    f"Cannot download pygbag runtime file '{filename}' from {url}.\n"
+                    f"Error: {e}\n"
+                    "Ensure you have internet access, or place the files manually in:\n"
+                    f"  {cdn_root}"
+                ) from e
+
+        if self.logger:
+            self.logger.info(f"CDN runtime bundled ({total} files)", cdn_root=cdn_root)
+        return cdn_root
 
     def export_with_pygbag(self, project_path: str, output_path: str):
         context = self.export(project_path, output_path)
@@ -930,7 +1304,7 @@ class WebExporter(Exporter):
         # Build custom template via the registry pipeline
         registry = WebTemplateRegistry.instance()
         # Pass the possibly updated URLs to build_template
-        template_html = registry.build_template(project_config, 
+        template_html = registry.build_template(project_config,
                                                logo_url=designer.get("logo_url", ""),
                                                bg_image_url=designer.get("background_image_url", ""))
         tmpl_path = os.path.join(context.output_path, "custom.tmpl")
@@ -938,29 +1312,74 @@ class WebExporter(Exporter):
             f.write(template_html)
         context.metadata["web_template_path"] = tmpl_path
 
+        # Remove old build logs so previous logs are not packed into the new archive.
+        for name in os.listdir(context.output_path):
+            if name.startswith("pygbag_build_") and name.endswith(".log"):
+                try:
+                    os.remove(os.path.join(context.output_path, name))
+                except OSError:
+                    pass
+
+        web_icon_path = context.metadata.get("web_icon_path") or ""
+        if not web_icon_path or not os.path.isfile(web_icon_path):
+            web_icon_path = self._ensure_web_icon(
+                self._read_game_icon_path(context.project_path),
+                context.output_path,
+            )
+            context.metadata["web_icon_path"] = web_icon_path
+
+        # Ensure pygbag's build/web directory exists even if build/version.txt was cached.
+        os.makedirs(os.path.join(context.output_path, "build", "web"), exist_ok=True)
+
         build_stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         parent_dir = os.path.dirname(context.output_path)
         folder_name = os.path.basename(context.output_path)
-        pygbag_args = [*pygbag_cmd, "--build", "--template", tmpl_path, folder_name]
-        result = subprocess.run(
-            pygbag_args,
-            cwd=parent_dir,
-            check=False,
-            capture_output=True,
-            text=True,
-            env=self._tool_env()
-        )
-        combined_output = ""
-        if result.stdout:
-            combined_output += result.stdout
-        if result.stderr:
-            if combined_output:
-                combined_output += "\n"
-            combined_output += result.stderr
+        pygbag_args = [
+            *pygbag_cmd,
+            "--build",
+            "--no_opt",
+            "--cdn",
+            self._CDN_RELATIVE,
+            "--template",
+            tmpl_path,
+            "--icon",
+            web_icon_path,
+            folder_name,
+        ]
+        timeout_seconds = 300.0
+        env_timeout = os.environ.get("AXISPY_PYGBAG_TIMEOUT", "").strip()
+        if env_timeout:
+            try:
+                parsed = float(env_timeout)
+                if parsed > 0:
+                    timeout_seconds = parsed
+            except ValueError:
+                pass
+
         log_path = os.path.join(context.output_path, f"pygbag_build_{build_stamp}.log")
+        try:
+            returncode, combined_output = self._run_cancellable_subprocess(
+                pygbag_args,
+                cwd=parent_dir,
+                env=self._tool_env(),
+                context=context,
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as exc:
+            partial = exc.output or ""
+            with open(log_path, "w", encoding="utf-8") as log_file:
+                log_file.write(partial)
+            tail_lines = [line for line in partial.splitlines() if line.strip()][-20:]
+            tail_text = "\n".join(tail_lines)
+            raise RuntimeError(
+                f"pygbag build timed out after {int(timeout_seconds)}s.\n"
+                f"Log: {log_path}\n"
+                f"Last output lines:\n{tail_text}"
+            ) from exc
+
         with open(log_path, "w", encoding="utf-8") as log_file:
             log_file.write(combined_output)
-        if result.returncode != 0:
+        if returncode != 0:
             tail_lines = [line for line in combined_output.splitlines() if line.strip()][-20:]
             tail_text = "\n".join(tail_lines)
             raise RuntimeError(
@@ -972,14 +1391,25 @@ class WebExporter(Exporter):
         web_build_path = os.path.join(context.output_path, "build", "web")
         if not os.path.exists(web_build_path):
             web_build_path = os.path.join(context.output_path, "build")
-            
-        web_icon_path = context.metadata.get("web_icon_path")
+
+        # Bundle all CDN runtime files locally so the export works offline.
+        # Skip only when AXISPY_CDN_SKIP=1 (e.g. for tests or CI).
+        if not os.environ.get("AXISPY_CDN_SKIP", "").strip():
+            if self.logger:
+                self.logger.info("Bundling pygbag CDN runtime into web build…")
+            self._bundle_cdn_runtime(web_build_path)
+        else:
+            if self.logger:
+                self.logger.info("Skipping CDN bundle (AXISPY_CDN_SKIP is set)")
+
         if web_icon_path and os.path.exists(web_icon_path):
-            try:
-                shutil.copy2(web_icon_path, os.path.join(web_build_path, "favicon.png"))
-            except Exception as e:
-                self.logger.warning("Failed to copy web favicon", error=str(e))
-        
+            dest_icon = os.path.join(web_build_path, "favicon.png")
+            if os.path.abspath(web_icon_path) != os.path.abspath(dest_icon):
+                try:
+                    shutil.copy2(web_icon_path, dest_icon)
+                except Exception as e:
+                    self.logger.warning("Failed to copy web favicon", error=str(e))
+
         # Copy designer assets to the final web directory after pygbag build
         for key in ("logo_url", "background_image_url"):
             filename = designer.get(key, "").strip()
@@ -994,7 +1424,7 @@ class WebExporter(Exporter):
                     except Exception as e:
                         if self.logger:
                             self.logger.warning(f"Failed to copy designer asset to final web dir: {key}", error=str(e))
-                
+
         context.metadata["web_dist_path"] = web_build_path
         context.metadata["pygbag_log_path"] = log_path
         return context
@@ -1006,7 +1436,10 @@ class WebExporter(Exporter):
         project_root = os.path.abspath(context.project_path)
         output_root = os.path.abspath(context.output_path)
 
-        _WEB_IGNORE_DIRS = {"__pycache__", ".axispy", ".git", ".github"}
+        _WEB_IGNORE_DIRS = {
+            "__pycache__", ".axispy", ".git", ".github", ".venv", "venv",
+            ".pytest_cache", ".mypy_cache", ".ai_cache", ".vscode", ".idea", "dist",
+        }
         _WEB_IGNORE_NAMES = {"temp_scene", "temp_scene.scn", "temp_scene_runcheck", "temp_scene_runcheck.scn", "build"}
         _WEB_IGNORE_EXTS = {".psd", ".xcf", ".blend", ".blend1", ".aseprite", ".ase"}
 
@@ -1032,6 +1465,8 @@ class WebExporter(Exporter):
             return ignored
 
         shutil.copytree(project_root, project_payload, ignore=ignore_names)
+        pruned_count = self._prune_images_if_atlas_ready(project_payload)
+        context.metadata["pruned_source_images_count"] = pruned_count
 
     def _resolve_entry_scene(self, context: BuildContext):
         configured = self._read_entry_scene(context.project_path)
@@ -1321,82 +1756,6 @@ class DesktopExporter(Exporter):
         shutil.copytree(project_root, project_payload, ignore=ignore_names)
         pruned_count = self._prune_images_if_atlas_ready(project_payload)
         context.metadata["pruned_source_images_count"] = pruned_count
-
-    def _prune_images_if_atlas_ready(self, project_payload: str):
-        atlas_manifest = os.path.join(project_payload, "assets", ".atlas", "sprites_atlas.json")
-        images_root = os.path.join(project_payload, "assets", "images")
-        if not os.path.exists(atlas_manifest) or not os.path.isdir(images_root):
-            return 0
-        try:
-            with open(atlas_manifest, "r", encoding="utf-8") as file:
-                manifest_data = json.load(file)
-        except Exception:
-            return 0
-        page_rels = manifest_data.get("pages")
-        if not isinstance(page_rels, list) or not page_rels:
-            atlas_rel = manifest_data.get("atlas_image")
-            page_rels = [atlas_rel] if atlas_rel else []
-        if not page_rels or not all(
-            os.path.exists(os.path.normpath(os.path.join(project_payload, rel)))
-            for rel in page_rels
-            if rel
-        ):
-            return 0
-        source_signature = manifest_data.get("source_signature", {})
-        if not isinstance(source_signature, dict):
-            return 0
-        source_files = self._collect_image_source_files(images_root)
-        actual_signature = self._compute_image_signature(project_payload, source_files)
-        if source_signature.get("count") != actual_signature.get("count"):
-            return 0
-        if source_signature.get("hash") != actual_signature.get("hash"):
-            return 0
-        packed_sprites = manifest_data.get("sprites", {})
-        if not isinstance(packed_sprites, dict):
-            return 0
-        packed_keys = {k.replace("\\", "/") for k in packed_sprites}
-        pruned = 0
-        for abs_path in source_files:
-            rel_path = os.path.relpath(os.path.normpath(abs_path), os.path.normpath(project_payload)).replace("\\", "/")
-            if rel_path not in packed_keys:
-                continue
-            try:
-                os.remove(abs_path)
-                pruned += 1
-            except Exception:
-                continue
-        return pruned
-
-    def _collect_image_source_files(self, images_root: str):
-        valid_exts = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
-        files = []
-        for root, _, names in os.walk(images_root):
-            for name in names:
-                if os.path.splitext(name)[1].lower() in valid_exts:
-                    files.append(os.path.join(root, name))
-        files.sort()
-        return files
-
-    def _compute_image_signature(self, project_payload: str, source_files: list[str]):
-        hasher = hashlib.sha1()
-        normalized_project = os.path.normpath(project_payload)
-        for abs_path in source_files:
-            normalized_abs = os.path.normpath(abs_path)
-            rel_path = os.path.relpath(normalized_abs, normalized_project).replace("\\", "/")
-            try:
-                stat_info = os.stat(normalized_abs)
-            except OSError:
-                continue
-            hasher.update(rel_path.encode("utf-8"))
-            hasher.update(b"|")
-            hasher.update(str(int(stat_info.st_size)).encode("utf-8"))
-            hasher.update(b"|")
-            hasher.update(str(int(stat_info.st_mtime_ns)).encode("utf-8"))
-            hasher.update(b"\n")
-        return {
-            "count": len(source_files),
-            "hash": hasher.hexdigest()
-        }
 
     def _resolve_entry_scene(self, context: BuildContext):
         configured = self._read_entry_scene(context.project_path)
