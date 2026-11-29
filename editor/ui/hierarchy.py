@@ -1,7 +1,7 @@
 from PyQt6.QtWidgets import QDockWidget, QTreeWidget, QTreeWidgetItem, QMenu, QFileDialog, QMessageBox, QAbstractItemView
 from PyQt6.QtCore import Qt, QMimeData, QSize
 from PyQt6.QtGui import QDrag, QKeySequence, QShortcut, QIcon, QPixmap
-from core.components import Transform, CameraComponent
+from core.components import CameraComponent
 from core.serializer import SceneSerializer
 from editor.undo_manager import DeleteEntitiesCommand, DuplicateEntitiesCommand
 import qtawesome as qta
@@ -86,14 +86,31 @@ class HierarchyDock(QDockWidget):
             
         return new_name
 
+    _MODEL_DROP_EXTS = (".glb", ".gltf", ".obj")
+
+    def _model_paths_from_mime(self, mime):
+        if not mime or not mime.hasUrls():
+            return []
+        paths = []
+        for url in mime.urls():
+            local = url.toLocalFile()
+            if local and local.lower().endswith(self._MODEL_DROP_EXTS):
+                paths.append(local)
+        return paths
+
+    def _accepts_drop(self, mime) -> bool:
+        if mime.hasUrls():
+            return bool(self._model_paths_from_mime(mime))
+        return mime.hasFormat("application/x-qabstractitemmodeldatalist")
+
     def dragEnterEvent(self, event):
-        if event.mimeData().hasFormat("application/x-qabstractitemmodeldatalist"):
+        if self._accepts_drop(event.mimeData()):
             event.accept()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if event.mimeData().hasFormat("application/x-qabstractitemmodeldatalist"):
+        if self._accepts_drop(event.mimeData()):
             event.accept()
         else:
             event.ignore()
@@ -174,6 +191,12 @@ class HierarchyDock(QDockWidget):
                 
         self.tree.blockSignals(False)
 
+    def _spawn_dropped_model(self, path: str, parent_entity=None):
+        mw = self.main_window
+        if mw is None or not hasattr(mw, "instantiate_model"):
+            return
+        mw.instantiate_model(path, parent=parent_entity)
+
     def _get_entity_from_item(self, item):
         if not item:
             return None
@@ -183,6 +206,19 @@ class HierarchyDock(QDockWidget):
         return self.scene.world.get_entity_by_id(entity_id)
 
     def dropEvent(self, event):
+        # External file drop: spawn model entities, ignore other file types
+        if event.mimeData().hasUrls():
+            model_paths = self._model_paths_from_mime(event.mimeData())
+            if not model_paths:
+                event.ignore()
+                return
+            target_item = self.tree.itemAt(event.position().toPoint())
+            target_entity = self._get_entity_from_item(target_item) if target_item else None
+            for path in model_paths:
+                self._spawn_dropped_model(path, target_entity)
+            event.acceptProposedAction()
+            return
+
         # Get the dragged item before Qt can interfere
         dragged_item = self.tree.currentItem()
         if not dragged_item:
@@ -324,29 +360,37 @@ class HierarchyDock(QDockWidget):
                     if hasattr(inspector, 'current_entities') and entity in inspector.current_entities:
                         inspector.refresh_name()
             
+    def _scene_dimension(self) -> str:
+        mw = self.main_window
+        if mw is not None and hasattr(mw, "_scene_is_3d"):
+            return "3d" if mw._scene_is_3d() else "2d"
+        return getattr(self.scene, "dimension", "2d") if self.scene else "2d"
+
     def open_context_menu(self, position):
         menu = QMenu()
-        
-        create_action = menu.addAction(qta.icon("fa5s.plus", color="#78c878"), "Create Entity")
+
+        create_menu = menu.addMenu(qta.icon("fa5s.plus", color="#78c878"), "Create")
         create_child_action = None
         duplicate_action = None
-        
+
         # Check if an item is selected
         selected_items = self.tree.selectedItems()
+        parent_entity = None
         if selected_items:
              if len(selected_items) == 1:
                  create_child_action = menu.addAction(qta.icon("fa5s.plus-circle", color="#64b4ff"), "Create Child Entity")
+                 parent_entity = self._get_entity_from_item(selected_items[0])
              duplicate_action = menu.addAction(qta.icon("fa5s.clone", color="#c8c8c8"), "Duplicate")
-        
+
+        self._populate_create_submenu(create_menu, parent_entity)
+
         delete_action = menu.addAction(qta.icon("fa5s.trash-alt", color="#ff6b6b"), "Delete Selected Entities" if len(selected_items) > 1 else "Delete Entity")
         menu.addSeparator()
         save_prefab_action = menu.addAction(qta.icon("fa5s.cube", color="#64dc64"), "Save as Prefab")
-        
+
         action = menu.exec(self.tree.viewport().mapToGlobal(position))
-        
-        if action == create_action:
-            self.create_entity()
-        elif create_child_action and action == create_child_action:
+
+        if action == create_child_action:
             self.create_child_entity(selected_items[0])
         elif duplicate_action and action == duplicate_action:
             self.duplicate_selected_entities()
@@ -355,14 +399,71 @@ class HierarchyDock(QDockWidget):
         elif action == save_prefab_action:
             self.save_as_prefab()
 
+    def _populate_create_submenu(self, menu, parent_entity=None):
+        from core.factories import creation_options
+        dimension = self._scene_dimension()
+
+        def add_options(parent_menu, options):
+            for opt in options:
+                icon = qta.icon(opt.get("icon", "fa5s.cube"), color="#78c878")
+                if "submenu" in opt:
+                    sub = parent_menu.addMenu(icon, opt["label"])
+                    add_options(sub, opt["submenu"])
+                else:
+                    action = parent_menu.addAction(icon, opt["label"])
+                    kind = opt["kind"]
+                    args = tuple(opt.get("args", ()))
+                    action.triggered.connect(
+                        lambda checked=False, k=kind, a=args, p=parent_entity:
+                            self._spawn_entity(k, a, p)
+                    )
+
+        add_options(menu, creation_options(dimension))
+
+    def _spawn_entity(self, kind: str, args=(), parent_entity=None):
+        from core import factories
+        dimension = self._scene_dimension()
+        kwargs = {}
+        if kind in ("skinned_mesh", "mesh_object"):
+            filt = "Wavefront OBJ (*.obj)" if kind == "mesh_object" else "glTF Models (*.glb *.gltf)"
+            default_dir = getattr(self.main_window, "project_path", "") or ""
+            path, _ = QFileDialog.getOpenFileName(self, "Select Model", default_dir, filt)
+            if not path:
+                return
+            kwargs["mesh_path"] = path
+        position = None
+        if kind == "ui" and dimension == "2d":
+            try:
+                gw, gh = self.main_window.viewport.game_resolution
+                position = (gw / 2.0, gh / 2.0)
+            except Exception:
+                pass
+        try:
+            entity = factories.spawn_by_kind(
+                self.scene.world, kind, dimension, args=args,
+                parent=parent_entity, position=position, **kwargs,
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Create Failed", str(e))
+            return
+        entity.name = self.get_unique_name(entity.name, entity.parent)
+        self.refresh()
+        self.select_entity(entity)
+        self._mark_viewport_dirty()
+        if self.main_window and hasattr(self.main_window, "on_entity_selected"):
+            self.main_window.on_entity_selected()
+
     def create_child_entity(self, parent_item):
         parent_entity = self._get_entity_from_item(parent_item)
         if not parent_entity:
             return
-            
-        new_name = self.get_unique_name("New Child", parent_entity)
-        child = self.scene.world.create_entity(new_name)
-        child.add_component(Transform())
+
+        from core import factories
+        child = factories.create_empty(
+            self.scene.world,
+            name=self.get_unique_name("New Child", parent_entity),
+            dimension=self._scene_dimension(),
+        )
         parent_entity.add_child(child)
         self.refresh()
         self._mark_viewport_dirty()
@@ -388,9 +489,12 @@ class HierarchyDock(QDockWidget):
                 QMessageBox.critical(self, "Error", f"Failed to save prefab: {e}")
 
     def create_entity(self):
-        new_name = self.get_unique_name("New Entity", None)
-        entity = self.scene.world.create_entity(new_name)
-        entity.add_component(Transform())
+        from core import factories
+        entity = factories.create_empty(
+            self.scene.world,
+            name=self.get_unique_name("New Entity", None),
+            dimension=self._scene_dimension(),
+        )
         self.refresh()
         self._mark_viewport_dirty()
 
@@ -547,4 +651,10 @@ class HierarchyDock(QDockWidget):
             return False
         if entity.name != "Main Camera":
             return False
-        return entity.get_component(CameraComponent) is not None
+        if entity.get_component(CameraComponent) is not None:
+            return True
+        try:
+            from core.components import Camera3D
+            return entity.get_component(Camera3D) is not None
+        except Exception:
+            return False

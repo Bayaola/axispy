@@ -33,6 +33,7 @@ from core.logger import get_logger
 from core.runtime_launch import LaunchProfile, RuntimeCommandBuilder
 from plugins.plugin_manager import PluginManager
 from editor.undo_manager import UndoManager
+from editor.ui.dimension_dialog import choose_dimension, choose_project_options
 from editor.ui.tilemap_editor import TilemapEditorDock
 from core.components import Transform, TilemapComponent
 
@@ -88,6 +89,7 @@ class MainWindow(QMainWindow):
         # Main viewport (Scene Tab)
         self.project_config = {}
         self.viewport = PygameViewport(self.scene, self, self.project_config)
+        self.viewport.model_drop_requested.connect(self._on_model_dropped)
         self.central_tabs.addTab(self.viewport, "Scene")
         
         # Code Editor (Script Tab)
@@ -398,9 +400,11 @@ class MainWindow(QMainWindow):
         
         # GameObject Menu
         go_menu = menubar.addMenu("&GameObject")
-        create_empty_action = _ma("fa5s.cube", "Create Empty")
-        create_empty_action.triggered.connect(self.create_empty_entity)
-        go_menu.addAction(create_empty_action)
+        self._go_create_menu = go_menu.addMenu(
+            qta.icon("fa5s.plus", color=theme_icon_color()), "Create"
+        )
+        self._go_create_menu.aboutToShow.connect(self._populate_create_menu)
+        self._populate_create_menu()
         
         # Help Menu
         help_menu = menubar.addMenu("&Help")
@@ -429,6 +433,11 @@ class MainWindow(QMainWindow):
     def new_project(self):
         dir_path = QFileDialog.getExistingDirectory(self, "Select New Project Directory")
         if dir_path:
+            options = choose_project_options(self, "New Project")
+            if options is None:
+                return
+            dimension = options["dimension"]
+            template = options.get("template")
             dir_path = os.path.normpath(dir_path)
             self.project_path = dir_path
             os.environ["AXISPY_PROJECT_PATH"] = dir_path
@@ -438,6 +447,22 @@ class MainWindow(QMainWindow):
             self.setWindowTitle(f"AxisPy Engine - {dir_path}")
             self.load_project_settings()
             
+            # Seed from template if chosen
+            from editor.ui.dimension_dialog import template_source_dir
+            src_dir = template_source_dir(template)
+            if src_dir:
+                import shutil
+                for item in os.listdir(src_dir):
+                    if item == "__pycache__":
+                        continue
+                    s = os.path.join(src_dir, item)
+                    d = os.path.join(dir_path, item)
+                    if os.path.isdir(s):
+                        shutil.copytree(s, d, dirs_exist_ok=True,
+                                        ignore=shutil.ignore_patterns("__pycache__"))
+                    else:
+                        shutil.copy2(s, d)
+
             # Create project.config
             config_path = os.path.join(dir_path, "project.config")
             if not os.path.exists(config_path):
@@ -468,6 +493,7 @@ class MainWindow(QMainWindow):
                     },
                     "groups": [],
                     "physics_collision_matrix": {},
+                    "mode": dimension,
                     "version": "1.0.0"
                 }
                 default_config["layers"] = ["Default"]
@@ -476,9 +502,20 @@ class MainWindow(QMainWindow):
                         json.dump(default_config, f, indent=4)
                 except Exception as e:
                     print(f"Failed to create project.config: {e}")
+            else:
+                # Template-seeded config: enforce name + dimension
+                try:
+                    with open(config_path, "r") as f:
+                        cfg = json.load(f)
+                    cfg["game_name"] = os.path.basename(dir_path)
+                    cfg["mode"] = dimension
+                    with open(config_path, "w") as f:
+                        json.dump(cfg, f, indent=4)
+                except Exception as e:
+                    print(f"Failed to patch project.config: {e}")
 
             # Reset scene
-            self.scene = Scene()
+            self.scene = Scene(dimension=dimension)
             self.scene.ensure_main_camera()
             self.viewport.bind_scene(self.scene)
             self.hierarchy_dock.scene = self.scene
@@ -511,10 +548,16 @@ class MainWindow(QMainWindow):
         if not self.project_path:
             QMessageBox.warning(self, "Warning", "Please create or open a project first.")
             return
-            
+
+        project_mode = str(getattr(self, "project_config", {}).get("mode", "")).lower()
+        default_dim = "3d" if project_mode == "3d" else "2d"
+        dimension = choose_dimension(self, "New Scene", default=default_dim)
+        if dimension is None:
+            return
+
         # Confirm save current scene?
         # For now, just reset
-        self.scene = Scene("New Scene")
+        self.scene = Scene("New Scene", dimension=dimension)
         self.scene.ensure_main_camera()
         self.current_scene_path = None
         
@@ -573,10 +616,137 @@ class MainWindow(QMainWindow):
 
     def create_empty_entity(self):
         entity = self.scene.world.create_entity("New Entity")
-        # Add Transform by default
-        from core.components import Transform
-        entity.add_component(Transform())
+        self._add_default_transform(entity)
         self.hierarchy_dock.refresh()
+        self.viewport.mark_dirty()
+
+    def _scene_is_3d(self) -> bool:
+        return getattr(self.scene, "dimension", "2d") == "3d" or getattr(
+            self.viewport, "_is_3d_scene", lambda: False
+        )()
+
+    def _add_default_transform(self, entity):
+        if self._scene_is_3d():
+            from core.components import Transform3D
+            if Transform3D not in entity.components:
+                entity.add_component(Transform3D())
+        else:
+            from core.components import Transform
+            if Transform not in entity.components:
+                entity.add_component(Transform())
+
+    # -- Entity creation (GameObject > Create) --------------------------------
+
+    def _populate_create_menu(self):
+        from core.factories import creation_options
+        menu = self._go_create_menu
+        menu.clear()
+        dimension = "3d" if self._scene_is_3d() else "2d"
+
+        def add_options(parent_menu, options):
+            for opt in options:
+                icon = qta.icon(opt.get("icon", "fa5s.cube"), color=theme_icon_color())
+                if "submenu" in opt:
+                    sub = parent_menu.addMenu(icon, opt["label"])
+                    add_options(sub, opt["submenu"])
+                else:
+                    action = parent_menu.addAction(icon, opt["label"])
+                    kind = opt["kind"]
+                    args = tuple(opt.get("args", ()))
+                    action.triggered.connect(
+                        lambda checked=False, k=kind, a=args: self._spawn_entity(k, a)
+                    )
+
+        add_options(menu, creation_options(dimension))
+
+    def _spawn_position(self):
+        vp = self.viewport
+        if self._scene_is_3d():
+            rs = getattr(vp, "render3d_system", None)
+            if rs is not None:
+                return rs.editor_target.copy()
+            return None
+        try:
+            w, h = vp.surface.get_size()
+            return vp._screen_to_world(w / 2.0, h / 2.0)
+        except Exception:
+            return None
+
+    def _spawn_entity(self, kind: str, args=()):
+        from core import factories
+        dimension = "3d" if self._scene_is_3d() else "2d"
+        kwargs = {}
+        if kind in ("skinned_mesh", "mesh_object"):
+            filt = "3D Models (*.glb *.gltf)" if kind == "skinned_mesh" else "Wavefront OBJ (*.obj)"
+            default_dir = self.project_path or ""
+            path, _ = QFileDialog.getOpenFileName(self, "Select Model", default_dir, filt)
+            if not path:
+                return
+            kwargs["mesh_path"] = path
+        position = self._spawn_position()
+        if kind == "ui" and dimension == "2d":
+            # UI elements live in screen space, not world space
+            try:
+                gw, gh = self.viewport.game_resolution
+                position = (gw / 2.0, gh / 2.0)
+            except Exception:
+                pass
+        try:
+            entity = factories.spawn_by_kind(
+                self.scene.world, kind, dimension, args=args,
+                position=position, **kwargs,
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Create Failed", str(e))
+            return
+        # Unique name within siblings
+        try:
+            entity.name = self.hierarchy_dock.get_unique_name(entity.name, entity.parent)
+        except Exception:
+            pass
+        self.hierarchy_dock.refresh()
+        self.hierarchy_dock.select_entity(entity)
+        self.on_entity_selected()
+        self.viewport.mark_dirty()
+
+    def instantiate_model(self, path: str, parent=None):
+        """Spawn a model entity at the current view center (asset manager entry point)."""
+        self._spawn_model(path, position=self._spawn_position(), parent=parent)
+
+    def _on_model_dropped(self, path: str, x: float, y: float):
+        dimension = "3d" if self._scene_is_3d() else "2d"
+        if dimension == "3d":
+            position = self._spawn_position()
+        else:
+            try:
+                position = self.viewport._screen_to_world(x, y)
+            except Exception:
+                position = self._spawn_position()
+        self._spawn_model(path, position=position)
+
+    def _spawn_model(self, path: str, position=None, parent=None):
+        from core import factories
+        dimension = "3d" if self._scene_is_3d() else "2d"
+        ext = os.path.splitext(path)[1].lower()
+        kind = "skinned_mesh" if ext in (".glb", ".gltf") else "mesh_object"
+        try:
+            entity = factories.spawn_by_kind(
+                self.scene.world, kind, dimension, args=(path,),
+                position=position, parent=parent, mesh_path=path,
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Import Failed", str(e))
+            return
+        try:
+            entity.name = self.hierarchy_dock.get_unique_name(
+                os.path.splitext(os.path.basename(path))[0] or entity.name,
+                entity.parent,
+            )
+        except Exception:
+            pass
+        self.hierarchy_dock.refresh()
+        self.hierarchy_dock.select_entity(entity)
+        self.on_entity_selected()
         self.viewport.mark_dirty()
 
     def load_project_settings(self):

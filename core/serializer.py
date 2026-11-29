@@ -10,7 +10,10 @@ from core.resources import ResourceManager
 _serializer_logger = get_logger("serializer")
 from core.components import (
     Transform,
+    Transform3D,
     CameraComponent,
+    Camera3D,
+    MeshRenderer,
     SpriteRenderer,
     AnimatorComponent,
     ScriptComponent,
@@ -37,6 +40,9 @@ from core.components import (
     VBoxContainerComponent,
     GridBoxContainerComponent,
     ParticleEmitterComponent,
+    Animator3D,
+    SkinnedMeshRenderer,
+    ParticleEmitter3D,
     TilemapComponent,
     TileLayer,
     Tileset,
@@ -46,6 +52,11 @@ from core.components import (
     SeparationBehavior, CohesionBehavior, AlignmentBehavior,
 )
 from core.components.light import PointLight2D, SpotLight2D, LightOccluder2D
+from core.components.light3d import DirectionalLight3D, PointLight3D, SpotLight3D
+from core.components.rigidbody3d import Rigidbody3D
+from core.components.colliders3d import (
+    BoxCollider3D, SphereCollider3D, CapsuleCollider3D, MeshCollider3D,
+)
 
 class SceneSerializer:
     _component_codecs_by_name = {}
@@ -108,7 +119,10 @@ class SceneSerializer:
             return
         cls._default_codecs_registered = True
         cls.register_component_codec(Transform, cls._transform_to_data, cls._transform_from_data)
+        cls.register_component_codec(Transform3D, cls._transform3d_to_data, cls._transform3d_from_data)
         cls.register_component_codec(CameraComponent, cls._camera_to_data, cls._camera_from_data)
+        cls.register_component_codec(Camera3D, cls._camera3d_to_data, cls._camera3d_from_data)
+        cls.register_component_codec(MeshRenderer, cls._mesh_renderer_to_data, cls._mesh_renderer_from_data)
         cls.register_component_codec(SpriteRenderer, cls._sprite_to_data, cls._sprite_from_data)
         cls.register_component_codec(AnimatorComponent, cls._animator_to_data, cls._animator_from_data)
         cls.register_component_codec(ScriptComponent, cls._script_to_data, cls._script_from_data)
@@ -149,6 +163,17 @@ class SceneSerializer:
         cls.register_component_codec(PointLight2D, cls._point_light_to_data, cls._point_light_from_data)
         cls.register_component_codec(SpotLight2D, cls._spot_light_to_data, cls._spot_light_from_data)
         cls.register_component_codec(LightOccluder2D, cls._light_occluder_to_data, cls._light_occluder_from_data)
+        cls.register_component_codec(DirectionalLight3D, cls._directional_light3d_to_data, cls._directional_light3d_from_data)
+        cls.register_component_codec(PointLight3D, cls._point_light3d_to_data, cls._point_light3d_from_data)
+        cls.register_component_codec(SpotLight3D, cls._spot_light3d_to_data, cls._spot_light3d_from_data)
+        cls.register_component_codec(Rigidbody3D, cls._rigidbody3d_to_data, cls._rigidbody3d_from_data)
+        cls.register_component_codec(BoxCollider3D, cls._box_collider3d_to_data, cls._box_collider3d_from_data)
+        cls.register_component_codec(SphereCollider3D, cls._sphere_collider3d_to_data, cls._sphere_collider3d_from_data)
+        cls.register_component_codec(CapsuleCollider3D, cls._capsule_collider3d_to_data, cls._capsule_collider3d_from_data)
+        cls.register_component_codec(MeshCollider3D, cls._mesh_collider3d_to_data, cls._mesh_collider3d_from_data)
+        cls.register_component_codec(Animator3D, cls._animator3d_to_data, cls._animator3d_from_data)
+        cls.register_component_codec(SkinnedMeshRenderer, cls._skinned_mesh_to_data, cls._skinned_mesh_from_data)
+        cls.register_component_codec(ParticleEmitter3D, cls._particle_emitter3d_to_data, cls._particle_emitter3d_from_data)
 
     @staticmethod
     def save_animation_controller(path: str, controller: AnimationController):
@@ -192,6 +217,7 @@ class SceneSerializer:
         SceneSerializer._ensure_default_component_codecs()
         data = {
             "name": scene.name,
+            "dimension": getattr(scene, "dimension", "2d"),
             "layers": scene.world.layers if hasattr(scene.world, "layers") else ["Default"],
             "entities": []
         }
@@ -221,7 +247,8 @@ class SceneSerializer:
         SceneSerializer._ensure_default_component_codecs()
         from core.scene import Scene
         data = json.loads(json_str)
-        scene = Scene(data.get("name", "LoadedScene"))
+        explicit_dimension = data.get("dimension")
+        scene = Scene(data.get("name", "LoadedScene"), dimension=explicit_dimension or "2d")
         scene.world.layers = data.get("layers", ["Default"])
         raw_editor_view_state = data.get("editor_view_state", {})
         if isinstance(raw_editor_view_state, dict):
@@ -259,6 +286,25 @@ class SceneSerializer:
                 parent = id_to_entity[parent_id]
                 child = id_to_entity[entity_id]
                 parent.add_child(child)
+
+        if explicit_dimension is None:
+            # Legacy scenes predate the dimension field: infer from component types
+            from core.components.transform3d import Transform3D
+            from core.components.camera3d import Camera3D
+            from core.components.mesh_renderer import MeshRenderer
+            from core.components.skinned_mesh import SkinnedMeshRenderer
+            from core.components.animator3d import Animator3D
+            from core.components.particle_emitter3d import ParticleEmitter3D
+            from core.components.light3d import DirectionalLight3D, PointLight3D, SpotLight3D
+            markers = (
+                Transform3D, Camera3D, MeshRenderer, SkinnedMeshRenderer,
+                Animator3D, ParticleEmitter3D,
+                DirectionalLight3D, PointLight3D, SpotLight3D,
+            )
+            for entity in scene.world.entities:
+                if any(cls in entity.components for cls in markers):
+                    scene.dimension = "3d"
+                    break
 
         return scene
                 
@@ -368,6 +414,442 @@ class SceneSerializer:
             rotation=data.get("rotation", 0),
             scale_x=data.get("scale_x", 1.0),
             scale_y=data.get("scale_y", 1.0)
+        )
+
+    @staticmethod
+    def _transform3d_to_data(component: Transform3D) -> dict:
+        euler = component.euler_angles
+        return {
+            "x": component.x,
+            "y": component.y,
+            "z": component.z,
+            "rotation_x": euler.x,
+            "rotation_y": euler.y,
+            "rotation_z": euler.z,
+            "rotation_quat": component.rotation.to_tuple(),
+            "scale_x": component.scale_x,
+            "scale_y": component.scale_y,
+            "scale_z": component.scale_z,
+        }
+
+    @staticmethod
+    def _transform3d_from_data(data: dict) -> Transform3D:
+        from core.math3d import Quaternion
+        quat_data = data.get("rotation_quat")
+        rot = None
+        if isinstance(quat_data, (list, tuple)) and len(quat_data) == 4:
+            rot = Quaternion(quat_data[0], quat_data[1], quat_data[2], quat_data[3])
+        return Transform3D(
+            x=data.get("x", 0.0),
+            y=data.get("y", 0.0),
+            z=data.get("z", 0.0),
+            rotation_x=data.get("rotation_x", 0.0),
+            rotation_y=data.get("rotation_y", 0.0),
+            rotation_z=data.get("rotation_z", 0.0),
+            scale_x=data.get("scale_x", 1.0),
+            scale_y=data.get("scale_y", 1.0),
+            scale_z=data.get("scale_z", 1.0),
+            rotation=rot,
+        )
+
+    @staticmethod
+    def _camera3d_to_data(component: Camera3D) -> dict:
+        return {
+            "active": component.active,
+            "projection": component.projection,
+            "fov": component.fov,
+            "ortho_size": component.ortho_size,
+            "near": component.near,
+            "far": component.far,
+            "priority": component.priority,
+            "viewport_x": component.viewport_x,
+            "viewport_y": component.viewport_y,
+            "viewport_width": component.viewport_width,
+            "viewport_height": component.viewport_height,
+            "clear_color": list(component.clear_color),
+        }
+
+    @staticmethod
+    def _camera3d_from_data(data: dict) -> Camera3D:
+        return Camera3D(
+            active=data.get("active", True),
+            projection=data.get("projection", "perspective"),
+            fov=data.get("fov", 60.0),
+            ortho_size=data.get("ortho_size", 5.0),
+            near=data.get("near", 0.1),
+            far=data.get("far", 1000.0),
+            priority=data.get("priority", 0),
+            viewport_x=data.get("viewport_x", 0.0),
+            viewport_y=data.get("viewport_y", 0.0),
+            viewport_width=data.get("viewport_width", 1.0),
+            viewport_height=data.get("viewport_height", 1.0),
+            clear_color=tuple(data.get("clear_color", (33, 33, 45, 255))),
+        )
+
+    @staticmethod
+    def _mesh_renderer_to_data(component: MeshRenderer) -> dict:
+        mesh_path = getattr(component, "mesh_path", None)
+        tex_path = getattr(component, "texture_path", None)
+        return {
+            "primitive": component.primitive,
+            "mesh_path": ResourceManager.portable_path(mesh_path) if mesh_path else mesh_path,
+            "texture_path": ResourceManager.portable_path(tex_path) if tex_path else tex_path,
+            "color": list(component.color),
+            "double_sided": component.double_sided,
+            "visible": component.visible,
+            "use_checker_fallback": component.use_checker_fallback,
+            "cast_shadows": component.cast_shadows,
+            "receive_shadows": component.receive_shadows,
+        }
+
+    @staticmethod
+    def _mesh_renderer_from_data(data: dict) -> MeshRenderer:
+        return MeshRenderer(
+            primitive=data.get("primitive", "cube"),
+            mesh_path=data.get("mesh_path", None),
+            texture_path=data.get("texture_path", None),
+            color=tuple(data.get("color", (255, 255, 255))),
+            double_sided=data.get("double_sided", False),
+            visible=data.get("visible", True),
+            use_checker_fallback=data.get("use_checker_fallback", True),
+            cast_shadows=data.get("cast_shadows", True),
+            receive_shadows=data.get("receive_shadows", True),
+        )
+
+    @staticmethod
+    def _directional_light3d_to_data(component: DirectionalLight3D) -> dict:
+        return {
+            "color": list(component.color),
+            "intensity": component.intensity,
+            "ambient_intensity": component.ambient_intensity,
+            "cast_shadows": component.cast_shadows,
+            "shadow_distance": component.shadow_distance,
+            "shadow_bias": component.shadow_bias,
+            "active": component.active,
+        }
+
+    @staticmethod
+    def _directional_light3d_from_data(data: dict) -> DirectionalLight3D:
+        return DirectionalLight3D(
+            color=tuple(data.get("color", (255, 250, 240))),
+            intensity=data.get("intensity", 1.0),
+            ambient_intensity=data.get("ambient_intensity", 0.25),
+            cast_shadows=data.get("cast_shadows", True),
+            shadow_distance=data.get("shadow_distance", 18.0),
+            shadow_bias=data.get("shadow_bias", 0.0025),
+            active=data.get("active", True),
+        )
+
+    @staticmethod
+    def _point_light3d_to_data(component: PointLight3D) -> dict:
+        return {
+            "color": list(component.color),
+            "intensity": component.intensity,
+            "range": component.range,
+            "active": component.active,
+        }
+
+    @staticmethod
+    def _point_light3d_from_data(data: dict) -> PointLight3D:
+        return PointLight3D(
+            color=tuple(data.get("color", (255, 220, 180))),
+            intensity=data.get("intensity", 1.5),
+            range=data.get("range", 12.0),
+            active=data.get("active", True),
+        )
+
+    @staticmethod
+    def _spot_light3d_to_data(component: SpotLight3D) -> dict:
+        return {
+            "color": list(component.color),
+            "intensity": component.intensity,
+            "range": component.range,
+            "inner_angle": component.inner_angle,
+            "outer_angle": component.outer_angle,
+            "active": component.active,
+        }
+
+    @staticmethod
+    def _spot_light3d_from_data(data: dict) -> SpotLight3D:
+        return SpotLight3D(
+            color=tuple(data.get("color", (255, 255, 220))),
+            intensity=data.get("intensity", 2.0),
+            range=data.get("range", 16.0),
+            inner_angle=data.get("inner_angle", 20.0),
+            outer_angle=data.get("outer_angle", 35.0),
+            active=data.get("active", True),
+        )
+
+    @staticmethod
+    def _animator3d_to_data(component: Animator3D) -> dict:
+        return {
+            "animation_name": component.animation_name,
+            "clip_index": component.clip_index,
+            "speed": component.speed,
+            "loop": component.loop,
+            "play_on_start": component.play_on_start,
+            "mesh_path": (
+                ResourceManager.portable_path(component.mesh_path)
+                if component.mesh_path else component.mesh_path
+            ),
+        }
+
+    @staticmethod
+    def _animator3d_from_data(data: dict) -> Animator3D:
+        return Animator3D(
+            animation_name=data.get("animation_name"),
+            clip_index=data.get("clip_index", 0),
+            speed=data.get("speed", 1.0),
+            loop=data.get("loop", True),
+            play_on_start=data.get("play_on_start", True),
+            mesh_path=data.get("mesh_path"),
+        )
+
+    @staticmethod
+    def _skinned_mesh_to_data(component: SkinnedMeshRenderer) -> dict:
+        mesh_path = getattr(component, "mesh_path", None)
+        tex_path = getattr(component, "texture_path", None)
+        return {
+            "mesh_path": ResourceManager.portable_path(mesh_path) if mesh_path else mesh_path,
+            "mesh_name": component.mesh_name,
+            "texture_path": ResourceManager.portable_path(tex_path) if tex_path else tex_path,
+            "color": list(component.color),
+            "visible": component.visible,
+            "double_sided": component.double_sided,
+            "cast_shadows": component.cast_shadows,
+            "receive_shadows": component.receive_shadows,
+            "use_checker_fallback": component.use_checker_fallback,
+        }
+
+    @staticmethod
+    def _skinned_mesh_from_data(data: dict) -> SkinnedMeshRenderer:
+        return SkinnedMeshRenderer(
+            mesh_path=data.get("mesh_path", None),
+            mesh_name=data.get("mesh_name", None),
+            texture_path=data.get("texture_path", None),
+            color=tuple(data.get("color", (255, 255, 255))),
+            visible=data.get("visible", True),
+            double_sided=data.get("double_sided", False),
+            cast_shadows=data.get("cast_shadows", True),
+            receive_shadows=data.get("receive_shadows", True),
+            use_checker_fallback=data.get("use_checker_fallback", False),
+        )
+
+    @staticmethod
+    def _particle_emitter3d_to_data(component: ParticleEmitter3D) -> dict:
+        return {
+            "emitting": component.emitting,
+            "one_shot": component.one_shot,
+            "local_space": component.local_space,
+            "max_particles": component.max_particles,
+            "emission_rate": component.emission_rate,
+            "burst_count": component.burst_count,
+            "burst_interval": component.burst_interval,
+            "lifetime_min": component.lifetime_min,
+            "lifetime_max": component.lifetime_max,
+            "speed_min": component.speed_min,
+            "speed_max": component.speed_max,
+            "direction": SceneSerializer._vec3_to_list(component.direction),
+            "spread_degrees": component.spread_degrees,
+            "emission_radius": component.emission_radius,
+            "gravity": SceneSerializer._vec3_to_list(component.gravity),
+            "damping": component.damping,
+            "start_size_min": component.start_size_min,
+            "start_size_max": component.start_size_max,
+            "end_size_min": component.end_size_min,
+            "end_size_max": component.end_size_max,
+            "start_color": list(component.start_color),
+            "end_color": list(component.end_color),
+            "blend_additive": component.blend_additive,
+            "texture_path": (
+                ResourceManager.portable_path(component.texture_path)
+                if component.texture_path else component.texture_path
+            ),
+            "emitter_lifetime": component.emitter_lifetime,
+        }
+
+    @staticmethod
+    def _particle_emitter3d_from_data(data: dict) -> ParticleEmitter3D:
+        return ParticleEmitter3D(
+            emitting=data.get("emitting", True),
+            one_shot=data.get("one_shot", False),
+            local_space=data.get("local_space", False),
+            max_particles=data.get("max_particles", 512),
+            emission_rate=data.get("emission_rate", 0.0),
+            burst_count=data.get("burst_count", 0),
+            burst_interval=data.get("burst_interval", 1.0),
+            lifetime_min=data.get("lifetime_min", 0.25),
+            lifetime_max=data.get("lifetime_max", 0.75),
+            speed_min=data.get("speed_min", 0.5),
+            speed_max=data.get("speed_max", 2.0),
+            direction=SceneSerializer._vec3_from_list(data.get("direction", [0.0, 1.0, 0.0])),
+            spread_degrees=data.get("spread_degrees", 25.0),
+            emission_radius=data.get("emission_radius", 0.0),
+            gravity=SceneSerializer._vec3_from_list(data.get("gravity", [0.0, -9.81, 0.0])),
+            damping=data.get("damping", 0.0),
+            start_size_min=data.get("start_size_min", 0.05),
+            start_size_max=data.get("start_size_max", 0.15),
+            end_size_min=data.get("end_size_min", 0.0),
+            end_size_max=data.get("end_size_max", 0.05),
+            start_color=tuple(data.get("start_color", (255, 220, 140, 255))),
+            end_color=tuple(data.get("end_color", (255, 80, 20, 0))),
+            blend_additive=data.get("blend_additive", True),
+            texture_path=data.get("texture_path", None),
+            emitter_lifetime=data.get("emitter_lifetime", -1.0),
+        )
+
+    @staticmethod
+    def _vec3_to_list(v) -> list:
+        return [float(v.x), float(v.y), float(v.z)] if v is not None else [0.0, 0.0, 0.0]
+
+    @staticmethod
+    def _vec3_from_list(data) -> "Vector3":
+        from core.math3d import Vector3
+        if isinstance(data, (list, tuple)) and len(data) >= 3:
+            return Vector3(float(data[0]), float(data[1]), float(data[2]))
+        return Vector3.zero()
+
+    @staticmethod
+    def _offset_to_data(component) -> list:
+        offset = getattr(component, "offset", None)
+        if offset is None:
+            return [0.0, 0.0, 0.0]
+        return SceneSerializer._vec3_to_list(offset)
+
+    @staticmethod
+    def _offset_from_data(data: dict):
+        return SceneSerializer._vec3_from_list(data.get("offset", [0.0, 0.0, 0.0]))
+
+    @staticmethod
+    def _rigidbody3d_to_data(component: Rigidbody3D) -> dict:
+        return {
+            "velocity": SceneSerializer._vec3_to_list(component.velocity),
+            "mass": component.mass,
+            "angular_velocity": SceneSerializer._vec3_to_list(component.angular_velocity),
+            "gravity_scale": component.gravity_scale,
+            "use_gravity": component.use_gravity,
+            "body_type": component.body_type,
+            "is_kinematic": component.is_kinematic,
+            "restitution": component.restitution,
+            "friction": component.friction,
+            "linear_damping": component.linear_damping,
+            "angular_damping": component.angular_damping,
+            "freeze_rotation": component.freeze_rotation,
+        }
+
+    @staticmethod
+    def _rigidbody3d_from_data(data: dict) -> Rigidbody3D:
+        body_type = data.get("body_type")
+        if body_type is None:
+            body_type = (
+                Rigidbody3D.BODY_TYPE_KINEMATIC
+                if data.get("is_kinematic", False)
+                else Rigidbody3D.BODY_TYPE_DYNAMIC
+            )
+        return Rigidbody3D(
+            mass=data.get("mass", 1.0),
+            gravity_scale=data.get("gravity_scale", 1.0),
+            use_gravity=data.get("use_gravity", True),
+            body_type=body_type,
+            restitution=data.get("restitution", 0.0),
+            friction=data.get("friction", 0.0),
+            linear_damping=data.get("linear_damping", 0.0),
+            angular_damping=data.get("angular_damping", 0.0),
+            freeze_rotation=data.get("freeze_rotation", False),
+            velocity=SceneSerializer._vec3_from_list(data.get("velocity", [0.0, 0.0, 0.0])),
+            angular_velocity=SceneSerializer._vec3_from_list(data.get("angular_velocity", [0.0, 0.0, 0.0])),
+        )
+
+    @staticmethod
+    def _box_collider3d_to_data(component: BoxCollider3D) -> dict:
+        return {
+            "size": SceneSerializer._vec3_to_list(component.size),
+            "offset": SceneSerializer._offset_to_data(component),
+            "is_trigger": component.is_trigger,
+            "category_mask": component.category_mask,
+            "collision_mask": component.collision_mask,
+        }
+
+    @staticmethod
+    def _box_collider3d_from_data(data: dict) -> BoxCollider3D:
+        return BoxCollider3D(
+            size=SceneSerializer._vec3_from_list(data.get("size", [1.0, 1.0, 1.0])),
+            offset=SceneSerializer._offset_from_data(data),
+            is_trigger=data.get("is_trigger", False),
+            category_mask=data.get("category_mask", 1),
+            collision_mask=data.get("collision_mask", 0xFFFFFFFF),
+        )
+
+    @staticmethod
+    def _sphere_collider3d_to_data(component: SphereCollider3D) -> dict:
+        return {
+            "radius": component.radius,
+            "offset": SceneSerializer._offset_to_data(component),
+            "is_trigger": component.is_trigger,
+            "category_mask": component.category_mask,
+            "collision_mask": component.collision_mask,
+        }
+
+    @staticmethod
+    def _sphere_collider3d_from_data(data: dict) -> SphereCollider3D:
+        return SphereCollider3D(
+            radius=data.get("radius", 0.5),
+            offset=SceneSerializer._offset_from_data(data),
+            is_trigger=data.get("is_trigger", False),
+            category_mask=data.get("category_mask", 1),
+            collision_mask=data.get("collision_mask", 0xFFFFFFFF),
+        )
+
+    @staticmethod
+    def _capsule_collider3d_to_data(component: CapsuleCollider3D) -> dict:
+        return {
+            "radius": component.radius,
+            "height": component.height,
+            "axis": component.axis,
+            "offset": SceneSerializer._offset_to_data(component),
+            "is_trigger": component.is_trigger,
+            "category_mask": component.category_mask,
+            "collision_mask": component.collision_mask,
+        }
+
+    @staticmethod
+    def _capsule_collider3d_from_data(data: dict) -> CapsuleCollider3D:
+        return CapsuleCollider3D(
+            radius=data.get("radius", 0.5),
+            height=data.get("height", 1.0),
+            axis=data.get("axis", "y"),
+            offset=SceneSerializer._offset_from_data(data),
+            is_trigger=data.get("is_trigger", False),
+            category_mask=data.get("category_mask", 1),
+            collision_mask=data.get("collision_mask", 0xFFFFFFFF),
+        )
+
+    @staticmethod
+    def _mesh_collider3d_to_data(component: MeshCollider3D) -> dict:
+        he = getattr(component, "half_extents", None)
+        return {
+            "mesh_path": component.mesh_path,
+            "half_extents": SceneSerializer._vec3_to_list(he) if he is not None else [0.5, 0.5, 0.5],
+            "use_mesh_bounds": getattr(component, "use_mesh_bounds", True),
+            "offset": SceneSerializer._offset_to_data(component),
+            "is_trigger": component.is_trigger,
+            "category_mask": component.category_mask,
+            "collision_mask": component.collision_mask,
+        }
+
+    @staticmethod
+    def _mesh_collider3d_from_data(data: dict) -> MeshCollider3D:
+        he_data = data.get("half_extents")
+        return MeshCollider3D(
+            mesh_path=data.get("mesh_path", None),
+            half_extents=(
+                SceneSerializer._vec3_from_list(he_data) if he_data is not None else None
+            ),
+            use_mesh_bounds=data.get("use_mesh_bounds", True),
+            offset=SceneSerializer._offset_from_data(data),
+            is_trigger=data.get("is_trigger", False),
+            category_mask=data.get("category_mask", 1),
+            collision_mask=data.get("collision_mask", 0xFFFFFFFF),
         )
 
     @staticmethod

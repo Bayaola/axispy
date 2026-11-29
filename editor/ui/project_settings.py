@@ -197,6 +197,16 @@ class ProjectSettingsDialog(QDialog):
         virtual_data = display_data.get("virtual_resolution", self.config_data.get("resolution", {"width": 800, "height": 600}))
         stretch_data = display_data.get("stretch", {})
 
+        self.game_mode_combo = QComboBox()
+        self.game_mode_combo.addItems(["2D", "3D"])
+        self.game_mode_combo.setCurrentText(
+            "3D" if str(self.config_data.get("mode", "")).lower() == "3d" else "2D"
+        )
+        self.game_mode_combo.setToolTip(
+            "Project-wide default dimension. Individual scenes can override this in their .scn file."
+        )
+        display_layout.addRow("Game Mode:", self.game_mode_combo)
+
         self.virtual_width_spin = QSpinBox()
         self.virtual_width_spin.setRange(100, 7680)
         self.virtual_width_spin.setValue(int(virtual_data.get("width", 800)))
@@ -1005,6 +1015,7 @@ class ProjectSettingsDialog(QDialog):
             "aspect": self.stretch_aspect_combo.currentText(),
             "scale": self.stretch_scale_combo.currentText()
         }
+        self.config_data["mode"] = "3d" if self.game_mode_combo.currentText() == "3D" else "2d"
         
         # Save background color
         if hasattr(self, 'bg_color_btn'):

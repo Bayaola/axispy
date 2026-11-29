@@ -7,6 +7,7 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
 from PyQt6.QtCore import Qt, pyqtSignal, QSize, QUrl
 from PyQt6.QtGui import QPixmap, QIcon, QPainter, QColor, QFont, QDesktopServices, QShortcut, QKeySequence
 from editor.ui.engine_settings import load_saved_theme_mode, get_user_config_dir
+from editor.ui.dimension_dialog import choose_project_options, template_source_dir
 
 class ProjectHub(QWidget):
     project_selected = pyqtSignal(str)
@@ -364,38 +365,60 @@ class ProjectHub(QWidget):
         if dir_path:
             name, ok = QInputDialog.getText(self, "New Project", "Project Name:")
             if ok and name:
+                options = choose_project_options(self, "New Project")
+                if options is None:
+                    return
+                dimension = options["dimension"]
+                template = options.get("template")
                 project_path = os.path.join(dir_path, name)
                 try:
                     os.makedirs(project_path)
-                    
+
                     # Create standard project directories
-                    os.makedirs(os.path.join(project_path, "assets", "images"), exist_ok=True)
-                    os.makedirs(os.path.join(project_path, "assets", "sounds"), exist_ok=True)
-                    os.makedirs(os.path.join(project_path, "assets", "musics"), exist_ok=True)
-                    os.makedirs(os.path.join(project_path, "assets", "fonts"), exist_ok=True)
-                    os.makedirs(os.path.join(project_path, "scenes"), exist_ok=True)
-                    os.makedirs(os.path.join(project_path, "scripts"), exist_ok=True)
-                    os.makedirs(os.path.join(project_path, "prefabs"), exist_ok=True)
-                    os.makedirs(os.path.join(project_path, "animations"), exist_ok=True)
-                    
-                    # Create default config immediately
+                    for sub in ("assets/images", "assets/sounds", "assets/musics",
+                                "assets/fonts", "scenes", "scripts", "prefabs", "animations"):
+                        os.makedirs(os.path.join(project_path, *sub.split("/")), exist_ok=True)
+
+                    # Optionally seed from a template project
+                    src_dir = template_source_dir(template)
+                    if src_dir:
+                        import shutil
+                        for item in os.listdir(src_dir):
+                            if item == "__pycache__":
+                                continue
+                            s = os.path.join(src_dir, item)
+                            d = os.path.join(project_path, item)
+                            if os.path.isdir(s):
+                                shutil.copytree(s, d, dirs_exist_ok=True,
+                                                ignore=shutil.ignore_patterns("__pycache__"))
+                            else:
+                                shutil.copy2(s, d)
+
+                    # Create/patch default config
                     config_path = os.path.join(project_path, "project.config")
-                    default_config = {
-                        "game_name": name,
-                        "game_icon": "",
-                        "resolution": {"width": 800, "height": 600},
-                        "display": {
-                            "window": {"width": 800, "height": 600, "resizable": True, "fullscreen": False},
-                            "virtual_resolution": {"width": 800, "height": 600},
-                            "stretch": {"mode": "fit", "aspect": "keep", "scale": "fractional"}
-                        },
-                        "version": "1.0.0"
-                    }
+                    if os.path.exists(config_path):
+                        try:
+                            with open(config_path, "r") as f:
+                                default_config = json.load(f)
+                        except Exception:
+                            default_config = {}
+                    else:
+                        default_config = {}
+                    default_config.setdefault("game_name", name)
+                    default_config["game_name"] = name
+                    default_config["mode"] = dimension
+                    default_config.setdefault("resolution", {"width": 800, "height": 600})
+                    default_config.setdefault("display", {
+                        "window": {"width": 800, "height": 600, "resizable": True, "fullscreen": False},
+                        "virtual_resolution": {"width": 800, "height": 600},
+                        "stretch": {"mode": "fit", "aspect": "keep", "scale": "fractional"}
+                    })
+                    default_config.setdefault("version", "1.0.0")
                     with open(config_path, "w") as f:
                         json.dump(default_config, f, indent=4)
-                        
+
                     self.open_project(project_path)
-                    
+
                 except Exception as e:
                     QMessageBox.critical(self, "Error", f"Failed to create project: {e}")
 

@@ -12,6 +12,8 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QHBoxLayout,
+    QLabel,
     QLineEdit,
     QPushButton,
     QSpinBox,
@@ -136,7 +138,17 @@ class ComboField(FieldSpec):
 
 @dataclass(frozen=True)
 class ColorField(FieldSpec):
-    pass
+    alpha: bool = True
+
+
+@dataclass(frozen=True)
+class Vec3Field(FieldSpec):
+    attrs: tuple[str, str, str] | None = None
+    min_val: float = -100000.0
+    max_val: float = 100000.0
+    step: float = 0.1
+    decimals: int = 3
+    tolerance: float = 1e-4
 
 
 class ComponentEditor:
@@ -376,13 +388,13 @@ class ComponentEditor:
         combo.currentIndexChanged.connect(on_changed)
         return combo
 
-    def create_color_edit(self, attr: str) -> QPushButton:
+    def create_color_edit(self, attr: str, alpha: bool = True) -> QPushButton:
         values = [getattr(c, attr) for c in self.components]
         first = values[0]
 
         def to_qcolor(c) -> QColor:
             if len(c) >= 3:
-                return QColor(int(c[0]), int(c[1]), int(c[2]), int(c[3]) if len(c) > 3 else 255)
+                return QColor(int(c[0]), int(c[1]), int(c[2]), int(c[3]) if (alpha and len(c) > 3) else 255)
             return QColor(255, 255, 255)
 
         btn = QPushButton()
@@ -402,19 +414,137 @@ class ComponentEditor:
 
         def on_click():
             initial = to_qcolor(getattr(self.components[0], attr))
+            options = QColorDialog.ColorDialogOption.ShowAlphaChannel if alpha else QColorDialog.ColorDialogOption(0)
             color = QColorDialog.getColor(
                 initial,
                 self.owner_widget or self.group,
                 "Select Color",
-                QColorDialog.ColorDialogOption.ShowAlphaChannel,
+                options,
             )
             if color.isValid():
-                new_val = (color.red(), color.green(), color.blue(), color.alpha())
+                new_val = (
+                    (color.red(), color.green(), color.blue(), color.alpha())
+                    if alpha
+                    else (color.red(), color.green(), color.blue())
+                )
                 self.apply_value(attr, new_val, widget=btn)
                 update_btn_style(new_val)
 
         btn.clicked.connect(on_click)
         return btn
+
+    def create_vec3_edit(
+        self,
+        attr: str,
+        attrs: tuple[str, str, str] | None = None,
+        min_val: float = -100000.0,
+        max_val: float = 100000.0,
+        step: float = 0.1,
+        decimals: int = 3,
+        tolerance: float = 1e-4,
+    ) -> QWidget:
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        axis_meta = (("X", "#e06c75", 0), ("Y", "#98c379", 1), ("Z", "#61afef", 2))
+        for axis_label, axis_color, idx in axis_meta:
+            lbl = QLabel(axis_label)
+            lbl.setStyleSheet(f"color: {axis_color}; font-weight: bold;")
+            lbl.setFixedWidth(12)
+            layout.addWidget(lbl)
+
+            if attrs is not None:
+                sub_attr = attrs[idx]
+                spin = self.create_float_spin(
+                    sub_attr,
+                    min_val=min_val,
+                    max_val=max_val,
+                    step=step,
+                    decimals=decimals,
+                    tolerance=tolerance,
+                )
+            else:
+                spin = self._create_vec3_component_spin(
+                    attr, idx, min_val=min_val, max_val=max_val, step=step, decimals=decimals, tolerance=tolerance
+                )
+            layout.addWidget(spin, 1)
+
+        return row
+
+    def _create_vec3_component_spin(
+        self,
+        attr: str,
+        axis_idx: int,
+        min_val: float,
+        max_val: float,
+        step: float,
+        decimals: int,
+        tolerance: float,
+    ) -> UndoableDoubleSpinBox:
+        def _get_comp(c) -> float:
+            v = getattr(c, attr)
+            return float(v[axis_idx])
+
+        def _set_comp(c, val: float) -> None:
+            v = getattr(c, attr)
+            coords = [float(v[0]), float(v[1]), float(v[2])]
+            coords[axis_idx] = float(val)
+            if hasattr(v, "copy") and hasattr(v, "z"):
+                from core.math3d import Vector3
+                setattr(c, attr, Vector3(coords[0], coords[1], coords[2]))
+            else:
+                setattr(c, attr, tuple(coords))
+
+        values = [_get_comp(c) for c in self.components]
+        first = values[0]
+        mixed = any(abs(v - first) > tolerance for v in values)
+
+        spin = UndoableDoubleSpinBox()
+        spin.setRange(min_val, max_val)
+        spin.setSingleStep(step)
+        spin.setDecimals(int(decimals))
+        spin.setValue(first)
+        if mixed:
+            spin.setStyleSheet(_MIXED_STYLE)
+
+        old_vecs: list[Any] = []
+
+        def _snapshot():
+            out = []
+            for c in self.components:
+                v = getattr(c, attr)
+                out.append(v.copy() if hasattr(v, "copy") else tuple(v))
+            return out
+
+        def on_focus():
+            nonlocal old_vecs
+            old_vecs = _snapshot()
+
+        def on_val_change(val):
+            nonlocal old_vecs
+            if not old_vecs:
+                old_vecs = _snapshot()
+            spin.setStyleSheet("")
+            for c in self.components:
+                _set_comp(c, val)
+            self._notify_changed()
+
+        def on_commit():
+            nonlocal old_vecs
+            if not old_vecs:
+                return
+            cur_v = getattr(self.components[0], attr)
+            new_vec = cur_v.copy() if hasattr(cur_v, "copy") else tuple(cur_v)
+            if any(ov != new_vec for ov in old_vecs):
+                self._push_undo(attr, old_vecs, new_vec, widget=spin)
+            old_vecs = []
+
+        spin.focused.connect(on_focus)
+        spin.valueChanged.connect(on_val_change)
+        spin.editingFinished.connect(on_commit)
+        return spin
 
     def create_widget(self, field: FieldSpec) -> QWidget:
         if isinstance(field, FloatField):
@@ -442,7 +572,17 @@ class ComponentEditor:
         if isinstance(field, ComboField):
             return self.create_combo(field.attr, field.options)
         if isinstance(field, ColorField):
-            return self.create_color_edit(field.attr)
+            return self.create_color_edit(field.attr, alpha=field.alpha)
+        if isinstance(field, Vec3Field):
+            return self.create_vec3_edit(
+                field.attr,
+                attrs=field.attrs,
+                min_val=field.min_val,
+                max_val=field.max_val,
+                step=field.step,
+                decimals=field.decimals,
+                tolerance=field.tolerance,
+            )
         raise TypeError(f"Unsupported FieldSpec type: {type(field)!r}")
 
     def add_field(self, field: FieldSpec) -> QWidget:

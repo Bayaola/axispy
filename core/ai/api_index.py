@@ -43,7 +43,7 @@ _COMPACT_API_REFERENCE = (
     "- `Transform(x=0, y=0, rotation=0, scale_x=1, scale_y=1)`: `.position`, `.translate(dx, dy)`.\n"
     "- `Input`: `Input.get_key(pygame.K_SPACE)`, `Input.get_axis('Horizontal'|'Vertical')`, `Input.get_mouse_button(0)`, `Input.get_game_mouse_position()`. `InputMap.is_pressed/is_just_pressed/is_just_released('action')`.\n\n"
     "Use the `get_api_docs` tool for detailed component/subsystem docs: "
-    "`physics`, `rendering`, `audio`, `ui`, `steering`, `tilemap`, `lighting`, `coroutines_tweens`, `state_machine`, `networking`, `save_load`, `patterns`.\n"
+    "`physics`, `physics3d`, `rendering`, `rendering3d`, `audio`, `ui`, `steering`, `tilemap`, `lighting`, `coroutines_tweens`, `state_machine`, `networking`, `save_load`, `patterns`.\n"
 )
 
 
@@ -57,6 +57,35 @@ _API_TOPICS = {
         "  Methods: `.apply_force(fx, fy)`, `.apply_impulse(ix, iy)`, `.apply_torque(t)`, `.apply_angular_impulse(i)`\n"
         "- `PhysicsSystem` queries (`physics = self.entity.world.get_system(PhysicsSystem)`):\n"
         "  `physics.overlap_box(center, half_extents)`, `physics.overlap_circle(center, radius)`, `physics.raycast(origin, dir, max_distance=500.0)`, `physics.raycast_first(origin, dir, max_distance=500.0)`."
+    ),
+    "physics3d": (
+        "## 3D Physics & Colliders\n"
+        "- `Rigidbody3D(body_type='dynamic'|'static'|'kinematic', mass=1.0, gravity_scale=1.0, use_gravity=True, elasticity=0.0, friction=0.0, linear_damping=0.0, angular_damping=0.0, freeze_rotation=False)` -> `.apply_impulse(Vector3)`, `.apply_force(Vector3)`, `.apply_torque(Vector3)`, `.velocity` (Vector3)\n"
+        "- `BoxCollider3D(size=Vector3(1,1,1), offset=Vector3(0,0,0), is_trigger=False, category_mask=1, collision_mask=0xFFFFFFFF)`\n"
+        "- `SphereCollider3D(radius=0.5, offset=..., is_trigger=False, category_mask=1, collision_mask=0xFFFFFFFF)`\n"
+        "- `CapsuleCollider3D(radius=0.4, height=1.0, axis='y', offset=..., is_trigger=False, ...)`\n"
+        "- `MeshCollider3D(mesh_path=None, half_extents=Vector3(0.5,0.5,0.5), use_mesh_bounds=True, offset=..., is_trigger=False, ...)` — box approximation.\n"
+        "- `CollisionInfo3D(entity_a, entity_b, normal, depth, is_trigger)` on events.\n"
+        "- Script hooks: `on_collision_enter(other, info)`, `on_collision_exit(other)` (on either collider entity).\n"
+        "- `Physics3DSystem` queries (`physics3d = self.entity.world.get_system(Physics3DSystem)`):\n"
+        "  `physics3d.raycast(origin, direction, max_distance=1000.0, query_layers=0xFFFFFFFF) -> list[CollisionInfo3D]` (sorted nearest-first),\n"
+        "  `physics3d.raycast_first(...) -> CollisionInfo3D | None`,\n"
+        "  `physics3d.overlap_sphere(center, radius)`, `physics3d.overlap_box(center, half_extents)`, `physics3d.overlap_capsule(center, radius, half_height, axis='y')` -> list[Entity].\n"
+        "- Requires a `Transform3D` on the entity (colliders are positioned via `transform.world_matrix`). "
+        "`Input.set_mouse_locked(True)` + `Input.get_mouse_delta()` for FPS-style cameras; "
+        "`physics3d.screen_to_ray(camera3d, screen_x, screen_y, screen_w, screen_h)` converts screen coords to a world `Ray`."
+    ),
+    "rendering3d": (
+        "## 3D Rendering, Animation & Particles\n"
+        "- `Transform3D(x=0, y=0, z=0, rotation_x=0, rotation_y=0, rotation_z=0, scale_x=1, scale_y=1, scale_z=1)` -> `.position`/`.rotation` (Quaternion)/`.euler_angles`/`.scale` (Vector3), `.translate(dx,dy,dz)`, `.rotate(pitch,yaw,roll)`, `.look_at(target)`, `.forward/.right/.up`, `.world_position`, `.world_matrix`.\n"
+        "- `Camera3D(active=True, projection='perspective'|'orthographic', fov=60, ortho_size=5, near=0.1, far=1000, priority=0, viewport_x/y/width/height, clear_color=(r,g,b,a))`\n"
+        "- `MeshRenderer(primitive='cube'|'plane'|'sphere'|'capsule', mesh_path=None (.obj), texture_path=None, color=(r,g,b), double_sided=False, visible=True, cast_shadows=True, receive_shadows=True)`\n"
+        "- `SkinnedMeshRenderer(mesh_path='assets/model.glb', mesh_name=None, texture_path=None, color=..., visible=True, double_sided=False, cast_shadows=True, receive_shadows=True)` — renders .glb/.gltf skinned meshes.\n"
+        "- `Animator3D(animation_name=None, clip_index=0, speed=1.0, loop=True, play_on_start=True, mesh_path=None)` -> `.play()`, `.stop()`, `.pause()`, `.time`, `.is_playing`, `.is_finished`, `.get_clip_names()`, `.bone_matrices`. Pair with SkinnedMeshRenderer on the same entity.\n"
+        "- `ParticleEmitter3D(emitting=True, one_shot=False, local_space=False, max_particles=512, emission_rate=0, burst_count=0, lifetime_min/max=..., speed_min/max=..., direction=Vector3(0,1,0), spread_degrees=25, emission_radius=0, gravity=Vector3(0,-9.81,0), damping=0, start_size_min/max, end_size_min/max, start_color/end_color=(r,g,b,a), blend_additive=True, texture_path=None, emitter_lifetime=-1)` -> `.start()`, `.stop()`, `.trigger_burst(count=1)`\n"
+        "- `DirectionalLight3D(color, intensity=1.0, ambient_intensity=0.25, cast_shadows=True, shadow_distance=18, shadow_bias=0.0025, active=True)`; `PointLight3D(color, intensity, range, active)`; `SpotLight3D(color, intensity, range, inner_angle, outer_angle, active)`\n"
+        "- `Render3DSystem` renders MeshRenderer + SkinnedMeshRenderer + ParticleEmitter3D each frame; `Animation3DSystem` advances Animator3D clips; `Particle3DSystem` simulates ParticleEmitter3D. 2D HUD components still composite on top.\n"
+        "- `core.factories` helpers for spawning objects: `factories.create_empty(world, name, dimension='3d'|'2d')`, `create_primitive_3d(world, 'cube'|'sphere'|'capsule'|'plane')`, `create_camera_3d(world)`, `create_light_3d(world, 'directional'|'point'|'spot')`, `create_particle_emitter_3d(world)`, `create_skinned_mesh(world, 'model.glb')`, `create_physics_primitive_3d(world, 'cube'|'sphere'|'capsule'|'plane', body_type='dynamic'|'static')`, `create_sprite(world)` (2D), `create_sprite_physics_2d(world, 'box'|'circle')`, `create_ui_element(world, 'panel'|'button'|'text'|'checkbox')` (2D). Scenes carry `scene.dimension` ('2d'/'3d'); `SceneSerializer` persists it in .scn files."
     ),
     "rendering": (
         "## Rendering, Camera, Animation & Particles\n"

@@ -56,6 +56,10 @@ class AssetIconProvider(QFileIconProvider):
         ".pfb": ("fa5s.cube", "#64dc64"),
         ".anim": ("fa5s.video", "#ffdc50"),
         ".actrl": ("fa5s.project-diagram", "#ff8c64"),
+        # 3D models
+        ".glb": ("fa5s.cube", "#b06bff"),
+        ".gltf": ("fa5s.cube", "#b06bff"),
+        ".obj": ("fa5s.cube", "#b06bff"),
         # Fonts
         ".ttf": ("fa5s.font", "#c896ff"),
         ".otf": ("fa5s.font", "#c896ff"),
@@ -406,11 +410,15 @@ class AssetManagerDock(QDockWidget):
         edit_script_action = None
         open_animation_action = None
         open_controller_action = None
-        
+        add_model_action = None
+
         if index.isValid():
             if file_path.endswith(".pfb"):
                 instantiate_action = menu.addAction(qta.icon("fa5s.cube", color="#64dc64"), "Instantiate Prefab")
-                
+
+            elif file_path.lower().endswith((".glb", ".gltf", ".obj")):
+                add_model_action = menu.addAction(qta.icon("fa5s.cube", color="#b06bff"), "Add Model to Scene")
+
             elif file_path.endswith(".scn"):
                 load_scene_action = menu.addAction(qta.icon("fa5s.film", color="#ff8c64"), "Load Scene")
                 
@@ -442,7 +450,11 @@ class AssetManagerDock(QDockWidget):
             
         elif instantiate_action and action == instantiate_action:
             self.instantiate_prefab(file_path)
-            
+
+        elif add_model_action and action == add_model_action:
+            if self.main_window and hasattr(self.main_window, "instantiate_model"):
+                self.main_window.instantiate_model(file_path)
+
         elif load_scene_action and action == load_scene_action:
             self.load_scene(file_path)
             
@@ -599,6 +611,9 @@ class AssetManagerDock(QDockWidget):
         elif file_path.endswith(".anim"):
             if self.main_window:
                 self.main_window.open_animation_clip(file_path)
+        elif file_path.endswith((".glb", ".gltf", ".obj")):
+            if self.main_window and hasattr(self.main_window, "instantiate_model"):
+                self.main_window.instantiate_model(file_path)
         elif file_path.endswith(".actrl"):
             if self.main_window:
                 self.main_window.open_animation_controller_editor(file_path)
