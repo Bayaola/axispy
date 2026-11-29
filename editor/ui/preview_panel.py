@@ -82,8 +82,8 @@ class PreviewPanel(QWidget):
         self.header_label.setText("Preview")
 
 class ImagePreview(QWidget):
-    _ZOOM_MIN = 0.1
-    _ZOOM_MAX = 20.0
+    _ZOOM_MIN = 0.05
+    _ZOOM_MAX = 100.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -230,8 +230,8 @@ class SoundPreview(QWidget):
         self.stop()
 
 class AnimationClipPreview(QWidget):
-    _ZOOM_MIN = 0.1
-    _ZOOM_MAX = 20.0
+    _ZOOM_MIN = 0.05
+    _ZOOM_MAX = 100.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -438,7 +438,7 @@ class Model3DPreview(QWidget):
 
     _PREVIEW_SIZE = (320, 220)
     _ZOOM_MIN = 0.05
-    _ZOOM_MAX = 4.0
+    _ZOOM_MAX = 100.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
