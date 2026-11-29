@@ -43,7 +43,7 @@ _COMPACT_API_REFERENCE = (
     "- `Transform(x=0, y=0, rotation=0, scale_x=1, scale_y=1)`: `.position`, `.translate(dx, dy)`.\n"
     "- `Input`: `Input.get_key(pygame.K_SPACE)`, `Input.get_axis('Horizontal'|'Vertical')`, `Input.get_mouse_button(0)`, `Input.get_game_mouse_position()`. `InputMap.is_pressed/is_just_pressed/is_just_released('action')`.\n\n"
     "Use the `get_api_docs` tool for detailed component/subsystem docs: "
-    "`physics`, `rendering`, `audio`, `ui`, `steering`, `tilemap`, `lighting`, `coroutines_tweens`, `state_machine`, `networking`, `save_load`, `patterns`.\n"
+    "`physics`, `physics3d`, `rendering`, `audio`, `ui`, `steering`, `tilemap`, `lighting`, `coroutines_tweens`, `state_machine`, `networking`, `save_load`, `patterns`.\n"
 )
 
 
@@ -57,6 +57,23 @@ _API_TOPICS = {
         "  Methods: `.apply_force(fx, fy)`, `.apply_impulse(ix, iy)`, `.apply_torque(t)`, `.apply_angular_impulse(i)`\n"
         "- `PhysicsSystem` queries (`physics = self.entity.world.get_system(PhysicsSystem)`):\n"
         "  `physics.overlap_box(center, half_extents)`, `physics.overlap_circle(center, radius)`, `physics.raycast(origin, dir, max_distance=500.0)`, `physics.raycast_first(origin, dir, max_distance=500.0)`."
+    ),
+    "physics3d": (
+        "## 3D Physics & Colliders\n"
+        "- `Rigidbody3D(body_type='dynamic'|'static'|'kinematic', mass=1.0, gravity_scale=1.0, use_gravity=True, elasticity=0.0, friction=0.0, linear_damping=0.0, angular_damping=0.0, freeze_rotation=False)` -> `.apply_impulse(Vector3)`, `.apply_force(Vector3)`, `.apply_torque(Vector3)`, `.velocity` (Vector3)\n"
+        "- `BoxCollider3D(size=Vector3(1,1,1), offset=Vector3(0,0,0), is_trigger=False, category_mask=1, collision_mask=0xFFFFFFFF)`\n"
+        "- `SphereCollider3D(radius=0.5, offset=..., is_trigger=False, category_mask=1, collision_mask=0xFFFFFFFF)`\n"
+        "- `CapsuleCollider3D(radius=0.4, height=1.0, axis='y', offset=..., is_trigger=False, ...)`\n"
+        "- `MeshCollider3D(mesh_path=None, half_extents=Vector3(0.5,0.5,0.5), use_mesh_bounds=True, offset=..., is_trigger=False, ...)` — box approximation.\n"
+        "- `CollisionInfo3D(entity_a, entity_b, normal, depth, is_trigger)` on events.\n"
+        "- Script hooks: `on_collision_enter(other, info)`, `on_collision_exit(other)` (on either collider entity).\n"
+        "- `Physics3DSystem` queries (`physics3d = self.entity.world.get_system(Physics3DSystem)`):\n"
+        "  `physics3d.raycast(origin, direction, max_distance=1000.0, query_layers=0xFFFFFFFF) -> list[CollisionInfo3D]` (sorted nearest-first),\n"
+        "  `physics3d.raycast_first(...) -> CollisionInfo3D | None`,\n"
+        "  `physics3d.overlap_sphere(center, radius)`, `physics3d.overlap_box(center, half_extents)`, `physics3d.overlap_capsule(center, radius, half_height, axis='y')` -> list[Entity].\n"
+        "- Requires a `Transform3D` on the entity (colliders are positioned via `transform.world_matrix`). "
+        "`Input.set_mouse_locked(True)` + `Input.get_mouse_delta()` for FPS-style cameras; "
+        "`physics3d.screen_to_ray(camera3d, screen_x, screen_y, screen_w, screen_h)` converts screen coords to a world `Ray`."
     ),
     "rendering": (
         "## Rendering, Camera, Animation & Particles\n"

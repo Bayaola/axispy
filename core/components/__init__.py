@@ -4,7 +4,11 @@ from core.components.camera import CameraComponent
 from core.components.camera3d import Camera3D
 from core.components.mesh_renderer import MeshRenderer
 from core.components.rigidbody import Rigidbody2D
+from core.components.rigidbody3d import Rigidbody3D
 from core.components.colliders import BoxCollider2D, CircleCollider2D, PolygonCollider2D
+from core.components.colliders3d import (
+    BoxCollider3D, SphereCollider3D, CapsuleCollider3D, MeshCollider3D,
+)
 from core.components.sprite_renderer import SpriteRenderer
 from core.components.animator import AnimatorComponent
 from core.components.particle_emitter import ParticleEmitterComponent
@@ -35,6 +39,7 @@ from core.components.light3d import DirectionalLight3D, PointLight3D, SpotLight3
 __all__ = [
     "Transform", "Transform3D", "CameraComponent", "Camera3D", "MeshRenderer", "Rigidbody2D",
     "BoxCollider2D", "CircleCollider2D", "PolygonCollider2D",
+    "Rigidbody3D", "BoxCollider3D", "SphereCollider3D", "CapsuleCollider3D", "MeshCollider3D",
     "SpriteRenderer", "AnimatorComponent", "ParticleEmitterComponent",
     "ScriptComponent", "SoundComponent",
     "WebSocketComponent", "HTTPClientComponent", "HTTPRequestComponent",

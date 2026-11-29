@@ -9,6 +9,7 @@ from collections import deque
 from core.scene import Scene
 from core.systems import RenderSystem, Render3DSystem, AnimationSystem, ParticleSystem, LightingSystem
 from core.systems.physics_system import PhysicsSystem
+from core.systems.physics3d_system import Physics3DSystem
 from core.systems.script_system import ScriptSystem
 from core.systems.audio_system import AudioSystem
 from core.systems.network_system import NetworkSystem
@@ -84,6 +85,7 @@ class RuntimePlayer:
 
         # Systems (created once, reused across scene changes)
         self.physics_system = None
+        self.physics3d_system = None
         self.script_system = None
         self.audio_system = None
         self.network_system = None
@@ -312,6 +314,18 @@ class RuntimePlayer:
 
     def _create_systems(self):
         self.physics_system = PhysicsSystem()
+        gravity_cfg = self.project_config.get("physics3d", {})
+        if isinstance(gravity_cfg, dict) and "gravity" in gravity_cfg:
+            g = gravity_cfg.get("gravity")
+            if isinstance(g, (list, tuple)) and len(g) >= 3:
+                from core.math3d import Vector3
+                self.physics3d_system = Physics3DSystem(
+                    gravity=Vector3(float(g[0]), float(g[1]), float(g[2]))
+                )
+            else:
+                self.physics3d_system = Physics3DSystem()
+        else:
+            self.physics3d_system = Physics3DSystem()
         self.script_system = ScriptSystem()
         self.audio_system = AudioSystem()
         self.network_system = NetworkSystem()
@@ -346,6 +360,8 @@ class RuntimePlayer:
 
     def _attach_systems(self, target_scene: Scene):
         target_scene.world.add_system(self.physics_system)
+        if self.use_3d_mode:
+            target_scene.world.add_system(self.physics3d_system)
         target_scene.world.add_system(self.script_system)
         target_scene.world.add_system(self.audio_system)
         target_scene.world.add_system(self.network_system)
@@ -972,6 +988,7 @@ class RuntimePlayer:
                 self._attach_systems(self.scene)
                 self._preload_and_cleanup()
                 self.physics_system._active_collisions.clear()
+                self.physics3d_system.reset()
                 self.scene.world.sync_interpolation_state()
                 self.accumulator = 0.0
                 self._scene_transition.start_in()

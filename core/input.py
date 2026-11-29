@@ -57,6 +57,8 @@ class Input:
     _mouse_pos = (0, 0)
     _game_mouse_pos = (0, 0)
     _mouse_mapper = None
+    _mouse_locked = False
+    _mouse_delta = (0.0, 0.0)
     _events = []
     _last_polled_events = []
 
@@ -131,6 +133,9 @@ class Input:
         cls._keys = pygame.key.get_pressed()
         cls._mouse_buttons = pygame.mouse.get_pressed()
         cls._mouse_pos = pygame.mouse.get_pos()
+        rel_x, rel_y = pygame.mouse.get_rel()
+        if rel_x or rel_y:
+            cls._mouse_delta = (cls._mouse_delta[0] + rel_x, cls._mouse_delta[1] + rel_y)
         polled_events = pygame.event.get()
         cls._last_polled_events = polled_events
 
@@ -184,6 +189,7 @@ class Input:
         }
         cls._joy_buttons_down_edge.clear()
         cls._joy_buttons_up_edge.clear()
+        cls._mouse_delta = (0.0, 0.0)
 
     # -----------------------------------------------------------------------
     # Mouse mapper
@@ -192,6 +198,42 @@ class Input:
     def set_mouse_mapper(cls, mapper_fn):
         """Set a function (window_x, window_y) -> (game_x, game_y) or None."""
         cls._mouse_mapper = mapper_fn
+
+    # -----------------------------------------------------------------------
+    # Mouse lock (FPS/TPS style capture for 3D games)
+    # -----------------------------------------------------------------------
+    @classmethod
+    def set_mouse_locked(cls, locked: bool):
+        """Lock the mouse cursor for relative-look controls.
+
+        When locked the cursor is hidden and SDL relative-mouse mode is
+        enabled; ``get_mouse_delta()`` then returns per-frame motion.
+        """
+        locked = bool(locked)
+        if locked == cls._mouse_locked:
+            return
+        cls._mouse_locked = locked
+        if not pygame.get_init():
+            return
+        try:
+            pygame.mouse.set_visible(not locked)
+        except Exception:
+            pass
+        try:
+            pygame.mouse.set_relative_mode(locked)
+        except Exception:
+            pass
+
+    @classmethod
+    def is_mouse_locked(cls) -> bool:
+        return cls._mouse_locked
+
+    @classmethod
+    def get_mouse_delta(cls):
+        """Return accumulated (dx, dy) mouse motion since the last simulation step."""
+        if cls._provider and hasattr(cls._provider, "get_mouse_delta"):
+            return cls._provider.get_mouse_delta()
+        return cls._mouse_delta
 
     # -----------------------------------------------------------------------
     # Events

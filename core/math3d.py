@@ -473,6 +473,54 @@ class Matrix4:
     def transposed(self) -> "Matrix4":
         return Matrix4(self._m.T)
 
+    def to_quaternion(self) -> "Quaternion":
+        """Extract rotation as a quaternion. Assumes the upper 3x3 is rotation*scale."""
+        m = self._m
+        # Normalize basis columns to remove scale before extraction
+        sx = math.sqrt(float(m[0, 0]) ** 2 + float(m[1, 0]) ** 2 + float(m[2, 0]) ** 2)
+        sy = math.sqrt(float(m[0, 1]) ** 2 + float(m[1, 1]) ** 2 + float(m[2, 1]) ** 2)
+        sz = math.sqrt(float(m[0, 2]) ** 2 + float(m[1, 2]) ** 2 + float(m[2, 2]) ** 2)
+        if sx < 1e-12 or sy < 1e-12 or sz < 1e-12:
+            return Quaternion.identity()
+        r00, r01, r02 = m[0, 0] / sx, m[0, 1] / sy, m[0, 2] / sz
+        r10, r11, r12 = m[1, 0] / sx, m[1, 1] / sy, m[1, 2] / sz
+        r20, r21, r22 = m[2, 0] / sx, m[2, 1] / sy, m[2, 2] / sz
+        trace = r00 + r11 + r22
+        if trace > 0.0:
+            s = math.sqrt(trace + 1.0) * 2.0
+            w = 0.25 * s
+            x = (r21 - r12) / s
+            y = (r02 - r20) / s
+            z = (r10 - r01) / s
+        elif r00 > r11 and r00 > r22:
+            s = math.sqrt(1.0 + r00 - r11 - r22) * 2.0
+            w = (r21 - r12) / s
+            x = 0.25 * s
+            y = (r01 + r10) / s
+            z = (r02 + r20) / s
+        elif r11 > r22:
+            s = math.sqrt(1.0 + r11 - r00 - r22) * 2.0
+            w = (r02 - r20) / s
+            x = (r01 + r10) / s
+            y = 0.25 * s
+            z = (r12 + r21) / s
+        else:
+            s = math.sqrt(1.0 + r22 - r00 - r11) * 2.0
+            w = (r10 - r01) / s
+            x = (r02 + r20) / s
+            y = (r12 + r21) / s
+            z = 0.25 * s
+        return Quaternion(x, y, z, w).normalized()
+
+    def to_scale(self) -> "Vector3":
+        """Extract per-axis scale as the norms of the basis columns."""
+        m = self._m
+        return Vector3(
+            math.sqrt(float(m[0, 0]) ** 2 + float(m[1, 0]) ** 2 + float(m[2, 0]) ** 2),
+            math.sqrt(float(m[0, 1]) ** 2 + float(m[1, 1]) ** 2 + float(m[2, 1]) ** 2),
+            math.sqrt(float(m[0, 2]) ** 2 + float(m[1, 2]) ** 2 + float(m[2, 2]) ** 2),
+        )
+
     def to_gl_bytes(self) -> bytes:
         """Return column-major float32 bytes for OpenGL/moderngl mat4 uniforms."""
         return np.ascontiguousarray(self._m.T, dtype=np.float32).tobytes()

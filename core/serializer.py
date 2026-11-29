@@ -50,6 +50,10 @@ from core.components import (
 )
 from core.components.light import PointLight2D, SpotLight2D, LightOccluder2D
 from core.components.light3d import DirectionalLight3D, PointLight3D, SpotLight3D
+from core.components.rigidbody3d import Rigidbody3D
+from core.components.colliders3d import (
+    BoxCollider3D, SphereCollider3D, CapsuleCollider3D, MeshCollider3D,
+)
 
 class SceneSerializer:
     _component_codecs_by_name = {}
@@ -159,6 +163,11 @@ class SceneSerializer:
         cls.register_component_codec(DirectionalLight3D, cls._directional_light3d_to_data, cls._directional_light3d_from_data)
         cls.register_component_codec(PointLight3D, cls._point_light3d_to_data, cls._point_light3d_from_data)
         cls.register_component_codec(SpotLight3D, cls._spot_light3d_to_data, cls._spot_light3d_from_data)
+        cls.register_component_codec(Rigidbody3D, cls._rigidbody3d_to_data, cls._rigidbody3d_from_data)
+        cls.register_component_codec(BoxCollider3D, cls._box_collider3d_to_data, cls._box_collider3d_from_data)
+        cls.register_component_codec(SphereCollider3D, cls._sphere_collider3d_to_data, cls._sphere_collider3d_from_data)
+        cls.register_component_codec(CapsuleCollider3D, cls._capsule_collider3d_to_data, cls._capsule_collider3d_from_data)
+        cls.register_component_codec(MeshCollider3D, cls._mesh_collider3d_to_data, cls._mesh_collider3d_from_data)
 
     @staticmethod
     def save_animation_controller(path: str, controller: AnimationController):
@@ -542,6 +551,160 @@ class SceneSerializer:
             inner_angle=data.get("inner_angle", 20.0),
             outer_angle=data.get("outer_angle", 35.0),
             active=data.get("active", True),
+        )
+
+    @staticmethod
+    def _vec3_to_list(v) -> list:
+        return [float(v.x), float(v.y), float(v.z)] if v is not None else [0.0, 0.0, 0.0]
+
+    @staticmethod
+    def _vec3_from_list(data) -> "Vector3":
+        from core.math3d import Vector3
+        if isinstance(data, (list, tuple)) and len(data) >= 3:
+            return Vector3(float(data[0]), float(data[1]), float(data[2]))
+        return Vector3.zero()
+
+    @staticmethod
+    def _offset_to_data(component) -> list:
+        offset = getattr(component, "offset", None)
+        if offset is None:
+            return [0.0, 0.0, 0.0]
+        return SceneSerializer._vec3_to_list(offset)
+
+    @staticmethod
+    def _offset_from_data(data: dict):
+        return SceneSerializer._vec3_from_list(data.get("offset", [0.0, 0.0, 0.0]))
+
+    @staticmethod
+    def _rigidbody3d_to_data(component: Rigidbody3D) -> dict:
+        return {
+            "velocity": SceneSerializer._vec3_to_list(component.velocity),
+            "mass": component.mass,
+            "angular_velocity": SceneSerializer._vec3_to_list(component.angular_velocity),
+            "gravity_scale": component.gravity_scale,
+            "use_gravity": component.use_gravity,
+            "body_type": component.body_type,
+            "is_kinematic": component.is_kinematic,
+            "restitution": component.restitution,
+            "friction": component.friction,
+            "linear_damping": component.linear_damping,
+            "angular_damping": component.angular_damping,
+            "freeze_rotation": component.freeze_rotation,
+        }
+
+    @staticmethod
+    def _rigidbody3d_from_data(data: dict) -> Rigidbody3D:
+        body_type = data.get("body_type")
+        if body_type is None:
+            body_type = (
+                Rigidbody3D.BODY_TYPE_KINEMATIC
+                if data.get("is_kinematic", False)
+                else Rigidbody3D.BODY_TYPE_DYNAMIC
+            )
+        return Rigidbody3D(
+            mass=data.get("mass", 1.0),
+            gravity_scale=data.get("gravity_scale", 1.0),
+            use_gravity=data.get("use_gravity", True),
+            body_type=body_type,
+            restitution=data.get("restitution", 0.0),
+            friction=data.get("friction", 0.0),
+            linear_damping=data.get("linear_damping", 0.0),
+            angular_damping=data.get("angular_damping", 0.0),
+            freeze_rotation=data.get("freeze_rotation", False),
+            velocity=SceneSerializer._vec3_from_list(data.get("velocity", [0.0, 0.0, 0.0])),
+            angular_velocity=SceneSerializer._vec3_from_list(data.get("angular_velocity", [0.0, 0.0, 0.0])),
+        )
+
+    @staticmethod
+    def _box_collider3d_to_data(component: BoxCollider3D) -> dict:
+        return {
+            "size": SceneSerializer._vec3_to_list(component.size),
+            "offset": SceneSerializer._offset_to_data(component),
+            "is_trigger": component.is_trigger,
+            "category_mask": component.category_mask,
+            "collision_mask": component.collision_mask,
+        }
+
+    @staticmethod
+    def _box_collider3d_from_data(data: dict) -> BoxCollider3D:
+        return BoxCollider3D(
+            size=SceneSerializer._vec3_from_list(data.get("size", [1.0, 1.0, 1.0])),
+            offset=SceneSerializer._offset_from_data(data),
+            is_trigger=data.get("is_trigger", False),
+            category_mask=data.get("category_mask", 1),
+            collision_mask=data.get("collision_mask", 0xFFFFFFFF),
+        )
+
+    @staticmethod
+    def _sphere_collider3d_to_data(component: SphereCollider3D) -> dict:
+        return {
+            "radius": component.radius,
+            "offset": SceneSerializer._offset_to_data(component),
+            "is_trigger": component.is_trigger,
+            "category_mask": component.category_mask,
+            "collision_mask": component.collision_mask,
+        }
+
+    @staticmethod
+    def _sphere_collider3d_from_data(data: dict) -> SphereCollider3D:
+        return SphereCollider3D(
+            radius=data.get("radius", 0.5),
+            offset=SceneSerializer._offset_from_data(data),
+            is_trigger=data.get("is_trigger", False),
+            category_mask=data.get("category_mask", 1),
+            collision_mask=data.get("collision_mask", 0xFFFFFFFF),
+        )
+
+    @staticmethod
+    def _capsule_collider3d_to_data(component: CapsuleCollider3D) -> dict:
+        return {
+            "radius": component.radius,
+            "height": component.height,
+            "axis": component.axis,
+            "offset": SceneSerializer._offset_to_data(component),
+            "is_trigger": component.is_trigger,
+            "category_mask": component.category_mask,
+            "collision_mask": component.collision_mask,
+        }
+
+    @staticmethod
+    def _capsule_collider3d_from_data(data: dict) -> CapsuleCollider3D:
+        return CapsuleCollider3D(
+            radius=data.get("radius", 0.5),
+            height=data.get("height", 1.0),
+            axis=data.get("axis", "y"),
+            offset=SceneSerializer._offset_from_data(data),
+            is_trigger=data.get("is_trigger", False),
+            category_mask=data.get("category_mask", 1),
+            collision_mask=data.get("collision_mask", 0xFFFFFFFF),
+        )
+
+    @staticmethod
+    def _mesh_collider3d_to_data(component: MeshCollider3D) -> dict:
+        he = getattr(component, "half_extents", None)
+        return {
+            "mesh_path": component.mesh_path,
+            "half_extents": SceneSerializer._vec3_to_list(he) if he is not None else [0.5, 0.5, 0.5],
+            "use_mesh_bounds": getattr(component, "use_mesh_bounds", True),
+            "offset": SceneSerializer._offset_to_data(component),
+            "is_trigger": component.is_trigger,
+            "category_mask": component.category_mask,
+            "collision_mask": component.collision_mask,
+        }
+
+    @staticmethod
+    def _mesh_collider3d_from_data(data: dict) -> MeshCollider3D:
+        he_data = data.get("half_extents")
+        return MeshCollider3D(
+            mesh_path=data.get("mesh_path", None),
+            half_extents=(
+                SceneSerializer._vec3_from_list(he_data) if he_data is not None else None
+            ),
+            use_mesh_bounds=data.get("use_mesh_bounds", True),
+            offset=SceneSerializer._offset_from_data(data),
+            is_trigger=data.get("is_trigger", False),
+            category_mask=data.get("category_mask", 1),
+            collision_mask=data.get("collision_mask", 0xFFFFFFFF),
         )
 
     @staticmethod

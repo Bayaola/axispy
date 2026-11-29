@@ -4,6 +4,7 @@ from PyQt6.QtCore import Qt, QDir, QSize, QRect, pyqtSignal, QTimer
 from core.components import (
     Transform, Transform3D, CameraComponent, Camera3D, MeshRenderer,
     SpriteRenderer, Rigidbody2D, BoxCollider2D, CircleCollider2D, PolygonCollider2D,
+    Rigidbody3D, BoxCollider3D, SphereCollider3D, CapsuleCollider3D, MeshCollider3D,
     AnimatorComponent, ParticleEmitterComponent, TilemapComponent,
     DirectionalLight3D, PointLight3D, SpotLight3D,
 )
@@ -569,6 +570,16 @@ class InspectorDock(QDockWidget):
                 self.add_point_light3d_ui(components)
             elif comp_type == SpotLight3D:
                 self.add_spot_light3d_ui(components)
+            elif comp_type == Rigidbody3D:
+                self.add_rigidbody3d_ui(components)
+            elif comp_type == BoxCollider3D:
+                self.add_box_collider3d_ui(components)
+            elif comp_type == SphereCollider3D:
+                self.add_sphere_collider3d_ui(components)
+            elif comp_type == CapsuleCollider3D:
+                self.add_capsule_collider3d_ui(components)
+            elif comp_type == MeshCollider3D:
+                self.add_mesh_collider3d_ui(components)
 
         # Add Component Button
         self.add_btn = QPushButton("Add Component")
@@ -774,6 +785,11 @@ class InspectorDock(QDockWidget):
         "Transform3D": ("fa5s.cube", None),
         "Camera3D": ("fa5s.video", "#78c878"),
         "MeshRenderer": ("fa5s.cubes", "#64b4ff"),
+        "Rigidbody3D": ("fa5s.magnet", "#ffb43c"),
+        "BoxCollider3D": ("fa5s.vector-square", "#64dc64"),
+        "SphereCollider3D": ("fa5s.circle", "#64dc64"),
+        "CapsuleCollider3D": ("fa5s.ring", "#64dc64"),
+        "MeshCollider3D": ("fa5s.draw-polygon", "#64dc64"),
         "DirectionalLight3D": ("fa5s.sun", "#ffd700"),
         "PointLight3D": ("fa5s.lightbulb", "#ffd700"),
         "SpotLight3D": ("fa5s.bullseye", "#ffd700"),
@@ -1094,6 +1110,21 @@ class InspectorDock(QDockWidget):
             actions_3d_added = True
         if all(SpotLight3D not in e.components for e in self.current_entities):
             menu_3d.addAction(self._component_icon("fa5s.bullseye", "#ffd700"), "Spot Light 3D", lambda: self.batch_add_component(SpotLight3D))
+            actions_3d_added = True
+        if all(Rigidbody3D not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.magnet", "#ffb43c"), "Rigidbody 3D", lambda: self.batch_add_component(Rigidbody3D))
+            actions_3d_added = True
+        if all(BoxCollider3D not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.vector-square", "#64dc64"), "Box Collider 3D", lambda: self.batch_add_component(BoxCollider3D))
+            actions_3d_added = True
+        if all(SphereCollider3D not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.circle", "#64dc64"), "Sphere Collider 3D", lambda: self.batch_add_component(SphereCollider3D))
+            actions_3d_added = True
+        if all(CapsuleCollider3D not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.ring", "#64dc64"), "Capsule Collider 3D", lambda: self.batch_add_component(CapsuleCollider3D))
+            actions_3d_added = True
+        if all(MeshCollider3D not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.draw-polygon", "#64dc64"), "Mesh Collider 3D", lambda: self.batch_add_component(MeshCollider3D))
             actions_3d_added = True
 
         if actions_3d_added:
@@ -3946,4 +3977,63 @@ class {class_name}:
             FloatField("range", "Range", 0.1, 500.0, 0.5, decimals=2),
             FloatField("inner_angle", "Inner Angle", 1.0, 89.0, 1.0, decimals=1),
             FloatField("outer_angle", "Outer Angle", 1.5, 90.0, 1.0, decimals=1),
+        ))
+
+    def add_rigidbody3d_ui(self, bodies):
+        self._build_schema_ui("Rigidbody3D", Rigidbody3D, bodies, (
+            Vec3Field("velocity", "Velocity", min_val=-10000.0, max_val=10000.0, step=0.1, decimals=3),
+            FloatField("mass", "Mass", 0.0001, 100000.0, 0.1, decimals=3),
+            Vec3Field("angular_velocity", "Angular Velocity", min_val=-10000.0, max_val=10000.0, step=0.1, decimals=3),
+            FloatField("gravity_scale", "Gravity Scale", -10.0, 10.0, 0.1, decimals=2),
+            FloatField("elasticity", "Elasticity", 0.0, 1.0, 0.05, decimals=3),
+            FloatField("friction", "Friction", 0.0, 5.0, 0.05, decimals=3),
+            FloatField("linear_damping", "Linear Damping", 0.0, 50.0, 0.1, decimals=2),
+            FloatField("angular_damping", "Angular Damping", 0.0, 50.0, 0.1, decimals=2),
+            ComboField("body_type", "Body Type", [
+                ("Dynamic", Rigidbody3D.BODY_TYPE_DYNAMIC),
+                ("Kinematic", Rigidbody3D.BODY_TYPE_KINEMATIC),
+                ("Static", Rigidbody3D.BODY_TYPE_STATIC),
+            ]),
+            BoolField("use_gravity", "Use Gravity"),
+            BoolField("freeze_rotation", "Freeze Rotation"),
+        ))
+
+    def add_box_collider3d_ui(self, colliders):
+        self._build_schema_ui("BoxCollider3D", BoxCollider3D, colliders, (
+            Vec3Field("size", "Size", min_val=0.0, max_val=10000.0, step=0.1, decimals=3),
+            Vec3Field("offset", "Offset", min_val=-10000.0, max_val=10000.0, step=0.1, decimals=3),
+            BoolField("is_trigger", "Is Trigger"),
+            FloatField("category_mask", "Category Mask", 0.0, 4294967295.0, 1.0, decimals=0, as_int=True),
+            FloatField("collision_mask", "Collision Mask", 0.0, 4294967295.0, 1.0, decimals=0, as_int=True),
+        ))
+
+    def add_sphere_collider3d_ui(self, colliders):
+        self._build_schema_ui("SphereCollider3D", SphereCollider3D, colliders, (
+            FloatField("radius", "Radius", 0.0, 10000.0, 0.1, decimals=3),
+            Vec3Field("offset", "Offset", min_val=-10000.0, max_val=10000.0, step=0.1, decimals=3),
+            BoolField("is_trigger", "Is Trigger"),
+            FloatField("category_mask", "Category Mask", 0.0, 4294967295.0, 1.0, decimals=0, as_int=True),
+            FloatField("collision_mask", "Collision Mask", 0.0, 4294967295.0, 1.0, decimals=0, as_int=True),
+        ))
+
+    def add_capsule_collider3d_ui(self, colliders):
+        self._build_schema_ui("CapsuleCollider3D", CapsuleCollider3D, colliders, (
+            FloatField("radius", "Radius", 0.0, 10000.0, 0.1, decimals=3),
+            FloatField("height", "Height", 0.0, 10000.0, 0.1, decimals=3),
+            ComboField("axis", "Axis", [("X", "x"), ("Y", "y"), ("Z", "z")]),
+            Vec3Field("offset", "Offset", min_val=-10000.0, max_val=10000.0, step=0.1, decimals=3),
+            BoolField("is_trigger", "Is Trigger"),
+            FloatField("category_mask", "Category Mask", 0.0, 4294967295.0, 1.0, decimals=0, as_int=True),
+            FloatField("collision_mask", "Collision Mask", 0.0, 4294967295.0, 1.0, decimals=0, as_int=True),
+        ))
+
+    def add_mesh_collider3d_ui(self, colliders):
+        self._build_schema_ui("MeshCollider3D", MeshCollider3D, colliders, (
+            TextField("mesh_path", "Mesh Path", placeholder="Optional .obj asset path"),
+            Vec3Field("half_extents", "Half Extents", min_val=0.0, max_val=10000.0, step=0.1, decimals=3),
+            BoolField("use_mesh_bounds", "Use Mesh Bounds"),
+            Vec3Field("offset", "Offset", min_val=-10000.0, max_val=10000.0, step=0.1, decimals=3),
+            BoolField("is_trigger", "Is Trigger"),
+            FloatField("category_mask", "Category Mask", 0.0, 4294967295.0, 1.0, decimals=0, as_int=True),
+            FloatField("collision_mask", "Collision Mask", 0.0, 4294967295.0, 1.0, decimals=0, as_int=True),
         ))

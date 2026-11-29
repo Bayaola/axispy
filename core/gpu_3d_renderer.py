@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import math
 import os
 import weakref
 import numpy as np
@@ -262,6 +263,112 @@ def _build_plane_vertices() -> np.ndarray:
     return np.array(rows, dtype=np.float32)
 
 
+def _build_sphere_vertices(radius: float = 0.5, rings: int = 12, sectors: int = 16) -> np.ndarray:
+    """Return float32 interleaved (pos3, normal3, uv2) vertices for a UV sphere."""
+    rows: list[tuple[float, ...]] = []
+
+    def emit(p0, p1, p2, uv0, uv1, uv2):
+        for p, uv in ((p0, uv0), (p1, uv1), (p2, uv2)):
+            n = math.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) or 1.0
+            rows.append((p[0], p[1], p[2], p[0] / n, p[1] / n, p[2] / n, *uv))
+
+    def point(ring: int, sector: int):
+        phi = math.pi * ring / rings
+        theta = 2.0 * math.pi * sector / sectors
+        sp = math.sin(phi)
+        return (
+            radius * sp * math.cos(theta),
+            radius * math.cos(phi),
+            radius * sp * math.sin(theta),
+        )
+
+    for r in range(rings):
+        for s in range(sectors):
+            s2 = (s + 1) % sectors
+            p00 = point(r, s)
+            p01 = point(r, s2)
+            p10 = point(r + 1, s)
+            p11 = point(r + 1, s2)
+            u0 = s / sectors
+            u1 = (s + 1) / sectors
+            v0 = r / rings
+            v1 = (r + 1) / rings
+            emit(p00, p10, p11, (u0, v0), (u0, v1), (u1, v1))
+            emit(p00, p11, p01, (u0, v0), (u1, v1), (u1, v0))
+    return np.array(rows, dtype=np.float32)
+
+
+def _build_capsule_vertices(radius: float = 0.5, half_height: float = 0.5,
+                            rings: int = 6, sectors: int = 16) -> np.ndarray:
+    """Return float32 interleaved vertices for a Y-axis capsule (unit height 2)."""
+    rows: list[tuple[float, ...]] = []
+
+    def emit(p0, n0, uv0, p1, n1, uv1, p2, n2, uv2):
+        for p, n, uv in ((p0, n0, uv0), (p1, n1, uv1), (p2, n2, uv2)):
+            rows.append((*p, *n, *uv))
+
+    def _norm(v):
+        l = math.sqrt(sum(c * c for c in v)) or 1.0
+        return tuple(c / l for c in v)
+
+    # Cylinder side band + two hemispheres; unit capsule is 1 wide, 2 tall.
+    y_top, y_bot = half_height, -half_height
+    for s in range(sectors):
+        s2 = (s + 1) % sectors
+        a0 = 2.0 * math.pi * s / sectors
+        a1 = 2.0 * math.pi * s2 / sectors
+        c0, s_0 = math.cos(a0), math.sin(a0)
+        c1, s_1 = math.cos(a1), math.sin(a1)
+        # side quad between bottom/top rings
+        b0 = (radius * c0, y_bot, radius * s_0)
+        b1 = (radius * c1, y_bot, radius * s_1)
+        t0 = (radius * c0, y_top, radius * s_0)
+        t1 = (radius * c1, y_top, radius * s_1)
+        n0 = _norm((c0, 0.0, s_0))
+        n1 = _norm((c1, 0.0, s_1))
+        u0, u1 = s / sectors, (s + 1) / sectors
+        emit(b0, n0, (u0, 0.0), t0, n0, (u0, 1.0), t1, n1, (u1, 1.0))
+        emit(b0, n0, (u0, 0.0), t1, n1, (u1, 1.0), b1, n1, (u1, 0.0))
+
+    # Hemispheres: pole at +/- (half_height + radius), equator at +/- half_height
+    for sign in (1.0, -1.0):
+        pole_y = sign * (half_height + radius)
+        eq_y = sign * half_height
+        pole = (0.0, pole_y, 0.0)
+        pole_n = (0.0, sign, 0.0)
+        for r in range(rings):
+            phi0 = (math.pi / 2.0) * r / rings  # 0 at pole
+            phi1 = (math.pi / 2.0) * (r + 1) / rings
+            for s in range(sectors):
+                s2 = (s + 1) % sectors
+                a0 = 2.0 * math.pi * s / sectors
+                a1 = 2.0 * math.pi * s2 / sectors
+
+                def hemi_point(phi, a):
+                    # phi measured from pole; ring radius sin(phi), y = cos(phi)*radius + eq_y
+                    rr = radius * math.sin(phi)
+                    return (rr * math.cos(a), eq_y + sign * radius * math.cos(phi), rr * math.sin(a))
+
+                p00 = hemi_point(phi0, a0)
+                p01 = hemi_point(phi0, a1)
+                p10 = hemi_point(phi1, a0)
+                p11 = hemi_point(phi1, a1)
+
+                def hemi_normal(p):
+                    return _norm((p[0], p[1] - eq_y, p[2]))
+
+                u0, u1 = s / sectors, (s + 1) / sectors
+                v0, v1 = r / rings, (r + 1) / rings
+                if sign > 0:
+                    emit(p00, hemi_normal(p00), (u0, v0), p10, hemi_normal(p10), (u0, v1), p11, hemi_normal(p11), (u1, v1))
+                    emit(p00, hemi_normal(p00), (u0, v0), p11, hemi_normal(p11), (u1, v1), p01, hemi_normal(p01), (u1, v0))
+                else:
+                    emit(p00, hemi_normal(p00), (u0, v0), p11, hemi_normal(p11), (u1, v1), p10, hemi_normal(p10), (u0, v1))
+                    emit(p00, hemi_normal(p00), (u0, v0), p01, hemi_normal(p01), (u1, v0), p11, hemi_normal(p11), (u1, v1))
+        # pole cap fans handled implicitly: first ring row has phi0=0 -> all sectors share pole pos
+    return np.array(rows, dtype=np.float32)
+
+
 def _load_obj_vertices(path: str) -> np.ndarray | None:
     """Minimal Wavefront .obj parser returning interleaved (pos3, normal3, uv2) float32 array."""
     resolved = ResourceManager.resolve_path(path)
@@ -511,7 +618,14 @@ class Renderer3D:
             verts = _load_obj_vertices(mesh_path) if mesh_path else None
             if verts is None:
                 prim = (primitive or "cube").lower()
-                verts = _build_plane_vertices() if prim == "plane" else _build_cube_vertices()
+                if prim == "plane":
+                    verts = _build_plane_vertices()
+                elif prim == "sphere":
+                    verts = _build_sphere_vertices()
+                elif prim == "capsule":
+                    verts = _build_capsule_vertices()
+                else:
+                    verts = _build_cube_vertices()
             vbo = self.ctx.buffer(verts.tobytes())
             pos_vbo = self.ctx.buffer(np.ascontiguousarray(verts[:, 0:3], dtype=np.float32).tobytes())
             self._mesh_vbos[key] = vbo
