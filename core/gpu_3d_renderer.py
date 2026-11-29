@@ -598,6 +598,7 @@ class Renderer3D:
         self._mesh_pos_vbos: dict[str, object] = {}
         self._mesh_vaos: dict[str, object] = {}
         self._shadow_vaos: dict[str, object] = {}
+        self._mesh_vbo_failed: set[str] = set()
 
         # Skinned mesh VAO caches (key: "path::mesh_name")
         self._skinned_vbos: dict[str, object] = {}
@@ -753,12 +754,23 @@ class Renderer3D:
 
     # -- Mesh VAO cache ------------------------------------------------------
 
-    def _ensure_mesh_vbo(self, primitive: str = "cube", mesh_path: str | None = None) -> tuple[str, object]:
+    def _ensure_mesh_vbo(self, primitive: str = "cube", mesh_path: str | None = None) -> tuple[str, object] | None:
         key = f"file:{mesh_path}" if mesh_path else f"prim:{(primitive or 'cube').lower()}"
+        if mesh_path and key in self._mesh_vbo_failed:
+            return None
         vbo = self._mesh_vbos.get(key)
         if vbo is None:
             verts = _load_obj_vertices(mesh_path) if mesh_path else None
             if verts is None:
+                if mesh_path:
+                    # Explicit mesh asset failed to load: skip drawing rather than
+                    # silently substituting the default cube primitive.
+                    self._mesh_vbo_failed.add(key)
+                    _r3d_logger.warning(
+                        "Mesh asset could not be loaded; entity will not render",
+                        path=mesh_path,
+                    )
+                    return None
                 prim = (primitive or "cube").lower()
                 if prim == "plane":
                     verts = _build_plane_vertices()
@@ -775,7 +787,10 @@ class Renderer3D:
         return key, vbo
 
     def get_mesh_vao(self, primitive: str = "cube", mesh_path: str | None = None):
-        key, vbo = self._ensure_mesh_vbo(primitive=primitive, mesh_path=mesh_path)
+        entry = self._ensure_mesh_vbo(primitive=primitive, mesh_path=mesh_path)
+        if entry is None:
+            return None
+        key, vbo = entry
         vao = self._mesh_vaos.get(key)
         if vao is None:
             vao = self.ctx.vertex_array(
@@ -786,7 +801,10 @@ class Renderer3D:
         return vao
 
     def get_shadow_vao(self, primitive: str = "cube", mesh_path: str | None = None):
-        key, _vbo = self._ensure_mesh_vbo(primitive=primitive, mesh_path=mesh_path)
+        entry = self._ensure_mesh_vbo(primitive=primitive, mesh_path=mesh_path)
+        if entry is None:
+            return None
+        key, _vbo = entry
         vao = self._shadow_vaos.get(key)
         if vao is None:
             pos_vbo = self._mesh_pos_vbos[key]
@@ -931,6 +949,8 @@ class Renderer3D:
         double_sided: bool = False,
     ) -> None:
         vao = self.get_shadow_vao(primitive=primitive, mesh_path=mesh_path)
+        if vao is None:
+            return
         if double_sided:
             self.ctx.disable(moderngl.CULL_FACE)
         else:
@@ -1051,6 +1071,8 @@ class Renderer3D:
         receive_shadows: bool = True,
     ) -> None:
         vao = self.get_mesh_vao(primitive=primitive, mesh_path=mesh_path)
+        if vao is None:
+            return
         tex = self.get_texture(texture_surface, fallback_checker=use_checker_fallback)
         tex.use(location=0)
         self._shadow_depth.use(location=1)

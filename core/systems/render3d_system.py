@@ -477,8 +477,17 @@ class Render3DSystem(System):
     def _get_bone_matrices(self, entity: Entity, skin: SkinnedMeshRenderer):
         """Return the bone palette for a skinned entity (animated or bind pose)."""
         asset = skin.get_asset()
-        if asset is None or not asset.is_skinned:
+        if asset is None:
             return None
+        if not asset.is_skinned:
+            # Static (non-skinned) glTF: render rigidly via an identity palette.
+            # Vertices carry joint index 0 / weight 1, so a single identity bone
+            # reproduces the bind pose exactly.
+            cached = getattr(skin, "_bind_bones", None)
+            if cached is not None:
+                return cached
+            skin._bind_bones = [Matrix4.identity()]
+            return skin._bind_bones
         animator = entity.get_component(Animator3D)
         if animator is not None:
             if not animator.bone_matrices:

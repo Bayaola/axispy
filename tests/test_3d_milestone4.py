@@ -432,3 +432,150 @@ class TestSkinnedRenderSmoke:
             assert len(emitter._particles) == 30
         finally:
             r3d_sys.release()
+
+
+# ---------------------------------------------------------------------------
+# Static (non-skinned) glTF support
+# ---------------------------------------------------------------------------
+
+def _build_static_glb(path: str) -> str:
+    """Minimal *non-skinned* GLB: a single triangle, no skins/animations."""
+    positions = np.array(
+        [[-0.5, 0.0, -0.5], [0.5, 0.0, -0.5], [0.0, 0.6, -0.5]], dtype=np.float32
+    )
+    indices = np.array([0, 1, 2], dtype=np.uint16)
+
+    blob = bytearray()
+    views = []
+
+    def add_view(arr: np.ndarray, target: int = 34962):
+        offset = len(blob)
+        blob.extend(arr.tobytes())
+        views.append({
+            "buffer": 0,
+            "byteOffset": offset,
+            "byteLength": int(arr.nbytes),
+            "target": target,
+        })
+        return len(views) - 1
+
+    bv_pos = add_view(positions)
+    while len(blob) % 4:
+        blob.append(0)
+    bv_idx = add_view(indices, target=34963)
+
+    accessors = [
+        {"bufferView": bv_pos, "componentType": 5126, "count": 3, "type": "VEC3"},
+        {"bufferView": bv_idx, "componentType": 5123, "count": 3, "type": "SCALAR"},
+    ]
+
+    gltf = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "MeshNode", "mesh": 0}],
+        "meshes": [{
+            "name": "tri",
+            "primitives": [{
+                "attributes": {"POSITION": 0},
+                "indices": 1,
+                "material": 0,
+            }],
+        }],
+        "materials": [{"pbrMetallicRoughness": {"baseColorFactor": [0.0, 1.0, 0.0, 1.0]}}],
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{"byteLength": len(blob)}],
+    }
+
+    json_bytes = _pad4(json.dumps(gltf, separators=(",", ":")).encode("utf-8"))
+    bin_bytes = _pad4(bytes(blob), b"\x00")
+    total = 12 + 8 + len(json_bytes) + 8 + len(bin_bytes)
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<III", 0x46546C67, 2, total))
+        fh.write(struct.pack("<II", len(json_bytes), 0x4E4F534A))
+        fh.write(json_bytes)
+        fh.write(struct.pack("<II", len(bin_bytes), 0x004E4942))
+        fh.write(bin_bytes)
+    return path
+
+
+class TestStaticGltfRendering:
+    def test_static_glb_gets_identity_palette(self, tmp_path):
+        from core.math3d import Matrix4
+        glb = _build_static_glb(str(tmp_path / "static.glb"))
+        clear_gltf_cache()
+        asset = load_gltf_asset(glb)
+        assert asset is not None
+        assert not asset.is_skinned
+
+        world = World()
+        ent = world.create_entity("Static")
+        ent.add_component(Transform3D())
+        skin = ent.add_component(SkinnedMeshRenderer(mesh_path=glb, mesh_name="tri"))
+
+        bones = Render3DSystem._get_bone_matrices(None, ent, skin)
+        assert bones is not None and len(bones) == 1
+        assert bones[0]._m.tolist() == Matrix4.identity()._m.tolist()
+
+    def test_static_glb_renders_in_fbo(self, tmp_path):
+        from core.gpu_3d_renderer import Renderer3D
+        if not Renderer3D.is_available():
+            pytest.skip("moderngl not installed")
+
+        glb = _build_static_glb(str(tmp_path / "static.glb"))
+        clear_gltf_cache()
+        surface = pygame.Surface((320, 240))
+        world = World()
+        r3d_sys = Render3DSystem(target_surface=surface, use_fbo=True)
+        world.add_system(r3d_sys)
+
+        cam = world.create_entity("Camera")
+        cam_tr = cam.add_component(Transform3D(x=0.0, y=0.3, z=3.0))
+        cam_tr.look_at(Vector3(0.0, 0.2, 0.0))
+        cam.add_component(Camera3D(clear_color=(10, 15, 25, 255)))
+
+        mesh_ent = world.create_entity("StaticMesh")
+        mesh_ent.add_component(Transform3D())
+        mesh_ent.add_component(SkinnedMeshRenderer(mesh_path=glb, mesh_name="tri"))
+
+        try:
+            world.render(1.0 / 60.0, 1.0)
+            lit = 0
+            for y in range(40, 200, 20):
+                for x in range(60, 260, 20):
+                    px = surface.get_at((x, y))[:3]
+                    if px != (10, 15, 25):
+                        lit += 1
+            assert lit > 0
+        finally:
+            r3d_sys.release()
+
+    def test_failed_mesh_path_does_not_draw_cube(self, tmp_path):
+        """A MeshRenderer with an unloadable mesh_path must not fall back to cube."""
+        from core.gpu_3d_renderer import Renderer3D
+        if not Renderer3D.is_available():
+            pytest.skip("moderngl not installed")
+
+        surface = pygame.Surface((320, 240))
+        world = World()
+        r3d_sys = Render3DSystem(target_surface=surface, use_fbo=True)
+        world.add_system(r3d_sys)
+
+        cam = world.create_entity("Camera")
+        cam_tr = cam.add_component(Transform3D(x=0.0, y=0.3, z=3.0))
+        cam_tr.look_at(Vector3(0.0, 0.2, 0.0))
+        cam.add_component(Camera3D(clear_color=(10, 15, 25, 255)))
+
+        bad = world.create_entity("BadMesh")
+        bad.add_component(Transform3D())
+        bad.add_component(MeshRenderer(mesh_path=str(tmp_path / "missing.obj")))
+
+        try:
+            world.render(1.0 / 60.0, 1.0)
+            # Nothing should be drawn: every sampled pixel keeps the clear color
+            for y in range(0, 240, 30):
+                for x in range(0, 320, 30):
+                    assert surface.get_at((x, y))[:3] == (10, 15, 25)
+        finally:
+            r3d_sys.release()
