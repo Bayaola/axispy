@@ -1,10 +1,32 @@
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel, QPushButton, QHBoxLayout, QScrollArea, QSizePolicy
-from PyQt6.QtGui import QPixmap, QIcon, QImage, QImageReader
-from PyQt6.QtCore import Qt, QSize, QTimer
+from PyQt6.QtGui import QPixmap, QIcon, QImage, QImageReader, QPainter
+from PyQt6.QtCore import Qt, QSize, QTimer, QPointF
 import pygame
 import os
 import json
 from core.resources import ResourceManager
+
+
+def _compose_scaled(pixmap, size, pan):
+    """Center ``pixmap`` in a ``size`` canvas, offset by ``pan`` (QPointF)."""
+    canvas = QPixmap(size)
+    canvas.fill(Qt.GlobalColor.transparent)
+    if pixmap is not None and not pixmap.isNull() and size.width() > 1 and size.height() > 1:
+        x = (size.width() - pixmap.width()) // 2 + int(round(pan.x()))
+        y = (size.height() - pixmap.height()) // 2 + int(round(pan.y()))
+        painter = QPainter(canvas)
+        painter.drawPixmap(x, y, pixmap)
+        painter.end()
+    return canvas
+
+
+def _pan_clamp(pan, size):
+    """Clamp a pan offset so the preview cannot be dragged fully off-view."""
+    limit = max(size.width(), size.height())
+    return QPointF(
+        max(-limit, min(limit, pan.x())),
+        max(-limit, min(limit, pan.y())),
+    )
 
 class PreviewPanel(QWidget):
     def __init__(self, parent=None):
@@ -92,6 +114,8 @@ class ImagePreview(QWidget):
 
         self.image_label = QLabel()
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # Let mouse events reach this widget so drag-to-pan works
+        self.image_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         # Use Ignored policy to prevent the image from forcing the widget size
         self.image_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.layout.addWidget(self.image_label, 1) # Give it all available space
@@ -124,6 +148,8 @@ class ImagePreview(QWidget):
 
         self.original_pixmap = None
         self.zoom = 1.0  # 1.0 = fit to widget
+        self._pan = QPointF(0.0, 0.0)
+        self._drag_pos = None
 
     def load(self, path):
         self.original_pixmap = QPixmap(path)
@@ -138,6 +164,31 @@ class ImagePreview(QWidget):
     def resizeEvent(self, event):
         self.update_preview()
         super().resizeEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None:
+            self._pan = _pan_clamp(self._pan + event.position() - self._drag_pos, self.image_label.size())
+            self._drag_pos = event.position()
+            self.update_preview()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_pos is not None:
+            self._drag_pos = None
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event):
         if event.angleDelta().y() > 0:
@@ -155,6 +206,7 @@ class ImagePreview(QWidget):
         self.update_preview()
 
     def reset_zoom(self):
+        self._pan = QPointF(0.0, 0.0)
         self.set_zoom(1.0)
 
     def update_preview(self):
@@ -170,7 +222,7 @@ class ImagePreview(QWidget):
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation
                 )
-                self.image_label.setPixmap(scaled)
+                self.image_label.setPixmap(_compose_scaled(scaled, size, self._pan))
 
     def cleanup(self):
         pass
@@ -238,6 +290,7 @@ class AnimationClipPreview(QWidget):
         self.layout = QVBoxLayout(self)
         self.preview_label = QLabel("No Preview")
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.preview_label.setMinimumSize(220, 180)
         self.layout.addWidget(self.preview_label)
 
@@ -284,6 +337,8 @@ class AnimationClipPreview(QWidget):
         self.fps = 12.0
         self.anim_path = ""
         self.zoom = 1.0
+        self._pan = QPointF(0.0, 0.0)
+        self._drag_pos = None
 
     def load(self, path):
         self.stop()
@@ -381,7 +436,32 @@ class AnimationClipPreview(QWidget):
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation
             )
-            self.preview_label.setPixmap(scaled)
+            self.preview_label.setPixmap(_compose_scaled(scaled, size, self._pan))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None:
+            self._pan = _pan_clamp(self._pan + event.position() - self._drag_pos, self.preview_label.size())
+            self._drag_pos = event.position()
+            self.show_frame()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_pos is not None:
+            self._drag_pos = None
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event):
         if event.angleDelta().y() > 0:
@@ -399,6 +479,7 @@ class AnimationClipPreview(QWidget):
         self.show_frame()
 
     def reset_zoom(self):
+        self._pan = QPointF(0.0, 0.0)
         self.set_zoom(1.0)
 
     def advance_frame(self):
@@ -447,14 +528,14 @@ class Model3DPreview(QWidget):
 
         self.preview_label = QLabel("Loading 3D preview...")
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.preview_label.setMinimumSize(*self._PREVIEW_SIZE)
         self.layout.addWidget(self.preview_label)
 
         controls = QHBoxLayout()
-        self.rotate_chk = QPushButton("Pause Rotation")
+        self.rotate_chk = QPushButton("Auto-Rotate")
         self.rotate_chk.setCheckable(True)
-        self.rotate_chk.setChecked(True)
-        self.rotate_chk.clicked.connect(self._on_rotate_toggled)
+        self.rotate_chk.setChecked(False)
         controls.addWidget(self.rotate_chk)
         controls.addStretch(1)
         self.layout.addLayout(controls)
@@ -494,6 +575,9 @@ class Model3DPreview(QWidget):
         self._cam_tr = None
         self._cam_base_z = 4.0
         self.zoom = 1.0
+        self._yaw = 0.0
+        self._pitch = 0.0
+        self._drag_pos = None
 
     def load(self, path):
         self.cleanup()
@@ -559,8 +643,44 @@ class Model3DPreview(QWidget):
         self._render_frame()
         self._timer.start(50)
 
-    def _on_rotate_toggled(self, checked):
-        self.rotate_chk.setText("Resume Rotation" if checked else "Pause Rotation")
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None:
+            delta = event.position() - self._drag_pos
+            self._drag_pos = event.position()
+            self._yaw = (self._yaw - delta.x() * 0.5) % 360.0
+            self._pitch = max(-80.0, min(80.0, self._pitch + delta.y() * 0.5))
+            self._apply_model_rotation()
+            self._render_now()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_pos is not None:
+            self._drag_pos = None
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _apply_model_rotation(self):
+        if self._model_tr is not None and self._vec3 is not None:
+            self._model_tr.euler_angles = self._vec3(self._pitch, self._yaw, 0.0)
+
+    def _render_now(self):
+        if self._anim is not None:
+            self._anim.update(0.016, self._entities)
+        if self._r3d is not None:
+            self._r3d.update(0.016, self._entities)
+        self._render_frame()
 
     def wheelEvent(self, event):
         if event.angleDelta().y() > 0:
@@ -590,9 +710,9 @@ class Model3DPreview(QWidget):
 
     def _tick(self):
         dt = 0.05
-        if self.rotate_chk.isChecked() and self._model_tr is not None and self._vec3 is not None:
-            self._angle = (self._angle + 45.0 * dt) % 360.0
-            self._model_tr.euler_angles = self._vec3(0.0, self._angle, 0.0)
+        if self.rotate_chk.isChecked() and self._vec3 is not None:
+            self._yaw = (self._yaw + 45.0 * dt) % 360.0
+            self._apply_model_rotation()
         if self._anim is not None:
             self._anim.update(dt, self._entities)
         if self._r3d is not None:
@@ -630,6 +750,9 @@ class Model3DPreview(QWidget):
         self._model_tr = None
         self._surface = None
         self._angle = 0.0
+        self._yaw = 0.0
+        self._pitch = 0.0
+        self._drag_pos = None
         self._vec3 = None
         self._cam_tr = None
         self.zoom = 1.0
