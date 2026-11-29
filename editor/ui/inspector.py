@@ -898,282 +898,176 @@ class InspectorDock(QDockWidget):
     def show_add_component_menu(self):
         if not self.current_entities:
             return
-            
+
         menu = QMenu(self)
-        actions_added = False
-        
-        # Check if ALL entities lack the component to allow adding
-        # Or allow adding if ANY lacks it? 
-        # Strict approach: only allow if ALL lack it (to ensure commonality)
-        # Or check individually.
-        # For simplicity, let's say we can only add if NONE have it (common scenario)
-        # or if we are smart, we add to those who don't have it.
-        
-        # Let's check common components again to see what is missing
+        menu_added = False
 
-        # We can add SpriteRenderer if not present in common types?
-        # Or better: check if we can add to all.
-        
-        can_add_sprite = all(SpriteRenderer not in e.components for e in self.current_entities)
-        if can_add_sprite:
-            menu.addAction(self._component_icon("fa5s.image", "#64b4ff"), "Sprite Renderer", lambda: self.batch_add_component(SpriteRenderer))
-            actions_added = True
+        def can_add(component_type):
+            return all(component_type not in e.components for e in self.current_entities)
 
-        can_add_camera = all(CameraComponent not in e.components for e in self.current_entities)
-        if can_add_camera:
-            menu.addAction(self._component_icon("fa5s.camera", "#78c878"), "Camera Component", lambda: self.batch_add_component(CameraComponent))
-            actions_added = True
-            
-        can_add_script = True # Scripts can be multiple? No, ScriptComponent is unique per entity currently in this engine design?
-        # Looking at ECS, components are stored by type. So only one ScriptComponent per entity.
-        can_add_script = all(ScriptComponent not in e.components for e in self.current_entities)
-        
-        if can_add_script:
-            menu.addAction(self._component_icon("fa5s.scroll", "#dcb450"), "Script Component", self.add_new_script_component)
-            actions_added = True
+        def add_entry(parent_menu, icon, color, label, component_type=None, callback=None):
+            nonlocal menu_added
+            if component_type is not None and not can_add(component_type):
+                return False
+            if callback is None:
+                callback = lambda c=component_type: self.batch_add_component(c)
+            parent_menu.addAction(self._component_icon(icon, color), label, callback)
+            menu_added = True
+            return True
 
-        can_add_sound = all(SoundComponent not in e.components for e in self.current_entities)
-        if can_add_sound:
-            menu.addAction(self._component_icon("fa5s.volume-up", "#b482dc"), "Sound Component", lambda: self.batch_add_component(SoundComponent))
-            actions_added = True
+        # --- General-purpose components (work in both 2D and 3D) ---
+        add_entry(menu, "fa5s.scroll", "#dcb450", "Script Component",
+                  callback=self.add_new_script_component)
+        add_entry(menu, "fa5s.volume-up", "#b482dc", "Sound Component", SoundComponent)
+        add_entry(menu, "fa5s.stopwatch", "#b4dc78", "Timer", TimerComponent)
 
-        # Network submenu
-        network_menu = menu.addMenu(self._component_icon("fa5s.network-wired", "#50b4dc"), "Network")
-        network_actions_added = False
+        # --- 2D components ---
+        menu_2d = menu.addMenu(self._component_icon("fa5s.square", "#58c98f"), "2D")
+        added_2d = False
+        for icon, color, label, comp in (
+            ("fa5s.image", "#64b4ff", "Sprite Renderer", SpriteRenderer),
+            ("fa5s.camera", "#78c878", "Camera", CameraComponent),
+            ("fa5s.film", "#ff8c64", "Animator", AnimatorComponent),
+            ("fa5s.magic", "#ffdc50", "Particle Emitter", ParticleEmitterComponent),
+            ("fa5s.th", "#78c8a0", "Tilemap", TilemapComponent),
+        ):
+            if add_entry(menu_2d, icon, color, label, comp):
+                added_2d = True
 
-        if all(WebSocketComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.plug", "#50b4dc"), "WebSocket", lambda: self.batch_add_component(WebSocketComponent))
-            network_actions_added = True
-        if all(HTTPClientComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.satellite-dish", "#50b4dc"), "HTTP Client", lambda: self.batch_add_component(HTTPClientComponent))
-            network_actions_added = True
-        if all(HTTPRequestComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.envelope", "#50b4dc"), "HTTP Request", lambda: self.batch_add_component(HTTPRequestComponent))
-            network_actions_added = True
-        if all(WebviewComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.globe", "#50b4dc"), "Webview", lambda: self.batch_add_component(WebviewComponent))
-            network_actions_added = True
-        if all(WebRTCComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.video", "#50b4dc"), "WebRTC", lambda: self.batch_add_component(WebRTCComponent))
-            network_actions_added = True
-        if all(MultiplayerComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.users", "#50b4dc"), "Multiplayer", lambda: self.batch_add_component(MultiplayerComponent))
-            network_actions_added = True
-        if all(NetworkIdentityComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.id-badge", "#50b4dc"), "Network Identity", lambda: self.batch_add_component(NetworkIdentityComponent))
-            network_actions_added = True
+        phys_2d = menu_2d.addMenu(self._component_icon("fa5s.bolt", "#ffb43c"), "Physics")
+        added_phys_2d = False
+        if add_entry(phys_2d, "fa5s.magnet", "#ffb43c", "Rigidbody 2D",
+                     Rigidbody2D, self.batch_add_rigidbody):
+            added_phys_2d = True
+        if add_entry(phys_2d, "fa5s.vector-square", "#64dc64", "Box Collider 2D",
+                     BoxCollider2D, self.batch_add_box_collider):
+            added_phys_2d = True
+        if add_entry(phys_2d, "fa5s.circle", "#64dc64", "Circle Collider 2D",
+                     CircleCollider2D, self.batch_add_circle_collider):
+            added_phys_2d = True
+        if add_entry(phys_2d, "fa5s.draw-polygon", "#64dc64", "Polygon Collider 2D",
+                     PolygonCollider2D, self.batch_add_polygon_collider):
+            added_phys_2d = True
+        if not added_phys_2d:
+            phys_2d.deleteLater()
 
-        if network_actions_added:
-            actions_added = True
-        else:
-            network_menu.deleteLater()
+        light_2d = menu_2d.addMenu(self._component_icon("fa5s.lightbulb", "#ffd700"), "Lighting")
+        added_light_2d = False
+        if add_entry(light_2d, "fa5s.lightbulb", "#ffd700", "Point Light 2D", PointLight2D):
+            added_light_2d = True
+        if add_entry(light_2d, "fa5s.caret-down", "#ffd700", "Spot Light 2D", SpotLight2D):
+            added_light_2d = True
+        if add_entry(light_2d, "fa5s.square", "#8b8b8b", "Light Occluder 2D",
+                     LightOccluder2D, self.batch_add_light_occluder):
+            added_light_2d = True
+        if not added_light_2d:
+            light_2d.deleteLater()
 
-        physics_menu = menu.addMenu(self._component_icon("fa5s.bolt", "#ffb43c"), "Physics")
-        physics_actions_added = False
+        if not (added_2d or added_phys_2d or added_light_2d):
+            menu_2d.deleteLater()
 
-        can_add_rigidbody = all(Rigidbody2D not in e.components for e in self.current_entities)
-        if can_add_rigidbody:
-            physics_menu.addAction(self._component_icon("fa5s.magnet", "#ffb43c"), "Rigidbody 2D", self.batch_add_rigidbody)
-            physics_actions_added = True
+        # --- 3D components ---
+        menu_3d = menu.addMenu(self._component_icon("fa5s.cube", "#c678dd"), "3D")
+        added_3d = False
+        for icon, color, label, comp in (
+            ("fa5s.cube", "#64b4ff", "Transform 3D", Transform3D),
+            ("fa5s.cubes", "#64b4ff", "Mesh Renderer", MeshRenderer),
+            ("fa5s.project-diagram", "#56b6c2", "Skinned Mesh 3D", SkinnedMeshRenderer),
+            ("fa5s.video", "#78c878", "Camera 3D", Camera3D),
+            ("fa5s.running", "#c678dd", "Animator 3D", Animator3D),
+            ("fa5s.magic", "#e5c07b", "Particle Emitter 3D", ParticleEmitter3D),
+        ):
+            if add_entry(menu_3d, icon, color, label, comp):
+                added_3d = True
 
-        can_add_box_collider = all(BoxCollider2D not in e.components for e in self.current_entities)
-        if can_add_box_collider:
-            physics_menu.addAction(self._component_icon("fa5s.vector-square", "#64dc64"), "Box Collider 2D", self.batch_add_box_collider)
-            physics_actions_added = True
+        light_3d = menu_3d.addMenu(self._component_icon("fa5s.lightbulb", "#ffd700"), "Lighting")
+        added_light_3d = False
+        if add_entry(light_3d, "fa5s.sun", "#ffd700", "Directional Light 3D", DirectionalLight3D):
+            added_light_3d = True
+        if add_entry(light_3d, "fa5s.lightbulb", "#ffd700", "Point Light 3D", PointLight3D):
+            added_light_3d = True
+        if add_entry(light_3d, "fa5s.bullseye", "#ffd700", "Spot Light 3D", SpotLight3D):
+            added_light_3d = True
+        if not added_light_3d:
+            light_3d.deleteLater()
 
-        can_add_circle_collider = all(CircleCollider2D not in e.components for e in self.current_entities)
-        if can_add_circle_collider:
-            physics_menu.addAction(self._component_icon("fa5s.circle", "#64dc64"), "Circle Collider 2D", self.batch_add_circle_collider)
-            physics_actions_added = True
+        phys_3d = menu_3d.addMenu(self._component_icon("fa5s.bolt", "#ffb43c"), "Physics")
+        added_phys_3d = False
+        if add_entry(phys_3d, "fa5s.magnet", "#ffb43c", "Rigidbody 3D", Rigidbody3D):
+            added_phys_3d = True
+        if add_entry(phys_3d, "fa5s.vector-square", "#64dc64", "Box Collider 3D", BoxCollider3D):
+            added_phys_3d = True
+        if add_entry(phys_3d, "fa5s.circle", "#64dc64", "Sphere Collider 3D", SphereCollider3D):
+            added_phys_3d = True
+        if add_entry(phys_3d, "fa5s.ring", "#64dc64", "Capsule Collider 3D", CapsuleCollider3D):
+            added_phys_3d = True
+        if add_entry(phys_3d, "fa5s.draw-polygon", "#64dc64", "Mesh Collider 3D", MeshCollider3D):
+            added_phys_3d = True
+        if not added_phys_3d:
+            phys_3d.deleteLater()
 
-        can_add_polygon_collider = all(PolygonCollider2D not in e.components for e in self.current_entities)
-        if can_add_polygon_collider:
-            physics_menu.addAction(self._component_icon("fa5s.draw-polygon", "#64dc64"), "Polygon Collider 2D", self.batch_add_polygon_collider)
-            physics_actions_added = True
-
-        if physics_actions_added:
-            actions_added = True
-        else:
-            physics_menu.deleteLater()
-
-        can_add_animator = all(AnimatorComponent not in e.components for e in self.current_entities)
-        if can_add_animator:
-            menu.addAction(self._component_icon("fa5s.film", "#ff8c64"), "Animator Component", lambda: self.batch_add_component(AnimatorComponent))
-            actions_added = True
-
-        can_add_particle_emitter = all(ParticleEmitterComponent not in e.components for e in self.current_entities)
-        if can_add_particle_emitter:
-            menu.addAction(self._component_icon("fa5s.magic", "#ffdc50"), "Particle Emitter", lambda: self.batch_add_component(ParticleEmitterComponent))
-            actions_added = True
-
-        can_add_tilemap = all(TilemapComponent not in e.components for e in self.current_entities)
-        if can_add_tilemap:
-            menu.addAction(self._component_icon("fa5s.th", "#78c8a0"), "Tilemap", lambda: self.batch_add_component(TilemapComponent))
-            actions_added = True
-
-        can_add_timer = all(TimerComponent not in e.components for e in self.current_entities)
-        if can_add_timer:
-            menu.addAction(self._component_icon("fa5s.stopwatch", "#b4dc78"), "Timer", lambda: self.batch_add_component(TimerComponent))
-            actions_added = True
-
-        # UI Components Submenu
-        ui_menu = menu.addMenu(self._component_icon("fa5s.palette", "#c896ff"), "UI")
-        ui_actions_added = False
-        
-        if all(TextRenderer not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.font", "#c896ff"), "Text Renderer", lambda: self.batch_add_component(TextRenderer))
-            ui_actions_added = True
-            
-        if all(ButtonComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.hand-pointer", "#c896ff"), "Button", lambda: self.batch_add_component(ButtonComponent))
-            ui_actions_added = True
-            
-        if all(TextInputComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.keyboard", "#c896ff"), "Text Input", lambda: self.batch_add_component(TextInputComponent))
-            ui_actions_added = True
-            
-        if all(SliderComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.sliders-h", "#c896ff"), "Slider", lambda: self.batch_add_component(SliderComponent))
-            ui_actions_added = True
-            
-        if all(ProgressBarComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.tasks", "#c896ff"), "Progress Bar", lambda: self.batch_add_component(ProgressBarComponent))
-            ui_actions_added = True
-            
-        if all(CheckBoxComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.check-square", "#c896ff"), "Check Box", lambda: self.batch_add_component(CheckBoxComponent))
-            ui_actions_added = True
-            
-        if all(ImageRenderer not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.image", "#c896ff"), "Image (UI)", lambda: self.batch_add_component(ImageRenderer))
-            ui_actions_added = True
-            
-        if all(HBoxContainerComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.arrows-alt-h", "#c896ff"), "HBox Container", lambda: self.batch_add_component(HBoxContainerComponent))
-            ui_actions_added = True
-            
-        if all(VBoxContainerComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.arrows-alt-v", "#c896ff"), "VBox Container", lambda: self.batch_add_component(VBoxContainerComponent))
-            ui_actions_added = True
-            
-        if all(GridBoxContainerComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.border-all", "#c896ff"), "GridBox Container", lambda: self.batch_add_component(GridBoxContainerComponent))
-            ui_actions_added = True
-
-        if ui_actions_added:
-            actions_added = True
-        else:
-            ui_menu.deleteLater()
-
-        # Steering AI Submenu
-        nav_menu = menu.addMenu(self._component_icon("fa5s.compass", "#b4c864"), "Steering AI")
-        nav_actions_added = False
-
-        if all(SteeringAgentComponent not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.crosshairs", "#b4c864"), "Steering Agent", lambda: self.batch_add_component(SteeringAgentComponent))
-            nav_actions_added = True
-        if all(SeekBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.arrow-right", "#b4c864"), "Seek Behavior", lambda: self.batch_add_component(SeekBehavior))
-            nav_actions_added = True
-        if all(FleeBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.arrow-left", "#b4c864"), "Flee Behavior", lambda: self.batch_add_component(FleeBehavior))
-            nav_actions_added = True
-        if all(ArriveBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.bullseye", "#b4c864"), "Arrive Behavior", lambda: self.batch_add_component(ArriveBehavior))
-            nav_actions_added = True
-        if all(WanderBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.random", "#b4c864"), "Wander Behavior", lambda: self.batch_add_component(WanderBehavior))
-            nav_actions_added = True
-        if all(SeparationBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.expand-arrows-alt", "#b4c864"), "Separation Behavior", lambda: self.batch_add_component(SeparationBehavior))
-            nav_actions_added = True
-        if all(CohesionBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.link", "#b4c864"), "Cohesion Behavior", lambda: self.batch_add_component(CohesionBehavior))
-            nav_actions_added = True
-        if all(AlignmentBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.arrow-up", "#b4c864"), "Alignment Behavior", lambda: self.batch_add_component(AlignmentBehavior))
-            nav_actions_added = True
-
-        if nav_actions_added:
-            actions_added = True
-        else:
-            nav_menu.deleteLater()
-
-        # 3D Submenu
-        menu_3d = menu.addMenu(self._component_icon("fa5s.cube", "#64b4ff"), "3D")
-        actions_3d_added = False
-
-        if all(Transform3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.cube", "#64b4ff"), "Transform 3D", lambda: self.batch_add_component(Transform3D))
-            actions_3d_added = True
-        if all(MeshRenderer not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.cubes", "#64b4ff"), "Mesh Renderer", lambda: self.batch_add_component(MeshRenderer))
-            actions_3d_added = True
-        if all(Camera3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.video", "#78c878"), "Camera 3D", lambda: self.batch_add_component(Camera3D))
-            actions_3d_added = True
-        if all(DirectionalLight3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.sun", "#ffd700"), "Directional Light 3D", lambda: self.batch_add_component(DirectionalLight3D))
-            actions_3d_added = True
-        if all(PointLight3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.lightbulb", "#ffd700"), "Point Light 3D", lambda: self.batch_add_component(PointLight3D))
-            actions_3d_added = True
-        if all(SpotLight3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.bullseye", "#ffd700"), "Spot Light 3D", lambda: self.batch_add_component(SpotLight3D))
-            actions_3d_added = True
-        if all(Rigidbody3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.magnet", "#ffb43c"), "Rigidbody 3D", lambda: self.batch_add_component(Rigidbody3D))
-            actions_3d_added = True
-        if all(BoxCollider3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.vector-square", "#64dc64"), "Box Collider 3D", lambda: self.batch_add_component(BoxCollider3D))
-            actions_3d_added = True
-        if all(SphereCollider3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.circle", "#64dc64"), "Sphere Collider 3D", lambda: self.batch_add_component(SphereCollider3D))
-            actions_3d_added = True
-        if all(CapsuleCollider3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.ring", "#64dc64"), "Capsule Collider 3D", lambda: self.batch_add_component(CapsuleCollider3D))
-            actions_3d_added = True
-        if all(MeshCollider3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.draw-polygon", "#64dc64"), "Mesh Collider 3D", lambda: self.batch_add_component(MeshCollider3D))
-            actions_3d_added = True
-        if all(SkinnedMeshRenderer not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.project-diagram", "#56b6c2"), "Skinned Mesh 3D", lambda: self.batch_add_component(SkinnedMeshRenderer))
-            actions_3d_added = True
-        if all(Animator3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.running", "#c678dd"), "Animator 3D", lambda: self.batch_add_component(Animator3D))
-            actions_3d_added = True
-        if all(ParticleEmitter3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.magic", "#e5c07b"), "Particle Emitter 3D", lambda: self.batch_add_component(ParticleEmitter3D))
-            actions_3d_added = True
-
-        if actions_3d_added:
-            actions_added = True
-        else:
+        if not added_3d and not added_light_3d and not added_phys_3d:
             menu_3d.deleteLater()
 
-        # Lighting Submenu
-        light_menu = menu.addMenu(self._component_icon("fa5s.lightbulb", "#ffd700"), "Lighting")
-        light_actions_added = False
+        # --- Network ---
+        network_menu = menu.addMenu(self._component_icon("fa5s.network-wired", "#50b4dc"), "Network")
+        added_network = False
+        for icon, label, comp in (
+            ("fa5s.plug", "WebSocket", WebSocketComponent),
+            ("fa5s.satellite-dish", "HTTP Client", HTTPClientComponent),
+            ("fa5s.envelope", "HTTP Request", HTTPRequestComponent),
+            ("fa5s.globe", "Webview", WebviewComponent),
+            ("fa5s.video", "WebRTC", WebRTCComponent),
+            ("fa5s.users", "Multiplayer", MultiplayerComponent),
+            ("fa5s.id-badge", "Network Identity", NetworkIdentityComponent),
+        ):
+            if add_entry(network_menu, icon, "#50b4dc", label, comp):
+                added_network = True
+        if not added_network:
+            network_menu.deleteLater()
 
-        if all(PointLight2D not in e.components for e in self.current_entities):
-            light_menu.addAction(self._component_icon("fa5s.lightbulb", "#ffd700"), "Point Light 2D", lambda: self.batch_add_component(PointLight2D))
-            light_actions_added = True
-        if all(SpotLight2D not in e.components for e in self.current_entities):
-            light_menu.addAction(self._component_icon("fa5s.caret-down", "#ffd700"), "Spot Light 2D", lambda: self.batch_add_component(SpotLight2D))
-            light_actions_added = True
-        if all(LightOccluder2D not in e.components for e in self.current_entities):
-            light_menu.addAction(self._component_icon("fa5s.square", "#8b8b8b"), "Light Occluder 2D", self.batch_add_light_occluder)
-            light_actions_added = True
+        # --- UI ---
+        ui_menu = menu.addMenu(self._component_icon("fa5s.palette", "#c896ff"), "UI")
+        added_ui = False
+        for icon, label, comp in (
+            ("fa5s.font", "Text Renderer", TextRenderer),
+            ("fa5s.hand-pointer", "Button", ButtonComponent),
+            ("fa5s.keyboard", "Text Input", TextInputComponent),
+            ("fa5s.sliders-h", "Slider", SliderComponent),
+            ("fa5s.tasks", "Progress Bar", ProgressBarComponent),
+            ("fa5s.check-square", "Check Box", CheckBoxComponent),
+            ("fa5s.image", "Image (UI)", ImageRenderer),
+            ("fa5s.arrows-alt-h", "HBox Container", HBoxContainerComponent),
+            ("fa5s.arrows-alt-v", "VBox Container", VBoxContainerComponent),
+            ("fa5s.border-all", "GridBox Container", GridBoxContainerComponent),
+        ):
+            if add_entry(ui_menu, icon, "#c896ff", label, comp):
+                added_ui = True
+        if not added_ui:
+            ui_menu.deleteLater()
 
-        if light_actions_added:
-            actions_added = True
-        else:
-            light_menu.deleteLater()
+        # --- Steering AI ---
+        nav_menu = menu.addMenu(self._component_icon("fa5s.compass", "#b4c864"), "Steering AI")
+        added_nav = False
+        for icon, label, comp in (
+            ("fa5s.crosshairs", "Steering Agent", SteeringAgentComponent),
+            ("fa5s.arrow-right", "Seek Behavior", SeekBehavior),
+            ("fa5s.arrow-left", "Flee Behavior", FleeBehavior),
+            ("fa5s.bullseye", "Arrive Behavior", ArriveBehavior),
+            ("fa5s.random", "Wander Behavior", WanderBehavior),
+            ("fa5s.expand-arrows-alt", "Separation Behavior", SeparationBehavior),
+            ("fa5s.link", "Cohesion Behavior", CohesionBehavior),
+            ("fa5s.arrow-up", "Alignment Behavior", AlignmentBehavior),
+        ):
+            if add_entry(nav_menu, icon, "#b4c864", label, comp):
+                added_nav = True
+        if not added_nav:
+            nav_menu.deleteLater()
 
-        if not actions_added:
+        if not menu_added:
             action = menu.addAction("No more components available")
             action.setEnabled(False)
-            
+
         # Use cursor position to ensure menu is visible
         menu.exec(QCursor.pos())
 

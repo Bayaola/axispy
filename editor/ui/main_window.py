@@ -926,14 +926,30 @@ class MainWindow(QMainWindow):
         if not self.project_path:
             return False
         config = self._read_project_config()
-        if not config:
+        scene_path = self._resolve_scene_path(config.get("last_opened_scene", "")) if config else None
+        if scene_path and os.path.exists(scene_path):
+            if self._load_scene_from_path(scene_path, show_error=False):
+                return True
+        return self._create_project_default_scene()
+
+    def _create_project_default_scene(self):
+        """Create an in-memory scene matching the project's dimension when no
+        scene file could be loaded (e.g. a freshly created project)."""
+        # Never wipe a scene that already has content
+        if self.scene is not None and getattr(self.scene.world, "entities", None):
             return False
-        scene_path = self._resolve_scene_path(config.get("last_opened_scene", ""))
-        if not scene_path:
-            return False
-        if not os.path.exists(scene_path):
-            return False
-        return self._load_scene_from_path(scene_path, show_error=False)
+        mode = ""
+        if isinstance(self.project_config, dict):
+            mode = str(self.project_config.get("mode", "")).strip().lower()
+        dimension = "3d" if mode == "3d" else "2d"
+        self.scene = Scene("Main Scene", dimension=dimension)
+        self.scene.ensure_main_camera()
+        self.current_scene_path = None
+        self.viewport.bind_scene(self.scene)
+        self.hierarchy_dock.scene = self.scene
+        self.hierarchy_dock.refresh()
+        self.inspector_dock.set_entity(None)
+        return True
 
     def _load_scene_from_path(self, file_path, show_error=True):
         try:

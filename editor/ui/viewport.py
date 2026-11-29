@@ -33,6 +33,7 @@ from core.input import Input
 from core.input_map import InputMap
 from editor.ui.gizmo import Gizmo
 from editor.ui.gizmo3d import Gizmo3D
+from editor.ui.scene_icons import SceneIconOverlay
 from editor.undo_manager import (
     TransformCommand, Transform3DCommand, DeleteEntitiesCommand,
     PropertyChangeCommand, MultiPropertyChangeCommand, TilemapEditCommand,
@@ -178,6 +179,9 @@ class PygameViewport(QWidget):
         # Gizmo
         self.gizmo = Gizmo()
         self.gizmo3d = Gizmo3D()
+
+        # Editor icons for helper entities (cameras, lights, sounds, ...)
+        self.icon_overlay = SceneIconOverlay()
         
         # Use a QTimer to simulate the game loop for the editor preview
         self.timer = QTimer(self)
@@ -426,13 +430,10 @@ class PygameViewport(QWidget):
                     continue
                 tris = self._get_pick_triangles(None, skin)
                 double_sided = skin.double_sided
-            elif (
-                entity.get_component(Camera3D) is not None
-                or entity.get_component(DirectionalLight3D) is not None
-                or entity.get_component(PointLight3D) is not None
-                or entity.get_component(SpotLight3D) is not None
-            ):
-                t_hit = ray.intersect_obb(tr.world_matrix, Vector3(0.35, 0.35, 0.35))
+            elif self.icon_overlay.icon_for(entity) is not None:
+                # Helper entities (camera, lights, sounds, ...) have no mesh —
+                # give them an invisible pick volume matching their icon.
+                t_hit = ray.intersect_obb(tr.world_matrix, Vector3(0.5, 0.5, 0.5))
                 if t_hit is not None and t_hit < best_t:
                     best_t = t_hit
                     best_entity = entity
@@ -1143,6 +1144,9 @@ class PygameViewport(QWidget):
         if self.physics_debug_mode:
             self._draw_physics_debug()
 
+        # Draw helper-entity icons (cameras, lights, sounds, ...)
+        self._draw_entity_icons()
+
         # Draw Gizmo
         if is_3d:
             self.gizmo3d.set_targets(self.selected_entities)
@@ -1158,6 +1162,61 @@ class PygameViewport(QWidget):
         
         # Trigger PyQt repaint
         self.update()
+
+    def _draw_entity_icons(self):
+        """Draw editor icons for entities with non-visual marker components."""
+        if not self.scene or not self.scene.world or not self.icon_overlay:
+            return
+        is_3d = self._is_3d_scene()
+        view = proj = None
+        w = h = 0
+        if is_3d:
+            view, proj, _eye, w, h = self._get_editor_camera_3d_matrices()
+        half = self.icon_overlay.icon_half_size()
+        font = self.icon_overlay.font
+        selected = set(self.selected_entities)
+
+        for entity in self.scene.world.entities:
+            if not entity.is_visible():
+                continue
+            icon = self.icon_overlay.icon_for(entity)
+            if icon is None:
+                continue
+            if is_3d:
+                tr = entity.get_component(Transform3D)
+                if tr is None:
+                    continue
+                projected = Matrix4.project_to_screen(
+                    tr.world_position, view, proj, w, h
+                )
+                if projected is None:
+                    continue
+                sx, sy = projected[0], projected[1]
+            else:
+                tr = entity.get_component(Transform)
+                if tr is None:
+                    continue
+                sx, sy = self._world_to_screen(tr.x, tr.y)
+
+            rect = icon.get_rect(center=(int(sx), int(sy)))
+            self.surface.blit(icon, rect)
+
+            if entity in selected:
+                pygame.draw.rect(
+                    self.surface, (255, 235, 90),
+                    rect.inflate(6, 6), 1,
+                )
+
+            name = getattr(entity, "name", "") or ""
+            if name and font is not None:
+                if len(name) > 18:
+                    name = name[:17] + "…"
+                label = font.render(name, True, (232, 236, 244))
+                shadow = font.render(name, True, (10, 12, 16))
+                lx = int(sx) - label.get_width() // 2
+                ly = rect.bottom + 2
+                self.surface.blit(shadow, (lx + 1, ly + 1))
+                self.surface.blit(label, (lx, ly))
 
     def _get_selected_tilemap_target(self):
         # First check if we have a direct tilemap entity reference (from component UI)
@@ -2498,7 +2557,16 @@ class PygameViewport(QWidget):
                 transform = entity.get_component(Transform)
                 if transform:
                     sprite = entity.get_component(SpriteRenderer)
-                    
+
+                    # Helper entities without a sprite are picked by their icon rect
+                    if sprite is None and self.icon_overlay.icon_for(entity) is not None:
+                        icon_sx, icon_sy = self._world_to_screen(transform.x, transform.y)
+                        reach = self.icon_overlay.icon_half_size() + 4
+                        if abs(x - icon_sx) <= reach and abs(y - icon_sy) <= reach:
+                            clicked_entity = entity
+                            break
+                        continue
+
                     if sprite:
                         # sprite.width/height are already scaled (world size)
                         w = abs(sprite.width)
