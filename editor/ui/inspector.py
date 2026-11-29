@@ -821,7 +821,6 @@ class InspectorDock(QDockWidget):
         collapse_btn.blockSignals(True)
         collapse_btn.setChecked(expanded)
         collapse_btn.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
-        content_widget.setVisible(expanded)
         collapse_btn.blockSignals(False)
         header_layout.addWidget(collapse_btn)
 
@@ -867,6 +866,7 @@ class InspectorDock(QDockWidget):
         header_layout.addWidget(remove_btn)
         self.layout.addWidget(header)
         self.layout.addWidget(content_widget)
+        content_widget.setVisible(expanded)
 
         def on_collapse_toggled(is_expanded):
             self._component_section_expanded[name] = is_expanded
@@ -2949,8 +2949,8 @@ class {class_name}:
         points_list_layout = QVBoxLayout(points_container)
         points_list_layout.setContentsMargins(14, 0, 0, 0)
         points_list_layout.setSpacing(4)
-        points_container.setVisible(True)
         points_section_layout.addWidget(points_container)
+        points_container.setVisible(True)
 
         def on_toggle_points(expanded):
             points_container.setVisible(expanded)
@@ -3783,8 +3783,8 @@ class {class_name}:
             points_list_layout = QVBoxLayout(points_container)
             points_list_layout.setContentsMargins(14, 0, 0, 0)
             points_list_layout.setSpacing(4)
-            points_container.setVisible(True)
             points_section_layout.addWidget(points_container)
+            points_container.setVisible(True)
 
             def on_toggle_points(expanded):
                 points_container.setVisible(expanded)
