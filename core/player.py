@@ -117,6 +117,15 @@ class RuntimePlayer:
         self._dt_buffer: deque[float] = deque(maxlen=5)
         self._input_pending_step = False
 
+        # Editor-only playback controls overlay (never shown in exported games)
+        self.paused = False
+        self._editor_controls = EDITOR_MODE and not self.web_mode
+        self._editor_font = None
+        self._editor_mouse_pos = (0, 0)
+        self._editor_overlay_surface = None
+        self._editor_cursor_revealed = False
+        self._editor_relmode_suspended = False
+
         # Physics debug (editor mode)
         self.physics_debug_mode = False
         self.collider_drag_state = None
@@ -901,6 +910,141 @@ class RuntimePlayer:
                     pygame.draw.polygon(self.render_system.surface, collider_color, screen_points, 2)
 
     # ------------------------------------------------------------------
+    # Editor playback controls (EDITOR_MODE only)
+    # ------------------------------------------------------------------
+
+    _EDITOR_BAR_HEIGHT = 34
+    _EDITOR_BUTTON_W = 64
+    _EDITOR_BUTTON_H = 24
+    _EDITOR_BUTTON_GAP = 8
+
+    def _editor_button_rects(self, surface_size):
+        """Return ({name: Rect}, bar_rect) in surface coordinates, right-aligned."""
+        w, _h = surface_size
+        y = (self._EDITOR_BAR_HEIGHT - self._EDITOR_BUTTON_H) // 2
+        x = w - 12
+        rects = {}
+        for name in ("stop", "pause", "play"):
+            x -= self._EDITOR_BUTTON_W
+            rects[name] = pygame.Rect(x, y, self._EDITOR_BUTTON_W, self._EDITOR_BUTTON_H)
+            x -= self._EDITOR_BUTTON_GAP
+        return rects, pygame.Rect(0, 0, w, self._EDITOR_BAR_HEIGHT)
+
+    def _editor_font_obj(self):
+        if self._editor_font is None:
+            try:
+                self._editor_font = pygame.font.SysFont("segoeui", 15, bold=True)
+            except Exception:
+                self._editor_font = pygame.font.Font(None, 20)
+        return self._editor_font
+
+    def _draw_editor_controls(self, surface):
+        if not self._editor_controls or surface is None:
+            return
+        size = surface.get_size()
+        if size[0] <= 0 or size[1] <= 0:
+            return
+        self._editor_overlay_surface = surface
+        rects, bar = self._editor_button_rects(size)
+
+        pygame.draw.rect(surface, (22, 24, 32), bar)
+        pygame.draw.line(surface, (72, 76, 92), (0, bar.height - 1), (bar.width, bar.height - 1), 1)
+
+        font = self._editor_font_obj()
+        mouse_x, mouse_y = self._editor_mouse_pos
+        for name, rect in rects.items():
+            if name == "play":
+                label, base_color = "Play", (52, 140, 76)
+            elif name == "pause":
+                label, base_color = "Pause", (178, 132, 22) if self.paused else (64, 96, 168)
+            else:
+                label, base_color = "Stop", (178, 60, 60)
+            hovered = rect.collidepoint(mouse_x, mouse_y)
+            color = tuple(min(255, c + 36) for c in base_color) if hovered else base_color
+            pygame.draw.rect(surface, color, rect, border_radius=5)
+            text_surf = font.render(label, True, (240, 242, 248))
+            surface.blit(
+                text_surf,
+                (rect.centerx - text_surf.get_width() // 2,
+                 rect.centery - text_surf.get_height() // 2),
+            )
+
+        if self.paused:
+            badge = font.render("PAUSED", True, (240, 200, 90))
+            badge_x = max(8, rects["play"].x - self._EDITOR_BUTTON_GAP - badge.get_width() - 8)
+            surface.blit(badge, (badge_x, bar.centery - badge.get_height() // 2))
+
+    def _editor_bar_window_rect(self):
+        """Window-space rect covered by the editor control bar."""
+        if self.use_virtual_surface:
+            pres = self.presentation_rect
+            if pres.height <= 0 or self.render_surface is None:
+                return pygame.Rect(0, 0, 0, 0)
+            scale = pres.height / max(1, self.render_surface.get_height())
+            return pygame.Rect(
+                pres.x, pres.y, pres.width,
+                max(1, int(round(self._EDITOR_BAR_HEIGHT * scale))),
+            )
+        w, _h = self._display_size()
+        return pygame.Rect(0, 0, w, self._EDITOR_BAR_HEIGHT)
+
+    def _update_editor_cursor(self):
+        """Keep the mouse cursor visible while it is over the control bar.
+
+        Games may hide the cursor (mouse lock / FPS look). While the pointer
+        is inside the editor bar we force it visible and suspend relative
+        mouse mode; on exit we restore the hidden/locked state.
+        """
+        if not self._editor_controls:
+            return
+        try:
+            pos = pygame.mouse.get_pos()
+        except Exception:
+            return
+        over_bar = self._editor_bar_window_rect().collidepoint(pos)
+        if over_bar:
+            try:
+                was_visible = pygame.mouse.set_visible(True)
+                if not was_visible:
+                    self._editor_cursor_revealed = True
+                if Input.is_mouse_locked():
+                    pygame.mouse.set_relative_mode(False)
+                    self._editor_relmode_suspended = True
+            except Exception:
+                pass
+        else:
+            if self._editor_cursor_revealed:
+                try:
+                    pygame.mouse.set_visible(False)
+                except Exception:
+                    pass
+                self._editor_cursor_revealed = False
+            if self._editor_relmode_suspended:
+                try:
+                    pygame.mouse.set_relative_mode(True)
+                except Exception:
+                    pass
+                self._editor_relmode_suspended = False
+
+    def _handle_editor_control_click(self, pos):
+        if self._editor_overlay_surface is None:
+            return
+        mapped = self.window_to_render(pos[0], pos[1])
+        if mapped is None:
+            return
+        rects, _bar = self._editor_button_rects(self._editor_overlay_surface.get_size())
+        x, y = int(mapped[0]), int(mapped[1])
+        for name, rect in rects.items():
+            if rect.collidepoint(x, y):
+                if name == "stop":
+                    self.running = False
+                elif name == "pause":
+                    self.paused = True
+                else:
+                    self.paused = False
+                return
+
+    # ------------------------------------------------------------------
     # Main loop
     # ------------------------------------------------------------------
 
@@ -950,7 +1094,10 @@ class RuntimePlayer:
             # Smooth delta time with a rolling average to reduce jitter
             self._dt_buffer.append(raw_dt)
             frame_dt = sum(self._dt_buffer) / len(self._dt_buffer)
-            self.accumulator += frame_dt
+            if self.paused:
+                self.accumulator = 0.0
+            else:
+                self.accumulator += frame_dt
             
             # Poll OS input once per render frame; preserve unconsumed edge
             # triggers across 0-step frames until a simulation substep consumes them.
@@ -984,6 +1131,14 @@ class RuntimePlayer:
                 ) and self.gpu_renderer is not None and self.window_resizable:
                     self._resize_gpu_render_surface()
                     self.update_presentation_rect()
+                elif self._editor_controls and event.type == pygame.MOUSEMOTION:
+                    self._editor_mouse_pos = event.pos
+                elif (
+                    self._editor_controls
+                    and event.type == pygame.MOUSEBUTTONDOWN
+                    and event.button == 1
+                ):
+                    self._handle_editor_control_click(event.pos)
 
             requested_scene_name = getattr(self.scene.world, "_requested_scene_name", "")
             if requested_scene_name and self._pending_scene_path is None:
@@ -1009,7 +1164,7 @@ class RuntimePlayer:
                 self.accumulator = 0.0
                 self._scene_transition.start_in()
 
-            self._scene_transition.update(frame_dt)
+            self._scene_transition.update(0.0 if self.paused else frame_dt)
             
             step_count = 0
             while self.accumulator >= self.fixed_dt and step_count < self.max_substeps:
@@ -1024,6 +1179,7 @@ class RuntimePlayer:
 
             alpha = self.accumulator / self.fixed_dt
 
+            self._update_editor_cursor()
             DebugOverlay.update(frame_dt, self.scene.world)
             if self.renderer_3d is not None:
                 self.render_surface.fill((0, 0, 0, 0))
@@ -1031,9 +1187,10 @@ class RuntimePlayer:
                 self.scene.world.render(frame_dt, alpha)
                 self._scene_transition.draw(self.render_surface)
                 DebugOverlay.draw(self.render_surface)
+                self._draw_editor_controls(self.render_surface)
                 self.renderer_3d.draw_overlay_surface(self.render_surface)
                 pygame.display.flip()
-            elif self._can_render_direct_gpu():
+            elif self._can_render_direct_gpu() and not self._editor_controls:
                 self._render_frame_direct_gpu(frame_dt, alpha)
             else:
                 if self.render_system.surface.get_flags() & pygame.SRCALPHA:
@@ -1046,6 +1203,7 @@ class RuntimePlayer:
                 self._scene_transition.draw(self.render_system.surface)
                 # P11-6: Debug overlay
                 DebugOverlay.draw(self.render_system.surface)
+                self._draw_editor_controls(self.render_system.surface)
                 self.present_frame()
                 if self.gpu_renderer is None:
                     pygame.display.flip()
