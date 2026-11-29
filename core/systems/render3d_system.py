@@ -5,9 +5,12 @@ import math
 import numpy as np
 import pygame
 
+from core.components.animator3d import Animator3D
 from core.components.camera3d import Camera3D
 from core.components.light3d import DirectionalLight3D, PointLight3D, SpotLight3D
 from core.components.mesh_renderer import MeshRenderer
+from core.components.particle_emitter3d import ParticleEmitter3D
+from core.components.skinned_mesh import SkinnedMeshRenderer
 from core.components.transform3d import Transform3D
 from core.ecs import Entity, System
 from core.gpu_3d_renderer import Renderer3D
@@ -35,6 +38,50 @@ def _build_grid_lines(half_extent: int = 10, step: float = 1.0) -> np.ndarray:
             rows.append((-max_c, 0.0, coord, *col))
             rows.append((max_c, 0.0, coord, *col))
     return np.array(rows, dtype=np.float32)
+
+
+_PARTICLE_CORNER_UV = np.array(
+    [
+        (-1.0, -1.0, 0.0, 0.0),
+        ( 1.0, -1.0, 1.0, 0.0),
+        ( 1.0,  1.0, 1.0, 1.0),
+        (-1.0, -1.0, 0.0, 0.0),
+        ( 1.0,  1.0, 1.0, 1.0),
+        (-1.0,  1.0, 0.0, 1.0),
+    ],
+    dtype=np.float32,
+)
+
+
+def _build_particle_vertices(emitter: ParticleEmitter3D) -> np.ndarray | None:
+    """Expand live particles into the (N, 12) billboard vertex layout."""
+    particles = getattr(emitter, "_particles", None)
+    if not particles:
+        return None
+    count = len(particles)
+    corners = np.tile(_PARTICLE_CORNER_UV, (count, 1))  # (count*6, 4)
+    centers = np.empty((count * 6, 3), dtype=np.float32)
+    sizes = np.empty((count * 6, 1), dtype=np.float32)
+    colors = np.empty((count * 6, 4), dtype=np.float32)
+    for i, p in enumerate(particles):
+        life = max(p["lifetime"], 1e-5)
+        t = min(1.0, max(0.0, p["age"] / life))
+        size = p["size0"] + (p["size1"] - p["size0"]) * t
+        c0 = emitter.start_color
+        c1 = emitter.end_color
+        color = tuple(
+            (c0[k] + (c1[k] - c0[k]) * t) / 255.0 for k in range(4)
+        )
+        sl = slice(i * 6, (i + 1) * 6)
+        centers[sl, :] = p["pos"].to_tuple()
+        sizes[sl, 0] = size
+        colors[sl, :] = color
+    out = np.empty((count * 6, 12), dtype=np.float32)
+    out[:, 0:3] = centers
+    out[:, 3:7] = corners
+    out[:, 7] = sizes[:, 0]
+    out[:, 8:12] = colors
+    return out
 
 
 def _build_obb_wireframe(world_matrix: Matrix4, half: float = 0.505, color=(0.35, 1.0, 0.45)) -> list:
@@ -267,7 +314,21 @@ class Render3DSystem(System):
             and e.get_component(MeshRenderer) is not None
             and e.get_component(Transform3D) is not None
         ]
-        has_3d = bool(mesh_entities) or any(
+        skinned_entities = [
+            e
+            for e in entities
+            if e.is_visible()
+            and e.get_component(SkinnedMeshRenderer) is not None
+            and e.get_component(Transform3D) is not None
+        ]
+        particle_emitters = [
+            (e.get_component(ParticleEmitter3D), e.get_component(Transform3D))
+            for e in entities
+            if e.is_visible()
+            and e.get_component(ParticleEmitter3D) is not None
+            and e.get_component(Transform3D) is not None
+        ]
+        has_3d = bool(mesh_entities or skinned_entities or particle_emitters) or any(
             e.get_component(Camera3D) is not None or e.get_component(Transform3D) is not None
             for e in entities
         )
@@ -290,6 +351,23 @@ class Render3DSystem(System):
                     mesh_path=mesh.mesh_path,
                     double_sided=mesh.double_sided,
                 )
+
+            for entity in skinned_entities:
+                skin = entity.get_component(SkinnedMeshRenderer)
+                if not skin.visible:
+                    continue
+                bones = self._get_bone_matrices(entity, skin)
+                if bones is None:
+                    continue
+                tr = entity.get_component(Transform3D)
+                if skin.cast_shadows:
+                    renderer.draw_skinned_shadow_mesh(
+                        mesh_path=skin.mesh_path,
+                        mesh_name=skin.mesh_name,
+                        bone_matrices=bones,
+                        model=tr.world_matrix,
+                        double_sided=skin.double_sided,
+                    )
 
         width, height = self._resolve_target_size()
         views = self.get_camera_views(entities, width, height)
@@ -329,6 +407,48 @@ class Render3DSystem(System):
                     receive_shadows=mesh.receive_shadows,
                 )
 
+            for entity in skinned_entities:
+                skin = entity.get_component(SkinnedMeshRenderer)
+                if not skin.visible:
+                    continue
+                bones = self._get_bone_matrices(entity, skin)
+                if bones is None:
+                    continue
+                tr = entity.get_component(Transform3D)
+                renderer.draw_skinned_mesh(
+                    model=tr.world_matrix,
+                    view=view_mat,
+                    proj=proj_mat,
+                    mesh_path=skin.mesh_path,
+                    mesh_name=skin.mesh_name,
+                    bone_matrices=bones,
+                    texture_surface=None,
+                    color=skin.color,
+                    double_sided=skin.double_sided,
+                    use_checker_fallback=skin.use_checker_fallback,
+                    receive_shadows=skin.receive_shadows,
+                )
+
+            # Camera-facing billboard particles (world-space simulation)
+            cam_right, cam_up = self._view_basis(view_info)
+            for emitter, tr in particle_emitters:
+                verts = _build_particle_vertices(emitter)
+                if verts is None:
+                    continue
+                texture = None
+                if emitter.texture_path:
+                    from core.resources import ResourceManager
+                    texture = ResourceManager.load_image(emitter.texture_path)
+                renderer.draw_particles(
+                    verts,
+                    view_mat,
+                    proj_mat,
+                    cam_right,
+                    cam_up,
+                    texture_surface=texture,
+                    additive=emitter.blend_additive,
+                )
+
             if self.show_editor_grid:
                 if self._grid_lines is None:
                     self._grid_lines = _build_grid_lines()
@@ -353,6 +473,40 @@ class Render3DSystem(System):
 
         if self.use_fbo and self.target_surface is not None:
             renderer.read_fbo_to_surface(self.target_surface)
+
+    def _get_bone_matrices(self, entity: Entity, skin: SkinnedMeshRenderer):
+        """Return the bone palette for a skinned entity (animated or bind pose)."""
+        asset = skin.get_asset()
+        if asset is None or not asset.is_skinned:
+            return None
+        animator = entity.get_component(Animator3D)
+        if animator is not None:
+            if not animator.bone_matrices:
+                animator.update(0.0)  # ensure palette exists if sim system hasn't run
+            bones = animator.bone_matrices
+            if bones:
+                return bones
+        cached = getattr(skin, "_bind_bones", None)
+        if cached is not None:
+            return cached
+        from core.mesh3d import bind_pose_palettes
+        palettes = bind_pose_palettes(asset)
+        bones = palettes[0] if palettes else None
+        if bones is not None:
+            skin._bind_bones = bones
+        return bones
+
+    @staticmethod
+    def _view_basis(view_info: dict) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        """Extract world-space camera right/up vectors for billboarding.
+
+        The first two rows of the view matrix are the camera's right and up
+        basis vectors expressed in world space.
+        """
+        view = view_info["view"]._m
+        right = (float(view[0, 0]), float(view[0, 1]), float(view[0, 2]))
+        up = (float(view[1, 0]), float(view[1, 1]), float(view[1, 2]))
+        return right, up
 
     def release(self) -> None:
         if self.renderer is not None:

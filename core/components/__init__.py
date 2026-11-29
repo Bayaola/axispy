@@ -35,6 +35,9 @@ from core.components.steering import (
 )
 from core.components.light import PointLight2D, SpotLight2D, LightOccluder2D
 from core.components.light3d import DirectionalLight3D, PointLight3D, SpotLight3D
+from core.components.animator3d import Animator3D
+from core.components.skinned_mesh import SkinnedMeshRenderer
+from core.components.particle_emitter3d import ParticleEmitter3D
 
 __all__ = [
     "Transform", "Transform3D", "CameraComponent", "Camera3D", "MeshRenderer", "Rigidbody2D",
@@ -55,4 +58,5 @@ __all__ = [
     "SeparationBehavior", "CohesionBehavior", "AlignmentBehavior",
     "PointLight2D", "SpotLight2D", "LightOccluder2D",
     "DirectionalLight3D", "PointLight3D", "SpotLight3D",
+    "Animator3D", "SkinnedMeshRenderer", "ParticleEmitter3D",
 ]

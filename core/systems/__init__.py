@@ -7,6 +7,8 @@ from core.systems.timer_system import TimerSystem
 from core.systems.steering_system import SteeringSystem
 from core.systems.event_dispatch_system import EventDispatchSystem
 from core.systems.lighting_system import LightingSystem
+from core.systems.animation3d_system import Animation3DSystem
+from core.systems.particle3d_system import Particle3DSystem
 
 __all__ = [
     "AnimationSystem",
@@ -18,4 +20,6 @@ __all__ = [
     "SteeringSystem",
     "EventDispatchSystem",
     "LightingSystem",
+    "Animation3DSystem",
+    "Particle3DSystem",
 ]

@@ -40,6 +40,9 @@ from core.components import (
     VBoxContainerComponent,
     GridBoxContainerComponent,
     ParticleEmitterComponent,
+    Animator3D,
+    SkinnedMeshRenderer,
+    ParticleEmitter3D,
     TilemapComponent,
     TileLayer,
     Tileset,
@@ -168,6 +171,9 @@ class SceneSerializer:
         cls.register_component_codec(SphereCollider3D, cls._sphere_collider3d_to_data, cls._sphere_collider3d_from_data)
         cls.register_component_codec(CapsuleCollider3D, cls._capsule_collider3d_to_data, cls._capsule_collider3d_from_data)
         cls.register_component_codec(MeshCollider3D, cls._mesh_collider3d_to_data, cls._mesh_collider3d_from_data)
+        cls.register_component_codec(Animator3D, cls._animator3d_to_data, cls._animator3d_from_data)
+        cls.register_component_codec(SkinnedMeshRenderer, cls._skinned_mesh_to_data, cls._skinned_mesh_from_data)
+        cls.register_component_codec(ParticleEmitter3D, cls._particle_emitter3d_to_data, cls._particle_emitter3d_from_data)
 
     @staticmethod
     def save_animation_controller(path: str, controller: AnimationController):
@@ -551,6 +557,124 @@ class SceneSerializer:
             inner_angle=data.get("inner_angle", 20.0),
             outer_angle=data.get("outer_angle", 35.0),
             active=data.get("active", True),
+        )
+
+    @staticmethod
+    def _animator3d_to_data(component: Animator3D) -> dict:
+        return {
+            "animation_name": component.animation_name,
+            "clip_index": component.clip_index,
+            "speed": component.speed,
+            "loop": component.loop,
+            "play_on_start": component.play_on_start,
+            "mesh_path": (
+                ResourceManager.portable_path(component.mesh_path)
+                if component.mesh_path else component.mesh_path
+            ),
+        }
+
+    @staticmethod
+    def _animator3d_from_data(data: dict) -> Animator3D:
+        return Animator3D(
+            animation_name=data.get("animation_name"),
+            clip_index=data.get("clip_index", 0),
+            speed=data.get("speed", 1.0),
+            loop=data.get("loop", True),
+            play_on_start=data.get("play_on_start", True),
+            mesh_path=data.get("mesh_path"),
+        )
+
+    @staticmethod
+    def _skinned_mesh_to_data(component: SkinnedMeshRenderer) -> dict:
+        mesh_path = getattr(component, "mesh_path", None)
+        tex_path = getattr(component, "texture_path", None)
+        return {
+            "mesh_path": ResourceManager.portable_path(mesh_path) if mesh_path else mesh_path,
+            "mesh_name": component.mesh_name,
+            "texture_path": ResourceManager.portable_path(tex_path) if tex_path else tex_path,
+            "color": list(component.color),
+            "visible": component.visible,
+            "double_sided": component.double_sided,
+            "cast_shadows": component.cast_shadows,
+            "receive_shadows": component.receive_shadows,
+            "use_checker_fallback": component.use_checker_fallback,
+        }
+
+    @staticmethod
+    def _skinned_mesh_from_data(data: dict) -> SkinnedMeshRenderer:
+        return SkinnedMeshRenderer(
+            mesh_path=data.get("mesh_path", None),
+            mesh_name=data.get("mesh_name", None),
+            texture_path=data.get("texture_path", None),
+            color=tuple(data.get("color", (255, 255, 255))),
+            visible=data.get("visible", True),
+            double_sided=data.get("double_sided", False),
+            cast_shadows=data.get("cast_shadows", True),
+            receive_shadows=data.get("receive_shadows", True),
+            use_checker_fallback=data.get("use_checker_fallback", False),
+        )
+
+    @staticmethod
+    def _particle_emitter3d_to_data(component: ParticleEmitter3D) -> dict:
+        return {
+            "emitting": component.emitting,
+            "one_shot": component.one_shot,
+            "local_space": component.local_space,
+            "max_particles": component.max_particles,
+            "emission_rate": component.emission_rate,
+            "burst_count": component.burst_count,
+            "burst_interval": component.burst_interval,
+            "lifetime_min": component.lifetime_min,
+            "lifetime_max": component.lifetime_max,
+            "speed_min": component.speed_min,
+            "speed_max": component.speed_max,
+            "direction": SceneSerializer._vec3_to_list(component.direction),
+            "spread_degrees": component.spread_degrees,
+            "emission_radius": component.emission_radius,
+            "gravity": SceneSerializer._vec3_to_list(component.gravity),
+            "damping": component.damping,
+            "start_size_min": component.start_size_min,
+            "start_size_max": component.start_size_max,
+            "end_size_min": component.end_size_min,
+            "end_size_max": component.end_size_max,
+            "start_color": list(component.start_color),
+            "end_color": list(component.end_color),
+            "blend_additive": component.blend_additive,
+            "texture_path": (
+                ResourceManager.portable_path(component.texture_path)
+                if component.texture_path else component.texture_path
+            ),
+            "emitter_lifetime": component.emitter_lifetime,
+        }
+
+    @staticmethod
+    def _particle_emitter3d_from_data(data: dict) -> ParticleEmitter3D:
+        return ParticleEmitter3D(
+            emitting=data.get("emitting", True),
+            one_shot=data.get("one_shot", False),
+            local_space=data.get("local_space", False),
+            max_particles=data.get("max_particles", 512),
+            emission_rate=data.get("emission_rate", 0.0),
+            burst_count=data.get("burst_count", 0),
+            burst_interval=data.get("burst_interval", 1.0),
+            lifetime_min=data.get("lifetime_min", 0.25),
+            lifetime_max=data.get("lifetime_max", 0.75),
+            speed_min=data.get("speed_min", 0.5),
+            speed_max=data.get("speed_max", 2.0),
+            direction=SceneSerializer._vec3_from_list(data.get("direction", [0.0, 1.0, 0.0])),
+            spread_degrees=data.get("spread_degrees", 25.0),
+            emission_radius=data.get("emission_radius", 0.0),
+            gravity=SceneSerializer._vec3_from_list(data.get("gravity", [0.0, -9.81, 0.0])),
+            damping=data.get("damping", 0.0),
+            start_size_min=data.get("start_size_min", 0.05),
+            start_size_max=data.get("start_size_max", 0.15),
+            end_size_min=data.get("end_size_min", 0.0),
+            end_size_max=data.get("end_size_max", 0.05),
+            start_color=tuple(data.get("start_color", (255, 220, 140, 255))),
+            end_color=tuple(data.get("end_color", (255, 80, 20, 0))),
+            blend_additive=data.get("blend_additive", True),
+            texture_path=data.get("texture_path", None),
+            emitter_lifetime=data.get("emitter_lifetime", -1.0),
         )
 
     @staticmethod

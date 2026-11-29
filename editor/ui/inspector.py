@@ -7,6 +7,7 @@ from core.components import (
     Rigidbody3D, BoxCollider3D, SphereCollider3D, CapsuleCollider3D, MeshCollider3D,
     AnimatorComponent, ParticleEmitterComponent, TilemapComponent,
     DirectionalLight3D, PointLight3D, SpotLight3D,
+    Animator3D, SkinnedMeshRenderer, ParticleEmitter3D,
 )
 from core.components.ui import (
     TextRenderer, ButtonComponent, TextInputComponent, SliderComponent,
@@ -580,6 +581,12 @@ class InspectorDock(QDockWidget):
                 self.add_capsule_collider3d_ui(components)
             elif comp_type == MeshCollider3D:
                 self.add_mesh_collider3d_ui(components)
+            elif comp_type == Animator3D:
+                self.add_animator3d_ui(components)
+            elif comp_type == SkinnedMeshRenderer:
+                self.add_skinned_mesh_ui(components)
+            elif comp_type == ParticleEmitter3D:
+                self.add_particle_emitter3d_ui(components)
 
         # Add Component Button
         self.add_btn = QPushButton("Add Component")
@@ -793,6 +800,9 @@ class InspectorDock(QDockWidget):
         "DirectionalLight3D": ("fa5s.sun", "#ffd700"),
         "PointLight3D": ("fa5s.lightbulb", "#ffd700"),
         "SpotLight3D": ("fa5s.bullseye", "#ffd700"),
+        "Animator3D": ("fa5s.running", "#c678dd"),
+        "SkinnedMeshRenderer": ("fa5s.project-diagram", "#56b6c2"),
+        "ParticleEmitter3D": ("fa5s.magic", "#e5c07b"),
     }
 
     def _add_component_section(self, name, component_type, count, content_widget):
@@ -1125,6 +1135,15 @@ class InspectorDock(QDockWidget):
             actions_3d_added = True
         if all(MeshCollider3D not in e.components for e in self.current_entities):
             menu_3d.addAction(self._component_icon("fa5s.draw-polygon", "#64dc64"), "Mesh Collider 3D", lambda: self.batch_add_component(MeshCollider3D))
+            actions_3d_added = True
+        if all(SkinnedMeshRenderer not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.project-diagram", "#56b6c2"), "Skinned Mesh 3D", lambda: self.batch_add_component(SkinnedMeshRenderer))
+            actions_3d_added = True
+        if all(Animator3D not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.running", "#c678dd"), "Animator 3D", lambda: self.batch_add_component(Animator3D))
+            actions_3d_added = True
+        if all(ParticleEmitter3D not in e.components for e in self.current_entities):
+            menu_3d.addAction(self._component_icon("fa5s.magic", "#e5c07b"), "Particle Emitter 3D", lambda: self.batch_add_component(ParticleEmitter3D))
             actions_3d_added = True
 
         if actions_3d_added:
@@ -4036,4 +4055,56 @@ class {class_name}:
             BoolField("is_trigger", "Is Trigger"),
             FloatField("category_mask", "Category Mask", 0.0, 4294967295.0, 1.0, decimals=0, as_int=True),
             FloatField("collision_mask", "Collision Mask", 0.0, 4294967295.0, 1.0, decimals=0, as_int=True),
+        ))
+
+    def add_animator3d_ui(self, animators):
+        self._build_schema_ui("Animator3D", Animator3D, animators, (
+            TextField("animation_name", "Clip Name", placeholder="Empty = first clip"),
+            IntField("clip_index", "Clip Index", 0, 1000),
+            FloatField("speed", "Speed", -20.0, 20.0, 0.1, decimals=2),
+            BoolField("loop", "Loop"),
+            BoolField("play_on_start", "Play On Start"),
+            TextField("mesh_path", "Mesh Path Override", placeholder="Optional .glb path"),
+        ))
+
+    def add_skinned_mesh_ui(self, renderers):
+        self._build_schema_ui("SkinnedMeshRenderer", SkinnedMeshRenderer, renderers, (
+            TextField("mesh_path", "Mesh Path", placeholder="Required .glb/.gltf asset path"),
+            TextField("mesh_name", "Mesh Name", placeholder="Empty = first mesh in file"),
+            TextField("texture_path", "Texture Override", placeholder="Optional image texture path"),
+            ColorField("color", "Color", alpha=False),
+            BoolField("visible", "Visible"),
+            BoolField("double_sided", "Double Sided"),
+            BoolField("cast_shadows", "Cast Shadows"),
+            BoolField("receive_shadows", "Receive Shadows"),
+            BoolField("use_checker_fallback", "Checker Fallback"),
+        ))
+
+    def add_particle_emitter3d_ui(self, emitters):
+        self._build_schema_ui("ParticleEmitter3D", ParticleEmitter3D, emitters, (
+            BoolField("emitting", "Emitting"),
+            BoolField("one_shot", "One Shot"),
+            BoolField("local_space", "Local Space"),
+            IntField("max_particles", "Max Particles", 1, 100000),
+            FloatField("emission_rate", "Emission Rate", 0.0, 10000.0, 1.0, decimals=1),
+            IntField("burst_count", "Burst Count", 0, 10000),
+            FloatField("burst_interval", "Burst Interval", 0.01, 60.0, 0.1, decimals=2),
+            FloatField("lifetime_min", "Lifetime Min", 0.01, 600.0, 0.05, decimals=2),
+            FloatField("lifetime_max", "Lifetime Max", 0.01, 600.0, 0.05, decimals=2),
+            FloatField("speed_min", "Speed Min", -10000.0, 10000.0, 0.1, decimals=2),
+            FloatField("speed_max", "Speed Max", -10000.0, 10000.0, 0.1, decimals=2),
+            Vec3Field("direction", "Direction", min_val=-1.0, max_val=1.0, step=0.05, decimals=3),
+            FloatField("spread_degrees", "Spread (deg)", 0.0, 360.0, 1.0, decimals=1),
+            FloatField("emission_radius", "Emission Radius", 0.0, 10000.0, 0.05, decimals=3),
+            Vec3Field("gravity", "Gravity", min_val=-100.0, max_val=100.0, step=0.1, decimals=2),
+            FloatField("damping", "Damping", 0.0, 50.0, 0.1, decimals=2),
+            FloatField("start_size_min", "Start Size Min", 0.001, 100.0, 0.01, decimals=3),
+            FloatField("start_size_max", "Start Size Max", 0.001, 100.0, 0.01, decimals=3),
+            FloatField("end_size_min", "End Size Min", 0.0, 100.0, 0.01, decimals=3),
+            FloatField("end_size_max", "End Size Max", 0.0, 100.0, 0.01, decimals=3),
+            ColorField("start_color", "Start Color", alpha=True),
+            ColorField("end_color", "End Color", alpha=True),
+            BoolField("blend_additive", "Additive Blend"),
+            TextField("texture_path", "Texture Path", placeholder="Optional particle sprite"),
+            FloatField("emitter_lifetime", "Emitter Lifetime", -1.0, 600.0, 0.1, decimals=2),
         ))

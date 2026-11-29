@@ -6,6 +6,13 @@ from core.components import Transform, CameraComponent
 from core.components.sound import SoundComponent
 from core.logger import get_logger
 
+try:
+    from core.components.camera3d import Camera3D
+    from core.components.transform3d import Transform3D
+except Exception:  # pragma: no cover - 3D components optional
+    Camera3D = None
+    Transform3D = None
+
 _audio_logger = get_logger("audio")
 
 class AudioSystem(System):
@@ -39,10 +46,16 @@ class AudioSystem(System):
                         sound._autoplay_handled = True
 
         camera_transform = self._get_active_camera_transform(entities)
+        camera3d = self._get_active_camera3d(entities) if Transform3D is not None else None
 
         for entity in target_entities:
             sound = entity.get_component(SoundComponent)
             if not sound:
+                continue
+
+            source_transform3d = entity.get_component(Transform3D) if Transform3D is not None else None
+            if source_transform3d is not None and camera3d is not None:
+                self._apply_spatial_3d(sound, source_transform3d, camera3d)
                 continue
 
             if camera_transform is None or not sound.spatialize:
@@ -94,3 +107,53 @@ class AudioSystem(System):
 
         active_cameras.sort(key=lambda entry: entry[0])
         return active_cameras[0][1]
+
+    def _apply_spatial_3d(self, sound: SoundComponent, source_tr, camera_tr):
+        """3D spatialization: distance attenuation + camera-right stereo panning."""
+        if not sound.spatialize:
+            sound.set_spatial(1.0, 0.0)
+            return
+        delta = source_tr.world_position - camera_tr.world_position
+        distance = delta.magnitude()
+
+        min_distance = max(0.0, float(sound.min_distance))
+        max_distance = max(min_distance, float(sound.max_distance))
+        if max_distance <= min_distance:
+            attenuation = 1.0 if distance <= min_distance else 0.0
+        elif distance <= min_distance:
+            attenuation = 1.0
+        elif distance >= max_distance:
+            attenuation = 0.0
+        else:
+            attenuation = 1.0 - ((distance - min_distance) / (max_distance - min_distance))
+
+        pan = 0.0
+        if distance > 1e-4:
+            direction = delta / distance
+            pan = direction.dot(camera_tr.right)
+            # Fade stereo separation as the source leaves the near field
+            pan_distance = max(0.0001, float(sound.pan_distance))
+            pan *= min(1.0, pan_distance / distance)
+        sound.set_spatial(attenuation, max(-1.0, min(1.0, pan)))
+
+    def _get_active_camera3d(self, entities: list[Entity]):
+        """Return the Transform3D of the highest-priority active Camera3D entity."""
+        if self.world:
+            camera_entities = self.world.get_entities_with(Transform3D, Camera3D)
+        else:
+            camera_entities = [
+                e for e in entities
+                if e.get_component(Transform3D) is not None
+                and e.get_component(Camera3D) is not None
+            ]
+        active = []
+        for entity in camera_entities:
+            tr = entity.get_component(Transform3D)
+            cam = entity.get_component(Camera3D)
+            if tr is None or cam is None or not cam.active:
+                continue
+            active.append((cam.priority, tr))
+        if not active:
+            return None
+        active.sort(key=lambda entry: entry[0])
+        return active[0][1]

@@ -7,7 +7,10 @@ import math
 import time
 from collections import deque
 from core.scene import Scene
-from core.systems import RenderSystem, Render3DSystem, AnimationSystem, ParticleSystem, LightingSystem
+from core.systems import (
+    RenderSystem, Render3DSystem, AnimationSystem, ParticleSystem, LightingSystem,
+    Animation3DSystem, Particle3DSystem,
+)
 from core.systems.physics_system import PhysicsSystem
 from core.systems.physics3d_system import Physics3DSystem
 from core.systems.script_system import ScriptSystem
@@ -223,6 +226,9 @@ class RuntimePlayer:
                         '"DirectionalLight3D"',
                         '"PointLight3D"',
                         '"SpotLight3D"',
+                        '"Animator3D"',
+                        '"SkinnedMeshRenderer"',
+                        '"ParticleEmitter3D"',
                     )
                 ):
                     return True
@@ -331,6 +337,8 @@ class RuntimePlayer:
         self.network_system = NetworkSystem()
         self.animation_system = AnimationSystem()
         self.particle_system = ParticleSystem()
+        self.animation3d_system = Animation3DSystem()
+        self.particle3d_system = Particle3DSystem()
         self.ui_system = UISystem()
         self.steering_system = SteeringSystem()
         self.timer_system = TimerSystem()
@@ -362,6 +370,8 @@ class RuntimePlayer:
         target_scene.world.add_system(self.physics_system)
         if self.use_3d_mode:
             target_scene.world.add_system(self.physics3d_system)
+            target_scene.world.add_system(self.animation3d_system)
+            target_scene.world.add_system(self.particle3d_system)
         target_scene.world.add_system(self.script_system)
         target_scene.world.add_system(self.audio_system)
         target_scene.world.add_system(self.network_system)

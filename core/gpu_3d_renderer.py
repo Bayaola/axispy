@@ -15,6 +15,7 @@ except Exception:  # pragma: no cover - optional dependency guard
 
 from core.logger import get_logger
 from core.math3d import Matrix4
+from core.mesh3d import MAX_SKIN_BONES, load_gltf_asset
 from core.resources import ResourceManager
 
 _r3d_logger = get_logger("renderer_3d")
@@ -228,6 +229,107 @@ uniform sampler2D u_tex;
 out vec4 fragColor;
 void main() {
     fragColor = texture(u_tex, v_uv);
+}
+"""
+
+_SKINNED_VERT_SHADER = f"""
+#version 330
+in vec3 in_pos;
+in vec3 in_normal;
+in vec2 in_uv;
+in vec4 in_joints;
+in vec4 in_weights;
+
+uniform mat4 u_joint_mats[{MAX_SKIN_BONES}];
+uniform mat4 u_model;
+uniform mat4 u_view;
+uniform mat4 u_proj;
+uniform mat4 u_light_vp;
+
+out vec3 v_world_pos;
+out vec3 v_normal;
+out vec2 v_uv;
+out vec4 v_light_space_pos;
+
+void main() {{
+    mat4 skin = mat4(0.0);
+    vec3 skinned_normal = vec3(0.0);
+    for (int i = 0; i < 4; ++i) {{
+        float w = in_weights[i];
+        if (w <= 0.0001) continue;
+        int j = int(in_joints[i] + 0.5);
+        j = clamp(j, 0, {MAX_SKIN_BONES - 1});
+        mat4 bone = u_joint_mats[j];
+        skin += bone * w;
+        skinned_normal += mat3(bone) * in_normal * w;
+    }}
+    vec4 local_pos = skin * vec4(in_pos, 1.0);
+    vec4 world_pos = u_model * local_pos;
+    v_world_pos = world_pos.xyz;
+    mat3 normal_mat = transpose(inverse(mat3(u_model)));
+    v_normal = normalize(normal_mat * normalize(skinned_normal + vec3(0.0001)));
+    v_uv = in_uv;
+    v_light_space_pos = u_light_vp * world_pos;
+    gl_Position = u_proj * u_view * world_pos;
+}}
+"""
+
+_SKINNED_SHADOW_VERT_SHADER = f"""
+#version 330
+in vec3 in_pos;
+in vec4 in_joints;
+in vec4 in_weights;
+
+uniform mat4 u_joint_mats[{MAX_SKIN_BONES}];
+uniform mat4 u_model;
+uniform mat4 u_light_vp;
+
+void main() {{
+    mat4 skin = mat4(0.0);
+    for (int i = 0; i < 4; ++i) {{
+        float w = in_weights[i];
+        if (w <= 0.0001) continue;
+        int j = int(in_joints[i] + 0.5);
+        j = clamp(j, 0, {MAX_SKIN_BONES - 1});
+        skin += u_joint_mats[j] * w;
+    }}
+    gl_Position = u_light_vp * u_model * (skin * vec4(in_pos, 1.0));
+}}
+"""
+
+_PARTICLE_VERT_SHADER = """
+#version 330
+in vec3 in_center;
+in vec2 in_corner;
+in vec2 in_uv;
+in float in_size;
+in vec4 in_color;
+
+uniform mat4 u_view;
+uniform mat4 u_proj;
+uniform vec3 u_cam_right;
+uniform vec3 u_cam_up;
+
+out vec2 v_uv;
+out vec4 v_color;
+
+void main() {
+    vec3 world_pos = in_center + (u_cam_right * in_corner.x + u_cam_up * in_corner.y) * in_size;
+    v_uv = in_uv;
+    v_color = in_color;
+    gl_Position = u_proj * u_view * vec4(world_pos, 1.0);
+}
+"""
+
+_PARTICLE_FRAG_SHADER = """
+#version 330
+in vec2 v_uv;
+in vec4 v_color;
+uniform sampler2D u_tex;
+out vec4 fragColor;
+void main() {
+    vec4 texel = texture(u_tex, v_uv);
+    fragColor = vec4(texel.rgb * v_color.rgb, texel.a * v_color.a);
 }
 """
 
@@ -461,6 +563,18 @@ class Renderer3D:
             vertex_shader=_QUAD_VERT_SHADER,
             fragment_shader=_QUAD_FRAG_SHADER,
         )
+        self.skinned_mesh_program = self.ctx.program(
+            vertex_shader=_SKINNED_VERT_SHADER,
+            fragment_shader=_MESH_FRAG_SHADER,
+        )
+        self.skinned_shadow_program = self.ctx.program(
+            vertex_shader=_SKINNED_SHADOW_VERT_SHADER,
+            fragment_shader=_SHADOW_FRAG_SHADER,
+        )
+        self.particle_program = self.ctx.program(
+            vertex_shader=_PARTICLE_VERT_SHADER,
+            fragment_shader=_PARTICLE_FRAG_SHADER,
+        )
 
         # Fullscreen quad for 2D UI overlay compositing
         quad_data = np.array(
@@ -484,6 +598,18 @@ class Renderer3D:
         self._mesh_pos_vbos: dict[str, object] = {}
         self._mesh_vaos: dict[str, object] = {}
         self._shadow_vaos: dict[str, object] = {}
+
+        # Skinned mesh VAO caches (key: "path::mesh_name")
+        self._skinned_vbos: dict[str, object] = {}
+        self._skinned_pos_vbos: dict[str, object] = {}
+        self._skinned_vaos: dict[str, object] = {}
+        self._skinned_shadow_vaos: dict[str, object] = {}
+
+        # Particle billboard dynamic buffer
+        self._particle_vbo = None
+        self._particle_vao = None
+        self._particle_capacity = 0
+        self._particle_texture = self._create_particle_texture()
 
         self._texture_cache: OrderedDict[tuple[int, int, int], object] = OrderedDict()
         self._texture_keys_by_surf_id: dict[int, set[tuple[int, int, int]]] = {}
@@ -539,6 +665,22 @@ class Renderer3D:
         data = bytes((int(rgba[0]), int(rgba[1]), int(rgba[2]), int(rgba[3])))
         tex = self.ctx.texture((1, 1), 4, data)
         tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+        return tex
+
+    def _create_particle_texture(self, size: int = 64):
+        """Soft radial-gradient sprite used for billboard particles."""
+        arr = np.zeros((size, size, 4), dtype=np.uint8)
+        half = size * 0.5
+        for y in range(size):
+            for x in range(size):
+                dx = (x + 0.5 - half) / half
+                dy = (y + 0.5 - half) / half
+                d = math.sqrt(dx * dx + dy * dy)
+                a = max(0.0, 1.0 - d)
+                a = a * a * (3.0 - 2.0 * a)  # smoothstep falloff
+                arr[y, x] = (255, 255, 255, int(a * 255))
+        tex = self.ctx.texture((size, size), 4, arr.tobytes())
+        tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
         return tex
 
     def _create_checker_texture(self, size: int = 64, cell: int = 8):
@@ -655,6 +797,76 @@ class Renderer3D:
             self._shadow_vaos[key] = vao
         return vao
 
+    # -- Skinned mesh VAO cache ----------------------------------------------
+
+    @staticmethod
+    def _skinned_key(mesh_path: str, mesh_name: str | None) -> str:
+        return f"{mesh_path}::{mesh_name or ''}"
+
+    def _ensure_skinned_vbo(self, mesh_path: str, mesh_name: str | None) -> tuple[str, object, object] | None:
+        """Return (key, interleaved_vbo, pos_joints_weights_vbo) for a glTF mesh."""
+        asset = load_gltf_asset(mesh_path)
+        if asset is None:
+            return None
+        mesh = asset.find_mesh(mesh_name)
+        if mesh is None or mesh.vertex_count == 0:
+            return None
+        key = self._skinned_key(mesh_path, mesh_name)
+        vbo = self._skinned_vbos.get(key)
+        pos_vbo = self._skinned_pos_vbos.get(key)
+        if vbo is None:
+            verts = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
+            vbo = self.ctx.buffer(verts.tobytes())
+            # pos3 | joints4 | weights4 (stride 11 floats) for the shadow program
+            slim = np.ascontiguousarray(
+                np.concatenate([verts[:, 0:3], verts[:, 8:16]], axis=1), dtype=np.float32
+            )
+            pos_vbo = self.ctx.buffer(slim.tobytes())
+            self._skinned_vbos[key] = vbo
+            self._skinned_pos_vbos[key] = pos_vbo
+        return key, vbo, pos_vbo
+
+    def get_skinned_mesh_vao(self, mesh_path: str, mesh_name: str | None = None):
+        entry = self._ensure_skinned_vbo(mesh_path, mesh_name)
+        if entry is None:
+            return None
+        key, vbo, _ = entry
+        vao = self._skinned_vaos.get(key)
+        if vao is None:
+            vao = self.ctx.vertex_array(
+                self.skinned_mesh_program,
+                [(vbo, "3f 3f 2f 4f 4f", "in_pos", "in_normal", "in_uv", "in_joints", "in_weights")],
+            )
+            self._skinned_vaos[key] = vao
+        return vao
+
+    def get_skinned_shadow_vao(self, mesh_path: str, mesh_name: str | None = None):
+        entry = self._ensure_skinned_vbo(mesh_path, mesh_name)
+        if entry is None:
+            return None
+        key, _, pos_vbo = entry
+        vao = self._skinned_shadow_vaos.get(key)
+        if vao is None:
+            vao = self.ctx.vertex_array(
+                self.skinned_shadow_program,
+                [(pos_vbo, "3f 4f 4f", "in_pos", "in_joints", "in_weights")],
+            )
+            self._skinned_shadow_vaos[key] = vao
+        return vao
+
+    _IDENTITY_BONE_BYTES = Matrix4.identity().to_gl_bytes()
+
+    @classmethod
+    def _bone_palette_bytes(cls, bone_matrices) -> bytes:
+        """Pack up to MAX_SKIN_BONES column-major mat4s (padded with identity)."""
+        parts = []
+        for i in range(MAX_SKIN_BONES):
+            if bone_matrices is not None and i < len(bone_matrices):
+                parts.append(bone_matrices[i].to_gl_bytes())
+            else:
+                parts.append(cls._IDENTITY_BONE_BYTES)
+        return b"".join(parts)
+
     # -- Offscreen FBO target ------------------------------------------------
 
     def ensure_fbo(self, width: int, height: int):
@@ -735,7 +947,17 @@ class Renderer3D:
         use_shadows: bool = False,
     ) -> None:
         self._use_shadows = bool(use_shadows and dir_light is not None)
-        prog = self.mesh_program
+        for prog in (self.mesh_program, self.skinned_mesh_program):
+            self._apply_lighting(prog, camera_pos, dir_light, point_lights, spot_lights)
+
+    def _apply_lighting(
+        self,
+        prog,
+        camera_pos: tuple[float, float, float],
+        dir_light: dict | None,
+        point_lights: list[dict] | None,
+        spot_lights: list[dict] | None,
+    ) -> None:
         prog["u_camera_pos"].value = camera_pos
 
         if dir_light is not None:
@@ -855,6 +1077,134 @@ class Renderer3D:
 
         vao.render(moderngl.TRIANGLES)
 
+    # -- Skinned mesh & particle drawing --------------------------------------
+
+    def draw_skinned_shadow_mesh(
+        self,
+        mesh_path: str,
+        mesh_name: str | None,
+        bone_matrices,
+        model: Matrix4,
+        double_sided: bool = False,
+    ) -> None:
+        vao = self.get_skinned_shadow_vao(mesh_path, mesh_name)
+        if vao is None:
+            return
+        if double_sided:
+            self.ctx.disable(moderngl.CULL_FACE)
+        else:
+            self.ctx.enable(moderngl.CULL_FACE)
+        self.skinned_shadow_program["u_joint_mats"].write(self._bone_palette_bytes(bone_matrices))
+        self.skinned_shadow_program["u_model"].write(model.to_gl_bytes())
+        vao.render(moderngl.TRIANGLES)
+
+    def draw_skinned_mesh(
+        self,
+        model: Matrix4,
+        view: Matrix4,
+        proj: Matrix4,
+        mesh_path: str,
+        mesh_name: str | None = None,
+        bone_matrices=None,
+        texture_surface: pygame.Surface | None = None,
+        color: tuple[int, int, int] = (255, 255, 255),
+        double_sided: bool = False,
+        use_checker_fallback: bool = False,
+        receive_shadows: bool = True,
+    ) -> None:
+        vao = self.get_skinned_mesh_vao(mesh_path, mesh_name)
+        if vao is None:
+            return
+        # Prefer the glTF material texture, then explicit override, then checker
+        asset = load_gltf_asset(mesh_path)
+        gmesh = asset.find_mesh(mesh_name) if asset is not None else None
+        gltf_texture = gmesh.texture if gmesh is not None else None
+        tex = self.get_texture(
+            texture_surface if texture_surface is not None else gltf_texture,
+            fallback_checker=use_checker_fallback,
+        )
+        tex.use(location=0)
+        self._shadow_depth.use(location=1)
+
+        prog = self.skinned_mesh_program
+        prog["u_joint_mats"].write(self._bone_palette_bytes(bone_matrices))
+        prog["u_model"].write(model.to_gl_bytes())
+        prog["u_view"].write(view.to_gl_bytes())
+        prog["u_proj"].write(proj.to_gl_bytes())
+        prog["u_tex"].value = 0
+        prog["u_shadow_map"].value = 1
+        prog["u_receive_shadows"].value = 1 if receive_shadows else 0
+        prog["u_color"].value = (
+            color[0] / 255.0,
+            color[1] / 255.0,
+            color[2] / 255.0,
+        )
+
+        self.ctx.enable(moderngl.DEPTH_TEST)
+        self.ctx.disable(moderngl.BLEND)
+        if double_sided:
+            self.ctx.disable(moderngl.CULL_FACE)
+        else:
+            self.ctx.enable(moderngl.CULL_FACE)
+            self.ctx.front_face = "ccw"
+
+        vao.render(moderngl.TRIANGLES)
+
+    def draw_particles(
+        self,
+        vertices: np.ndarray,
+        view: Matrix4,
+        proj: Matrix4,
+        cam_right: tuple[float, float, float],
+        cam_up: tuple[float, float, float],
+        texture_surface: pygame.Surface | None = None,
+        additive: bool = True,
+    ) -> None:
+        """Draw camera-facing billboard particles.
+
+        ``vertices`` is a float32 (N, 12) array: center xyz | corner xy |
+        uv uv | size | color rgba, with 6 vertices per particle.
+        """
+        if vertices is None or len(vertices) == 0:
+            return
+        arr = np.ascontiguousarray(vertices, dtype=np.float32)
+        byte_len = arr.nbytes
+        if self._particle_vbo is None or byte_len > self._particle_capacity:
+            if self._particle_vao is not None:
+                self._particle_vao.release()
+            if self._particle_vbo is not None:
+                self._particle_vbo.release()
+            self._particle_capacity = max(byte_len, 8192)
+            self._particle_vbo = self.ctx.buffer(reserve=self._particle_capacity)
+            self._particle_vao = self.ctx.vertex_array(
+                self.particle_program,
+                [(self._particle_vbo, "3f 2f 2f 1f 4f",
+                  "in_center", "in_corner", "in_uv", "in_size", "in_color")],
+            )
+        self._particle_vbo.write(arr.tobytes())
+        prog = self.particle_program
+        prog["u_view"].write(view.to_gl_bytes())
+        prog["u_proj"].write(proj.to_gl_bytes())
+        prog["u_cam_right"].value = cam_right
+        prog["u_cam_up"].value = cam_up
+
+        if texture_surface is not None:
+            tex = self.get_texture(texture_surface, fallback_checker=False)
+        else:
+            tex = self._particle_texture
+        tex.use(location=0)
+        prog["u_tex"].value = 0
+
+        self.ctx.enable(moderngl.DEPTH_TEST)
+        self.ctx.disable(moderngl.CULL_FACE)
+        self.ctx.enable(moderngl.BLEND)
+        if additive:
+            self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE)
+        else:
+            self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
+        self._particle_vao.render(moderngl.TRIANGLES, vertices=len(arr))
+        self.ctx.disable(moderngl.BLEND)
+
     def draw_lines(
         self,
         vertices_xyz_rgb: np.ndarray,
@@ -919,7 +1269,10 @@ class Renderer3D:
 
     def release(self) -> None:
         self._release_fbo()
-        for obj in (self._shadow_fbo, self._shadow_depth, self._line_vao, self._line_vbo):
+        for obj in (
+            self._shadow_fbo, self._shadow_depth, self._line_vao, self._line_vbo,
+            self._particle_vao, self._particle_vbo, self._particle_texture,
+        ):
             if obj is not None:
                 try:
                     obj.release()
@@ -929,6 +1282,34 @@ class Renderer3D:
         self._shadow_depth = None
         self._line_vao = None
         self._line_vbo = None
+        self._particle_vao = None
+        self._particle_vbo = None
+        self._particle_capacity = 0
+        self._particle_texture = None
+        for vao in self._skinned_vaos.values():
+            try:
+                vao.release()
+            except Exception:
+                pass
+        for vao in self._skinned_shadow_vaos.values():
+            try:
+                vao.release()
+            except Exception:
+                pass
+        for vbo in self._skinned_vbos.values():
+            try:
+                vbo.release()
+            except Exception:
+                pass
+        for vbo in self._skinned_pos_vbos.values():
+            try:
+                vbo.release()
+            except Exception:
+                pass
+        self._skinned_vaos.clear()
+        self._skinned_shadow_vaos.clear()
+        self._skinned_vbos.clear()
+        self._skinned_pos_vbos.clear()
         for vao in self._mesh_vaos.values():
             try:
                 vao.release()
@@ -971,6 +1352,9 @@ class Renderer3D:
             self.shadow_program,
             self.line_program,
             self.quad_program,
+            self.skinned_mesh_program,
+            self.skinned_shadow_program,
+            self.particle_program,
         ):
             if obj is not None:
                 try:

@@ -43,7 +43,7 @@ _COMPACT_API_REFERENCE = (
     "- `Transform(x=0, y=0, rotation=0, scale_x=1, scale_y=1)`: `.position`, `.translate(dx, dy)`.\n"
     "- `Input`: `Input.get_key(pygame.K_SPACE)`, `Input.get_axis('Horizontal'|'Vertical')`, `Input.get_mouse_button(0)`, `Input.get_game_mouse_position()`. `InputMap.is_pressed/is_just_pressed/is_just_released('action')`.\n\n"
     "Use the `get_api_docs` tool for detailed component/subsystem docs: "
-    "`physics`, `physics3d`, `rendering`, `audio`, `ui`, `steering`, `tilemap`, `lighting`, `coroutines_tweens`, `state_machine`, `networking`, `save_load`, `patterns`.\n"
+    "`physics`, `physics3d`, `rendering`, `rendering3d`, `audio`, `ui`, `steering`, `tilemap`, `lighting`, `coroutines_tweens`, `state_machine`, `networking`, `save_load`, `patterns`.\n"
 )
 
 
@@ -74,6 +74,17 @@ _API_TOPICS = {
         "- Requires a `Transform3D` on the entity (colliders are positioned via `transform.world_matrix`). "
         "`Input.set_mouse_locked(True)` + `Input.get_mouse_delta()` for FPS-style cameras; "
         "`physics3d.screen_to_ray(camera3d, screen_x, screen_y, screen_w, screen_h)` converts screen coords to a world `Ray`."
+    ),
+    "rendering3d": (
+        "## 3D Rendering, Animation & Particles\n"
+        "- `Transform3D(x=0, y=0, z=0, rotation_x=0, rotation_y=0, rotation_z=0, scale_x=1, scale_y=1, scale_z=1)` -> `.position`/`.rotation` (Quaternion)/`.euler_angles`/`.scale` (Vector3), `.translate(dx,dy,dz)`, `.rotate(pitch,yaw,roll)`, `.look_at(target)`, `.forward/.right/.up`, `.world_position`, `.world_matrix`.\n"
+        "- `Camera3D(active=True, projection='perspective'|'orthographic', fov=60, ortho_size=5, near=0.1, far=1000, priority=0, viewport_x/y/width/height, clear_color=(r,g,b,a))`\n"
+        "- `MeshRenderer(primitive='cube'|'plane'|'sphere'|'capsule', mesh_path=None (.obj), texture_path=None, color=(r,g,b), double_sided=False, visible=True, cast_shadows=True, receive_shadows=True)`\n"
+        "- `SkinnedMeshRenderer(mesh_path='assets/model.glb', mesh_name=None, texture_path=None, color=..., visible=True, double_sided=False, cast_shadows=True, receive_shadows=True)` — renders .glb/.gltf skinned meshes.\n"
+        "- `Animator3D(animation_name=None, clip_index=0, speed=1.0, loop=True, play_on_start=True, mesh_path=None)` -> `.play()`, `.stop()`, `.pause()`, `.time`, `.is_playing`, `.is_finished`, `.get_clip_names()`, `.bone_matrices`. Pair with SkinnedMeshRenderer on the same entity.\n"
+        "- `ParticleEmitter3D(emitting=True, one_shot=False, local_space=False, max_particles=512, emission_rate=0, burst_count=0, lifetime_min/max=..., speed_min/max=..., direction=Vector3(0,1,0), spread_degrees=25, emission_radius=0, gravity=Vector3(0,-9.81,0), damping=0, start_size_min/max, end_size_min/max, start_color/end_color=(r,g,b,a), blend_additive=True, texture_path=None, emitter_lifetime=-1)` -> `.start()`, `.stop()`, `.trigger_burst(count=1)`\n"
+        "- `DirectionalLight3D(color, intensity=1.0, ambient_intensity=0.25, cast_shadows=True, shadow_distance=18, shadow_bias=0.0025, active=True)`; `PointLight3D(color, intensity, range, active)`; `SpotLight3D(color, intensity, range, inner_angle, outer_angle, active)`\n"
+        "- `Render3DSystem` renders MeshRenderer + SkinnedMeshRenderer + ParticleEmitter3D each frame; `Animation3DSystem` advances Animator3D clips; `Particle3DSystem` simulates ParticleEmitter3D. 2D HUD components still composite on top."
     ),
     "rendering": (
         "## Rendering, Camera, Animation & Particles\n"

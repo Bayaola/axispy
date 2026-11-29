@@ -1252,6 +1252,38 @@ class WebExporter(Exporter):
             self.logger.info(f"CDN runtime bundled ({total} files)", cdn_root=cdn_root)
         return cdn_root
 
+    @staticmethod
+    def _project_uses_3d(project_path: str, project_config: dict) -> bool:
+        """Detect whether a project uses the 3D stack (mode flag or 3D scene tokens)."""
+        if str(project_config.get("mode", "")).lower() == "3d":
+            return True
+        scene_rel = project_config.get("entry_scene") or project_config.get("scene")
+        candidates = []
+        if scene_rel:
+            candidates.append(os.path.join(project_path, _to_native_path(str(scene_rel))))
+        scenes_dir = os.path.join(project_path, "scenes")
+        if os.path.isdir(scenes_dir):
+            for name in os.listdir(scenes_dir):
+                if name.lower().endswith(".scn"):
+                    candidates.append(os.path.join(scenes_dir, name))
+        tokens = (
+            '"Transform3D"', '"Camera3D"', '"MeshRenderer"',
+            '"SkinnedMeshRenderer"', '"Animator3D"', '"ParticleEmitter3D"',
+            '"DirectionalLight3D"', '"PointLight3D"', '"SpotLight3D"',
+            '"Rigidbody3D"',
+        )
+        for path in candidates:
+            try:
+                if not os.path.isfile(path):
+                    continue
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    raw = f.read()
+                if any(tok in raw for tok in tokens):
+                    return True
+            except OSError:
+                continue
+        return False
+
     def export_with_pygbag(self, project_path: str, output_path: str):
         context = self.export(project_path, output_path)
         pygbag_cmd = self._resolve_module_command("pygbag")
@@ -1276,6 +1308,15 @@ class WebExporter(Exporter):
                     project_config = json.load(f)
             except Exception:
                 pass
+
+        if self._project_uses_3d(context.project_path, project_config):
+            raise RuntimeError(
+                "Web (pygbag) export is not supported for 3D projects yet.\n"
+                "moderngl/OpenGL and the 3D physics stack require native desktop APIs "
+                "that are unavailable inside pygbag's Emscripten/SDL2 environment.\n"
+                "Use the Desktop (PyInstaller) export target instead, or keep the "
+                "project in 2D mode for web builds."
+            )
 
         # Copy designer assets (logo, bg image) into export dir if they are local files
         designer = project_config.get("pygbag_designer", {})
@@ -1653,6 +1694,21 @@ class DesktopExporter(Exporter):
             "pygame.pixelcopy",
             "--collect-all",
             "pygame",
+            # 3D stack: moderngl + glcontext (native GL), numpy, pygltflib
+            *(
+                arg
+                for mod in ("moderngl", "glcontext", "numpy", "pygltflib")
+                if importlib.util.find_spec(mod) is not None
+                for arg in ("--hidden-import", mod)
+            ),
+            *(
+                ["--collect-all", "glcontext"]
+                if importlib.util.find_spec("glcontext") is not None else []
+            ),
+            *(
+                ["--collect-submodules", "moderngl"]
+                if importlib.util.find_spec("moderngl") is not None else []
+            ),
             "--exclude-module",
             "PyQt5",
             "--exclude-module",

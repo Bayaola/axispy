@@ -6,7 +6,10 @@ from PyQt6.QtGui import QImage, QPainter
 from PyQt6.QtCore import QTimer, Qt, pyqtSignal, QSize
 import qtawesome as qta
 from core.scene import Scene
-from core.systems import RenderSystem, Render3DSystem, AnimationSystem, ParticleSystem
+from core.systems import (
+    RenderSystem, Render3DSystem, AnimationSystem, ParticleSystem,
+    Animation3DSystem, Particle3DSystem,
+)
 from core.systems.physics_system import PhysicsSystem
 from core.systems.script_system import ScriptSystem
 from core.systems.audio_system import AudioSystem
@@ -155,6 +158,8 @@ class PygameViewport(QWidget):
         self.physics_system = PhysicsSystem()
         self.animation_system = AnimationSystem()
         self.particle_system = ParticleSystem()
+        self.animation3d_system = Animation3DSystem()
+        self.particle3d_system = Particle3DSystem()
         self.ui_system = UISystem()
         self.render_system = RenderSystem(self.surface)
         self.render_system.use_camera_components = False
@@ -426,6 +431,8 @@ class PygameViewport(QWidget):
                     EventDispatchSystem,
                     AnimationSystem,
                     ParticleSystem,
+                    Animation3DSystem,
+                    Particle3DSystem,
                     Render3DSystem,
                     RenderSystem,
                     UISystem,
@@ -435,6 +442,8 @@ class PygameViewport(QWidget):
         ]
         scene.world.add_system(self.animation_system)
         scene.world.add_system(self.particle_system)
+        scene.world.add_system(self.animation3d_system)
+        scene.world.add_system(self.particle3d_system)
         scene.world.add_system(self.ui_system)
         scene.world.add_system(self.render3d_system)
         scene.world.add_system(self.render_system)
