@@ -400,7 +400,9 @@ class MainWindow(QMainWindow):
         
         # GameObject Menu
         go_menu = menubar.addMenu("&GameObject")
-        self._go_create_menu = go_menu.addMenu(_ma("fa5s.plus", "Create"))
+        self._go_create_menu = go_menu.addMenu(
+            qta.icon("fa5s.plus", color=theme_icon_color()), "Create"
+        )
         self._go_create_menu.aboutToShow.connect(self._populate_create_menu)
         self._populate_create_menu()
         
@@ -643,7 +645,7 @@ class MainWindow(QMainWindow):
 
         def add_options(parent_menu, options):
             for opt in options:
-                icon = _ma(opt.get("icon", "fa5s.cube"), opt["label"])
+                icon = qta.icon(opt.get("icon", "fa5s.cube"), color=theme_icon_color())
                 if "submenu" in opt:
                     sub = parent_menu.addMenu(icon, opt["label"])
                     add_options(sub, opt["submenu"])
