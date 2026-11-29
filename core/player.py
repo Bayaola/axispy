@@ -217,6 +217,12 @@ class RuntimePlayer:
             try:
                 with open(self.scene_path, "r", encoding="utf-8") as f:
                     raw = f.read()
+                try:
+                    scene_data = json.loads(raw)
+                    if str(scene_data.get("dimension", "")).lower() == "3d":
+                        return True
+                except Exception:
+                    pass
                 if any(
                     tok in raw
                     for tok in (

@@ -217,6 +217,7 @@ class SceneSerializer:
         SceneSerializer._ensure_default_component_codecs()
         data = {
             "name": scene.name,
+            "dimension": getattr(scene, "dimension", "2d"),
             "layers": scene.world.layers if hasattr(scene.world, "layers") else ["Default"],
             "entities": []
         }
@@ -246,7 +247,8 @@ class SceneSerializer:
         SceneSerializer._ensure_default_component_codecs()
         from core.scene import Scene
         data = json.loads(json_str)
-        scene = Scene(data.get("name", "LoadedScene"))
+        explicit_dimension = data.get("dimension")
+        scene = Scene(data.get("name", "LoadedScene"), dimension=explicit_dimension or "2d")
         scene.world.layers = data.get("layers", ["Default"])
         raw_editor_view_state = data.get("editor_view_state", {})
         if isinstance(raw_editor_view_state, dict):
@@ -284,6 +286,25 @@ class SceneSerializer:
                 parent = id_to_entity[parent_id]
                 child = id_to_entity[entity_id]
                 parent.add_child(child)
+
+        if explicit_dimension is None:
+            # Legacy scenes predate the dimension field: infer from component types
+            from core.components.transform3d import Transform3D
+            from core.components.camera3d import Camera3D
+            from core.components.mesh_renderer import MeshRenderer
+            from core.components.skinned_mesh import SkinnedMeshRenderer
+            from core.components.animator3d import Animator3D
+            from core.components.particle_emitter3d import ParticleEmitter3D
+            from core.components.light3d import DirectionalLight3D, PointLight3D, SpotLight3D
+            markers = (
+                Transform3D, Camera3D, MeshRenderer, SkinnedMeshRenderer,
+                Animator3D, ParticleEmitter3D,
+                DirectionalLight3D, PointLight3D, SpotLight3D,
+            )
+            for entity in scene.world.entities:
+                if any(cls in entity.components for cls in markers):
+                    scene.dimension = "3d"
+                    break
 
         return scene
                 

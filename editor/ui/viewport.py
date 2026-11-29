@@ -138,10 +138,12 @@ class PygameViewport(QWidget):
     entity_modified = pyqtSignal(object)
     entity_selected = pyqtSignal(object)
     entity_deleted = pyqtSignal(object)
+    model_drop_requested = pyqtSignal(str, float, float)
 
     def __init__(self, scene: Scene, parent=None, project_config: dict | None = None):
         super().__init__(parent)
         self.scene = scene
+        self.setAcceptDrops(True)
         self.project_config = project_config or {}
         self.setMinimumSize(320, 240)
         self.bg_color = (33, 33, 33)
@@ -292,6 +294,8 @@ class PygameViewport(QWidget):
     def _is_3d_scene(self) -> bool:
         if not self.scene or not self.scene.world:
             return False
+        if getattr(self.scene, "dimension", "2d") == "3d":
+            return True
         cache = getattr(self.scene.world, "_component_cache", {})
         return bool(
             cache.get(MeshRenderer)
@@ -2899,3 +2903,39 @@ class PygameViewport(QWidget):
                 mw.undo_manager.push(TransformCommand(entities_2d, starts_2d, finals_2d))
 
         self.transform_start_states = []
+
+    # -- Model drag & drop ---------------------------------------------------
+
+    _MODEL_EXTENSIONS = (".glb", ".gltf", ".obj")
+
+    def _accepted_model_paths(self, mime_data) -> list[str]:
+        if not mime_data or not mime_data.hasUrls():
+            return []
+        paths = []
+        for url in mime_data.urls():
+            local = url.toLocalFile()
+            if local and local.lower().endswith(self._MODEL_EXTENSIONS):
+                paths.append(local)
+        return paths
+
+    def dragEnterEvent(self, event):
+        if self._accepted_model_paths(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if self._accepted_model_paths(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        paths = self._accepted_model_paths(event.mimeData())
+        if not paths:
+            event.ignore()
+            return
+        pos = event.position()
+        for path in paths:
+            self.model_drop_requested.emit(path, float(pos.x()), float(pos.y()))
+        event.acceptProposedAction()
