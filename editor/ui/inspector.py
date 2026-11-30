@@ -13,7 +13,7 @@ from core.components.ui import (
     TextRenderer, ButtonComponent, TextInputComponent, SliderComponent,
     ProgressBarComponent, CheckBoxComponent, ImageRenderer,
     HBoxContainerComponent, VBoxContainerComponent, GridBoxContainerComponent,
-    UICanvasComponent,
+    UICanvasComponent, canvas_would_conflict,
 )
 from core.components.script import ScriptComponent
 from core.components.sound import SoundComponent
@@ -1088,13 +1088,23 @@ class InspectorDock(QDockWidget):
             self._mark_viewport_dirty()
             return
         
+        skipped_canvas = False
         for entity in self.current_entities:
             if component_class not in entity.components:
+                if component_class is UICanvasComponent and canvas_would_conflict(entity):
+                    skipped_canvas = True
+                    continue
                 component = component_class(**kwargs)
                 # Set entity reference for components that need it
                 if hasattr(component, 'entity'):
                     component.entity = entity
                 entity.add_component(component)
+        if skipped_canvas:
+            QMessageBox.warning(
+                self, "UI Canvas",
+                "UICanvasComponent cannot be added here: a canvas cannot be "
+                "nested inside another canvas (or above one).",
+            )
         self.set_entities(self.current_entities)
         self._mark_viewport_dirty()
 
@@ -2494,10 +2504,11 @@ class {class_name}:
         
         self._add_component_section("SoundComponent", SoundComponent, len(sounds), group)
 
-    def _build_schema_ui(self, title, comp_type, components, fields):
+    def _build_schema_ui(self, title, comp_type, components, fields, field_hooks=None):
         if not isinstance(components, list):
             components = [components]
-        editor = ComponentEditor(components, comp_type, owner_widget=self)
+        editor = ComponentEditor(components, comp_type, owner_widget=self,
+                                 field_hooks=field_hooks)
         group = editor.build(fields)
         if hasattr(self, 'update_callbacks'):
             self.update_callbacks.append(editor.refresh)
@@ -3517,11 +3528,66 @@ class {class_name}:
     # -- Steering AI Inspector UIs -------------------------------------------
 
     def add_ui_canvas_ui(self, components):
+        if not isinstance(components, list):
+            components = [components]
+        # Snapshot modes so the hook can detect screen<->world transitions
+        # (apply_value has already written the new value when the hook runs).
+        prev_modes = {id(c): c.mode for c in components}
+
+        def _design_size():
+            try:
+                vp = self.window().viewport
+                return vp.game_resolution
+            except Exception:
+                return (1280, 720)
+
+        def _on_mode_change(attr, new_val):
+            if attr != "mode":
+                return
+            for c in components:
+                old = prev_modes.get(id(c))
+                prev_modes[id(c)] = c.mode
+                entity = getattr(c, "entity", None)
+                if entity is None or old == new_val:
+                    continue
+                if new_val == UICanvasComponent.MODE_WORLD and old == UICanvasComponent.MODE_SCREEN:
+                    dw, dh = _design_size()
+                    ret = QMessageBox.question(
+                        self, "UI Canvas Mode",
+                        "Switch this canvas to World mode?\n\n"
+                        "Child positions are currently screen pixels; they will "
+                        "be re-centered so the layout's center sits at the "
+                        "world origin.\n\nReposition the children afterwards "
+                        "if needed.",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.Yes,
+                    )
+                    if ret == QMessageBox.StandardButton.Yes:
+                        from core import factories
+                        factories.offset_ui_descendants(entity, -dw / 2.0, -dh / 2.0)
+                        self._mark_viewport_dirty()
+                elif new_val == UICanvasComponent.MODE_SCREEN and old == UICanvasComponent.MODE_WORLD:
+                    dw, dh = _design_size()
+                    ret = QMessageBox.question(
+                        self, "UI Canvas Mode",
+                        "Switch this canvas to Screen mode?\n\n"
+                        "Child positions are currently world units; they will "
+                        "be re-centered so the layout's center sits at the "
+                        "screen center.\n\nReposition the children afterwards "
+                        "if needed.",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.Yes,
+                    )
+                    if ret == QMessageBox.StandardButton.Yes:
+                        from core import factories
+                        factories.offset_ui_descendants(entity, dw / 2.0, dh / 2.0)
+                        self._mark_viewport_dirty()
+
         self._build_schema_ui("UICanvasComponent", UICanvasComponent, components, (
             ComboField("mode", "Mode", ["screen", "world"]),
             FloatField("pixels_per_unit", "Pixels per Unit", 1, 10000, 1),
             IntField("sort_order", "Sort Order", -10000, 10000),
-        ))
+        ), field_hooks={"mode": _on_mode_change})
 
     def add_steering_agent_ui(self, components):
         self._build_schema_ui("SteeringAgentComponent", SteeringAgentComponent, components, (

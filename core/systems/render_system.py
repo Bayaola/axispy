@@ -31,6 +31,9 @@ class RenderSystem(System):
         self.design_size = None  # (width, height) of the game design resolution
         self.skip_ui_render = False  # When True, update() won't call render_ui()
         self.ui_overlay_system = None  # UIRenderSystem delegate; draws UI after lighting
+        # When True, screen-space UI design coordinates are scaled to fill the
+        # render surface (used in 3D mode where the surface is display-sized).
+        self.ui_map_design_to_surface = False
         self._particle_surface_cache = OrderedDict()
         self._particle_cache_max = 1024
         self.interpolation_alpha = 1.0
@@ -160,9 +163,13 @@ class RenderSystem(System):
         """Return (x, y, rotation, scale_x, scale_y) for screen-space UI.
 
         Supports the 2D ``Transform`` and ``Transform3D`` (x/y pixels, roll
-        rotation). Entities whose resolved UI mode is ``"world"`` return None.
+        rotation). Entities whose resolved UI mode is ``"world"`` are skipped
+        only when they have a ``Transform3D`` (they render as world quads);
+        world-mode entities without one fall back to screen rendering so they
+        never silently disappear.
         """
-        if resolve_ui_mode(entity) != UICanvasComponent.MODE_SCREEN:
+        if (resolve_ui_mode(entity) == UICanvasComponent.MODE_WORLD
+                and entity.get_component(Transform3D) is not None):
             return None
         transform = entity.get_component(Transform)
         if transform is not None:
@@ -199,8 +206,16 @@ class RenderSystem(System):
             clip_backup = self.surface.get_clip()
             self.surface.set_clip(viewport_rect)
         else:
-            sx, sy = 1.0, 1.0
             ox, oy = 0, 0
+            if self.ui_map_design_to_surface:
+                surf_w, surf_h = self.surface.get_size()
+                if surf_w > 0 and surf_h > 0 and (surf_w, surf_h) != (design_w, design_h):
+                    sx = surf_w / max(1, design_w)
+                    sy = surf_h / max(1, design_h)
+                else:
+                    sx = sy = 1.0
+            else:
+                sx = sy = 1.0
 
         for entity in sorted_entities:
             if not entity.is_visible():
@@ -214,7 +229,22 @@ class RenderSystem(System):
             rotation = transform_values[2]
             scale_x = transform_values[3]
             scale_y = transform_values[4]
-            
+
+            # Rotated entities are rasterized to a temp surface first so all
+            # widgets rotate together about the entity's center.
+            entity_rotation = rotation
+            temp_ui = None
+            if entity_rotation != 0:
+                from core.ui_raster import measure_ui_entity
+                mw, mh = measure_ui_entity(entity)
+                tw = max(2, int(mw * scale_x * sx) + 16)
+                th = max(2, int(mh * scale_y * sy) + 16)
+                temp_ui = pygame.Surface((tw, th), pygame.SRCALPHA)
+                _main_surface = self.surface
+                self.surface = temp_ui
+                x, y = 8.0, 8.0
+                rotation = 0.0  # per-widget rotation handled at entity level
+
             # 1. ImageRenderer (UI)
             ui_image = comps.get(ImageRenderer)
             if ui_image and ui_image.image:
@@ -325,6 +355,15 @@ class RenderSystem(System):
                     surf = pygame.transform.rotate(surf, -rotation)
                 
                 self.surface.blit(surf, (x, y))
+
+            if temp_ui is not None:
+                self.surface = _main_surface
+                rotated_ui = pygame.transform.rotate(temp_ui, -entity_rotation)
+                w_surf = measure_ui_entity(entity)[0] * scale_x * sx
+                h_surf = measure_ui_entity(entity)[1] * scale_y * sy
+                cx = ox + transform_values[0] * sx + w_surf / 2.0
+                cy = oy + transform_values[1] * sy + h_surf / 2.0
+                self.surface.blit(rotated_ui, rotated_ui.get_rect(center=(int(cx), int(cy))))
 
         if viewport_rect:
             self.surface.set_clip(clip_backup)

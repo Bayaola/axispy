@@ -253,7 +253,20 @@ class HierarchyDock(QDockWidget):
         if target_entity == dragged_entity.parent:
             event.ignore()
             return
-        
+
+        # Prevent nesting UI canvases: a subtree containing a canvas cannot be
+        # dropped under another canvas (or under one of its descendants)
+        if target_entity is not None:
+            from core.components.ui import find_ui_canvas, subtree_has_canvas
+            if (subtree_has_canvas(dragged_entity)
+                    and find_ui_canvas(target_entity) is not None):
+                QMessageBox.warning(
+                    self, "UI Canvas",
+                    "A UI Canvas cannot be nested inside another UI Canvas.",
+                )
+                event.ignore()
+                return
+
         # --- Perform the reparenting on the ECS side ---
         
         # Detach from old parent

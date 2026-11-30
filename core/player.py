@@ -373,6 +373,11 @@ class RuntimePlayer:
             self.render_surface = pygame.Surface((self.design_width, self.design_height)) if self.use_virtual_surface else self.screen
         self.render_system = RenderSystem(self.render_surface)
         self.ui_render_system = UIRenderSystem(self.render_system)
+        # In 3D mode the render surface is display-sized while UI coordinates
+        # are design-resolution pixels, so scale screen-space UI to fill it.
+        self.render_system.ui_map_design_to_surface = bool(
+            self.use_3d_mode or self.renderer_3d is not None
+        )
         self.ui_system.viewport_size = self.render_surface.get_size()
         self.render_system.design_size = (self.design_width, self.design_height)
         self.render_system.set_gpu_renderer(self.gpu_renderer)

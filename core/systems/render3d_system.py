@@ -86,6 +86,26 @@ def _build_particle_vertices(emitter: ParticleEmitter3D) -> np.ndarray | None:
     return out
 
 
+def _build_ui_quad_wireframe(model: Matrix4, color=(0.35, 1.0, 0.45)) -> list:
+    """Flat rectangle wireframe matching a world-space UI quad exactly.
+
+    ``model`` maps unit-quad space ([-0.5, 0.5]) to world space.
+    """
+    corners = [
+        Vector3(-0.5, -0.5, 0.0),
+        Vector3(0.5, -0.5, 0.0),
+        Vector3(0.5, 0.5, 0.0),
+        Vector3(-0.5, 0.5, 0.0),
+    ]
+    pts = [model.transform_point(c) for c in corners]
+    rows = []
+    for a, b in ((0, 1), (1, 2), (2, 3), (3, 0)):
+        pa, pb = pts[a], pts[b]
+        rows.append((pa.x, pa.y, pa.z, color[0], color[1], color[2]))
+        rows.append((pb.x, pb.y, pb.z, color[0], color[1], color[2]))
+    return rows
+
+
 def _build_obb_wireframe(world_matrix: Matrix4, half: float = 0.505, color=(0.35, 1.0, 0.45)) -> list:
     corners_local = [
         Vector3(-half, -half, -half),
@@ -486,6 +506,14 @@ class Render3DSystem(System):
                 for sel in self.selected_entities:
                     tr = sel.get_component(Transform3D) if sel is not None else None
                     if tr is None:
+                        continue
+                    # UI entities get bounds matching their actual quad;
+                    # screen-space UI is a 2D overlay (boxed by the viewport).
+                    if measure_ui_entity(sel)[0] > 0:
+                        if resolve_ui_mode(sel) == UICanvasComponent.MODE_WORLD:
+                            quad = build_world_ui_quad(sel)
+                            if quad is not None:
+                                sel_rows.extend(_build_ui_quad_wireframe(quad[0]))
                         continue
                     mesh = sel.get_component(MeshRenderer)
                     half = 0.505 if mesh is not None else 0.35

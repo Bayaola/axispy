@@ -136,11 +136,18 @@ class GridBoxContainerComponent(UIComponent):
 class UICanvasComponent(Component):
     """Controls how a UI entity (and its descendants) is rendered and picked.
 
+    Put a single canvas at the root of a UI subtree — every descendant
+    inherits the mode automatically (``resolve_ui_mode`` walks ancestors).
+    Canvases must not be nested: an entity with a canvas cannot live under
+    another canvas (see ``canvas_would_conflict``).
+
     ``mode``:
       - ``"screen"``: screen-space overlay (HUD). Works with both the 2D
         ``Transform`` and ``Transform3D`` (x/y are pixel coordinates).
       - ``"world"``: rendered as an unlit textured quad in the 3D world at the
-        entity's ``Transform3D`` position/orientation (requires ``Transform3D``).
+        entity's ``Transform3D`` position/orientation (requires ``Transform3D``;
+        entities without one fall back to screen-space rendering so they never
+        silently disappear).
 
     ``pixels_per_unit`` scales world-space UI: a 100px widget at the default
     100 px/unit covers 1 world unit. ``sort_order`` is reserved for draw-order
@@ -168,6 +175,38 @@ def find_ui_canvas(entity) -> "UICanvasComponent | None":
             return canvas
         cur = getattr(cur, "parent", None)
     return None
+
+
+def has_canvas_ancestor(entity) -> bool:
+    """True if any strict ancestor of ``entity`` carries a UICanvasComponent."""
+    cur = getattr(entity, "parent", None)
+    while cur is not None:
+        if getattr(cur, "components", {}).get(UICanvasComponent) is not None:
+            return True
+        cur = getattr(cur, "parent", None)
+    return False
+
+
+def subtree_has_canvas(entity) -> bool:
+    """True if ``entity`` or any descendant carries a UICanvasComponent."""
+    if getattr(entity, "components", {}).get(UICanvasComponent) is not None:
+        return True
+    stack = list(getattr(entity, "children", ()))
+    while stack:
+        node = stack.pop()
+        if getattr(node, "components", {}).get(UICanvasComponent) is not None:
+            return True
+        stack.extend(getattr(node, "children", ()))
+    return False
+
+
+def canvas_would_conflict(entity) -> bool:
+    """True if adding a UICanvasComponent to ``entity`` would nest canvases.
+
+    Canvases must form a forest: no canvas entity may sit under another
+    canvas, and no entity above a canvas may itself become a canvas.
+    """
+    return has_canvas_ancestor(entity) or subtree_has_canvas(entity)
 
 
 def resolve_ui_mode(entity) -> str:

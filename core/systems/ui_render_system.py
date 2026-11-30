@@ -14,11 +14,12 @@ from core.ecs import System, Entity
 class UIRenderSystem(System):
     """Renders screen-space UI components on top of the lit scene."""
 
-    update_phase = "render"
-    priority = 200  # After LightingSystem (priority 100)
-
     def __init__(self, render_system):
         super().__init__()
+        # Instance attributes: System.__init__ sets these, so class-level
+        # defaults would be shadowed.
+        self.update_phase = "render"
+        self.priority = 200  # After LightingSystem (priority 100)
         self.render_system = render_system
         # Ensure RenderSystem doesn't also draw UI during its own update().
         self.render_system.ui_overlay_system = self

@@ -160,12 +160,14 @@ class ComponentEditor:
         component_type: type | None = None,
         owner_widget: QWidget | None = None,
         on_change: Callable[[], None] | None = None,
+        field_hooks: dict[str, Callable[[str, Any], None]] | None = None,
         parent: QWidget | None = None,
     ):
         self.components = list(components) if isinstance(components, (list, tuple)) else [components]
         self.component_type = component_type or (type(self.components[0]) if self.components else object)
         self.owner_widget = owner_widget
         self.on_change = on_change
+        self.field_hooks = field_hooks or {}
         self.group = QWidget(parent)
         self.form = QFormLayout(self.group)
         self._refreshers: list = []
@@ -440,6 +442,9 @@ class ComponentEditor:
             combo.setStyleSheet("")
             new_val = combo.currentData() if uses_pair_data else combo.currentText()
             self.apply_value(attr, new_val, widget=combo)
+            hook = self.field_hooks.get(attr)
+            if hook is not None:
+                hook(attr, new_val)
 
         combo.currentIndexChanged.connect(on_changed)
 

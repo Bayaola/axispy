@@ -1,7 +1,6 @@
 import pygame
 from core.ecs import System, Entity
 from core.components import Transform, Transform3D
-from core.components.camera3d import Camera3D
 from core.components.ui import (
     ButtonComponent, TextInputComponent, SliderComponent,
     CheckBoxComponent, UIComponent, HBoxContainerComponent,
@@ -44,15 +43,16 @@ class UISystem(System):
 
         Returns a ``Transform`` or a screen-mode ``Transform3D``; returns
         None for world-space UI entities and entities without a transform.
+        Mirrors ``RenderSystem._get_ui_screen_transform``: world-mode entities
+        are only treated as world UI when they have a ``Transform3D``.
         """
+        t3d = entity.get_component(Transform3D)
+        if (resolve_ui_mode(entity) == UICanvasComponent.MODE_WORLD
+                and t3d is not None):
+            return None
         transform = entity.get_component(Transform)
         if transform is not None:
             return transform
-        t3d = entity.get_component(Transform3D)
-        if t3d is None:
-            return None
-        if resolve_ui_mode(entity) != UICanvasComponent.MODE_SCREEN:
-            return None
         return t3d
 
     @staticmethod
@@ -320,29 +320,51 @@ class UISystem(System):
 
     _INTERACTIVE_UI_TYPES = (ButtonComponent, CheckBoxComponent, SliderComponent, TextInputComponent)
 
-    def _get_active_camera3d(self):
+    def _get_primary_3d_view(self):
+        """Return the primary 3D camera view dict used for rendering.
+
+        Delegates to the world's ``Render3DSystem.get_camera_views`` so picking
+        uses the exact same camera (including the no-camera fallback view and
+        ``use_camera_components`` handling) as the renderer.
+        """
         if not self.world:
             return None
-        best = None
-        for entity in self.world.get_entities_with(Camera3D):
-            cam = entity.get_component(Camera3D)
-            if cam is not None and cam.active and entity.is_visible():
-                if best is None or cam.priority < best[0]:
-                    best = (cam.priority, cam)
-        return best[1] if best else None
-
-    def _mouse_ray_world(self, cam, mouse_pos):
-        """Unproject the mouse position to a world-space ray (origin, dir)."""
+        rs = None
+        for system in getattr(self.world, "systems", []):
+            if type(system).__name__ == "Render3DSystem":
+                rs = system
+                break
+        if rs is None:
+            return None
         vw, vh = self.viewport_size
         if vw <= 0 or vh <= 0:
             return None
         try:
-            from core.math3d import Vector3
-            ndc_x = (float(mouse_pos[0]) / vw) * 2.0 - 1.0
-            ndc_y = 1.0 - (float(mouse_pos[1]) / vh) * 2.0
-            view = cam.get_view_matrix()
-            proj = cam.get_projection_matrix(vw / vh)
-            inv = (proj * view).inverse()
+            views = rs.get_camera_views(list(self.world.entities), vw, vh)
+        except Exception:
+            return None
+        return views[0] if views else None
+
+    def _mouse_ray_world(self, view, mouse_pos):
+        """Unproject the mouse position to a world-space ray (origin, dir).
+
+        *view* is a dict from ``Render3DSystem.get_camera_views`` containing
+        ``view``, ``proj`` matrices and a ``viewport`` pixel rect; the mouse is
+        mapped into that rect before unprojection.
+        """
+        from core.math3d import Vector3
+        try:
+            vx, vy, vw, vh = view["viewport"]
+            mx, my = float(mouse_pos[0]), float(mouse_pos[1])
+            if vw <= 0 or vh <= 0:
+                return None
+            if not (vx <= mx < vx + vw and vy <= my < vy + vh):
+                return None
+            ndc_x = ((mx - vx) / vw) * 2.0 - 1.0
+            ndc_y = 1.0 - ((my - vy) / vh) * 2.0
+            view_mat = view["view"]
+            proj_mat = view["proj"]
+            inv = (proj_mat * view_mat).inverse()
             near = inv.transform_point(Vector3(ndc_x, ndc_y, -1.0))
             far = inv.transform_point(Vector3(ndc_x, ndc_y, 1.0))
             direction = far - near
@@ -392,10 +414,10 @@ class UISystem(System):
         ]
         if not candidates:
             return {}
-        cam = self._get_active_camera3d()
-        if cam is None:
+        view = self._get_primary_3d_view()
+        if view is None:
             return {}
-        ray = self._mouse_ray_world(cam, mouse_pos)
+        ray = self._mouse_ray_world(view, mouse_pos)
         if ray is None:
             return {}
         origin, direction = ray
