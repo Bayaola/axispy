@@ -30,12 +30,21 @@ class ExportDialog(QDialog):
         self._logger = get_logger("editor.export")
         self.setWindowTitle("Export Project")
         self.setMinimumWidth(520)
+        host_os = platform.system().lower()
         self._exporter_by_name = {
             "Web": WebExporter,
             "Desktop": DesktopExporter,
-            "Mobile": MobileExporter,
-            "Server": ServerExporter
+            "Server": ServerExporter,
         }
+        # Android builds require Linux tooling (native or WSL) — not macOS.
+        if host_os != "darwin":
+            self._exporter_by_name["Mobile"] = MobileExporter
+        if host_os == "windows":
+            self._desktop_os_choices = ["Windows", "Linux"]
+        elif host_os == "darwin":
+            self._desktop_os_choices = ["macOS"]
+        else:
+            self._desktop_os_choices = ["Linux"]
         self._server_process = None
         self._build_ui()
 
@@ -61,21 +70,13 @@ class ExportDialog(QDialog):
         output_row.addWidget(self.output_browse)
         form.addRow("Output Folder:", output_row)
 
-        # Mobile-specific options
-        self.mobile_format_row = (QLabel("Android Format:"), QComboBox())
-        self.mobile_format_combo = self.mobile_format_row[1]
-        self.mobile_format_combo.addItems(["APK", "AAB"])
-        form.addRow(*self.mobile_format_row)
-
-        self.mobile_buildozer_row = (QLabel(""), QCheckBox("Run Buildozer build after export"))
-        self.mobile_buildozer_check = self.mobile_buildozer_row[1]
-        self.mobile_buildozer_check.setChecked(False)
-        form.addRow(*self.mobile_buildozer_row)
+        # Mobile note: Android builds always run via WSL on Windows;
+        # format is automatic (debug -> APK, release -> AAB + APK).
 
         # Desktop-specific options
         self.desktop_target_os_row = (QLabel("Desktop Target OS:"), QComboBox())
         self.desktop_target_os_combo = self.desktop_target_os_row[1]
-        self.desktop_target_os_combo.addItems(["Windows", "Linux", "macOS"])
+        self.desktop_target_os_combo.addItems(self._desktop_os_choices)
         current_os = platform.system().lower()
         if current_os == "darwin":
             self.desktop_target_os_combo.setCurrentText("macOS")
@@ -167,8 +168,11 @@ class ExportDialog(QDialog):
 
     def _sync_target_os_controls(self):
         host_label = self._host_desktop_os_label()
-        if self.desktop_pyinstaller_check.isChecked():
-            self.desktop_target_os_combo.setCurrentText(host_label)
+        # PyInstaller only builds for the host OS — except Windows, which can
+        # also target Linux through WSL. Lock the combo only when there is a
+        # single possible target.
+        if self.desktop_pyinstaller_check.isChecked() and len(self._desktop_os_choices) == 1:
+            self.desktop_target_os_combo.setCurrentText(self._desktop_os_choices[0])
             self.desktop_target_os_combo.setEnabled(False)
         else:
             self.desktop_target_os_combo.setEnabled(True)
@@ -181,12 +185,6 @@ class ExportDialog(QDialog):
             self.server_target_os_combo.setEnabled(True)
 
     def _on_target_changed(self, target_name: str):
-        # Show/hide Mobile options
-        self.mobile_format_row[0].setVisible(target_name == "Mobile")
-        self.mobile_format_combo.setVisible(target_name == "Mobile")
-        self.mobile_buildozer_row[0].setVisible(target_name == "Mobile")
-        self.mobile_buildozer_check.setVisible(target_name == "Mobile")
-        
         # Show/hide Desktop options
         self.desktop_target_os_row[0].setVisible(target_name == "Desktop")
         self.desktop_target_os_combo.setVisible(target_name == "Desktop")
@@ -202,12 +200,18 @@ class ExportDialog(QDialog):
         platform_name = target_name.lower()
         output_root = os.path.normpath(self.output_edit.text().strip() or os.path.join(self.project_path, "build"))
         if target_name == "Mobile":
-            self.status_label.setText(f"Output path will be: {os.path.join(output_root, platform_name, 'android')}")
+            hint = f"Output path will be: {os.path.join(output_root, platform_name, 'android')}"
+            if platform.system() == "Windows":
+                hint += " | Android build runs automatically via WSL (first export provisions the toolchain)"
+            self.status_label.setText(hint)
         elif target_name == "Desktop":
             os_name = self.desktop_target_os_combo.currentText().lower()
             msg = f"Output path will be: {os.path.join(output_root, platform_name, os_name)}"
             if self.desktop_pyinstaller_check.isChecked():
-                msg += " | PyInstaller executable target is host OS only"
+                if platform.system() == "Windows" and os_name == "linux":
+                    msg += " | Linux binary built via WSL"
+                elif len(self._desktop_os_choices) == 1:
+                    msg += " | PyInstaller executable target is host OS only"
             self.status_label.setText(msg)
         elif target_name == "Server":
             os_name = self.server_target_os_combo.currentText().lower()
@@ -220,6 +224,8 @@ class ExportDialog(QDialog):
 
     def _on_desktop_os_changed(self, os_name: str):
         labels = {"Windows": "Build .exe with PyInstaller", "Linux": "Build Linux binary with PyInstaller", "macOS": "Build .app bundle with PyInstaller"}
+        if os_name == "Linux" and platform.system() == "Windows":
+            labels["Linux"] = "Build Linux binary with PyInstaller (via WSL)"
         self.desktop_pyinstaller_check.setText(labels.get(os_name, "Build executable with PyInstaller"))
         self._on_target_changed(self.target_combo.currentText())
 
@@ -240,7 +246,8 @@ class ExportDialog(QDialog):
         os.makedirs(output_path, exist_ok=True)
         build_mode = self.build_mode_combo.currentText()
         if target_name == "Mobile":
-            output_format = self.mobile_format_combo.currentText().lower()
+            # debug -> APK only; release -> AAB + APK (handled by exporter)
+            output_format = "apk" if build_mode == "debug" else "both"
             exporter = MobileExporter(build_mode=build_mode, output_format=output_format)
         elif target_name == "Desktop":
             desktop_target_os = self.desktop_target_os_combo.currentText().lower()
@@ -272,12 +279,15 @@ class ExportDialog(QDialog):
 
         def do_export():
             try:
-                if target_name == "Mobile" and self.mobile_buildozer_check.isChecked() and hasattr(exporter, "export_with_buildozer"):
+                if target_name == "Mobile" and hasattr(exporter, "export_with_buildozer"):
                     context = exporter.export_with_buildozer(self.project_path, output_path)
                 elif target_name == "Web" and hasattr(exporter, "export_with_pygbag"):
                     context = exporter.export_with_pygbag(self.project_path, output_path)
                 elif target_name == "Desktop" and self.desktop_pyinstaller_check.isChecked() and hasattr(exporter, "export_with_pyinstaller"):
-                    context = exporter.export_with_pyinstaller(self.project_path, output_path)
+                    if exporter.target_os == "linux" and platform.system() == "Windows" and hasattr(exporter, "export_with_pyinstaller_wsl"):
+                        context = exporter.export_with_pyinstaller_wsl(self.project_path, output_path)
+                    else:
+                        context = exporter.export_with_pyinstaller(self.project_path, output_path)
                 elif target_name == "Server" and self.server_pyinstaller_check.isChecked() and hasattr(exporter, "export_with_pyinstaller"):
                     context = exporter.export_with_pyinstaller(self.project_path, output_path)
                 else:
@@ -302,6 +312,18 @@ class ExportDialog(QDialog):
         self.status_label.setText("Cancelling...")
 
     def _check_export_done(self):
+        exporter = self._current_exporter
+        progress_msg = getattr(exporter, "progress_message", "") if exporter else ""
+        progress_pct = getattr(exporter, "progress_value", 0) if exporter else 0
+        if progress_pct:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(min(int(progress_pct), 99))
+            self.progress_bar.setFormat(
+                f"{int(progress_pct)}% — {progress_msg}" if progress_msg else f"{int(progress_pct)}%"
+            )
+        elif progress_msg:
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setFormat(progress_msg)
         if not self._export_done:
             return
         self._poll_timer.stop()
@@ -330,7 +352,15 @@ class ExportDialog(QDialog):
         self.progress_bar.setValue(100)
         self.progress_bar.setFormat("Export complete!")
         self._last_output_path = context.output_path
-        self.status_label.setText(f"Done. Output: {context.output_path}")
+        status_text = f"Done. Output: {context.output_path}"
+        artifacts = context.metadata.get("mobile_artifacts")
+        if artifacts:
+            names = ", ".join(
+                os.path.basename(p) for p in artifacts.values() if p
+            )
+            if names:
+                status_text += f"  |  Artifacts: {names}"
+        self.status_label.setText(status_text)
         self.open_folder_button.setVisible(True)
         self._logger.info(
             "Project export completed",
