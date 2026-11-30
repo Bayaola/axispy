@@ -291,6 +291,179 @@ ENGINE_TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_image",
+            "description": "Generate an image asset (sprite, texture, icon, background, character design) using the configured AI media provider and save it into the project's assets/images folder. Use for any raster image the user asks to create.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "Detailed description of the image to generate. Include style hints (e.g. 'pixel art', '16-bit', 'top-down').",
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "Optional output filename (without needing extension). Defaults to a slug of the prompt.",
+                    },
+                    "width": {
+                        "type": "integer",
+                        "description": "Image width in pixels (default 64). Use powers of two or multiples of 8 for pixel art.",
+                    },
+                    "height": {
+                        "type": "integer",
+                        "description": "Image height in pixels (default 64).",
+                    },
+                    "negative_prompt": {
+                        "type": "string",
+                        "description": "Optional things to exclude from the image (e.g. 'text, watermark, blurry').",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_sprite_sheet",
+            "description": "Generate a spritesheet (grid of animation frames) into assets/images. Best for walk/idle/attack cycles. Returns frame grid info usable with ResourceManager.slice_spritesheet or create_spritesheet_animation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "Description of the character/object and the animation (e.g. 'blue slime enemy walk cycle, 4 frames').",
+                    },
+                    "columns": {
+                        "type": "integer",
+                        "description": "Number of columns in the grid (default 4).",
+                    },
+                    "rows": {
+                        "type": "integer",
+                        "description": "Number of rows in the grid (default 1).",
+                    },
+                    "frame_width": {
+                        "type": "integer",
+                        "description": "Width of each frame in pixels (default 32).",
+                    },
+                    "frame_height": {
+                        "type": "integer",
+                        "description": "Height of each frame in pixels (default 32).",
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "Optional output filename.",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_sfx",
+            "description": "Generate a sound effect (jump, coin, hit, explosion, UI click, etc.) and save it into assets/sounds. Describe the sound, not the object.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "Description of the sound effect (e.g. 'retro coin pickup chime', 'laser shoot zap').",
+                    },
+                    "duration_seconds": {
+                        "type": "number",
+                        "description": "Approximate duration in seconds (default 1.0, max ~30).",
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "Optional output filename.",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_music",
+            "description": "Generate a music track/loop and save it into assets/musics. Describe the mood, genre and tempo.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "Description of the music (e.g. 'upbeat chiptune village theme', 'dark ambient dungeon loop').",
+                    },
+                    "duration_seconds": {
+                        "type": "number",
+                        "description": "Track length in seconds (default 15, max ~300).",
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "Optional output filename.",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_spritesheet_animation",
+            "description": "Create an animation controller (.actrl) and clip file(s) (.anim) for a spritesheet generated by generate_sprite_sheet, saved into the animations folder. Then attach it to an entity with AnimatorComponent(controller_path='animations/<name>.actrl').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Animation name, e.g. 'slime_walk' (used for file names and the default state).",
+                    },
+                    "sheet_path": {
+                        "type": "string",
+                        "description": "Project-relative path of the spritesheet image (e.g. 'assets/images/slime_sheet.png').",
+                    },
+                    "frame_width": {
+                        "type": "integer",
+                        "description": "Frame width in pixels.",
+                    },
+                    "frame_height": {
+                        "type": "integer",
+                        "description": "Frame height in pixels.",
+                    },
+                    "fps": {
+                        "type": "number",
+                        "description": "Playback frames per second (default 12).",
+                    },
+                    "frame_count": {
+                        "type": "integer",
+                        "description": "Number of frames to use from the sheet (0 = all).",
+                    },
+                    "states": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "start_frame": {"type": "integer"},
+                                "frame_count": {"type": "integer"},
+                            },
+                        },
+                        "description": "Optional multiple animation states sharing the sheet (e.g. idle/walk/attack frame ranges).",
+                    },
+                    "loop": {
+                        "type": "boolean",
+                        "description": "Whether clips loop (default true).",
+                    },
+                },
+                "required": ["name", "sheet_path", "frame_width", "frame_height"],
+            },
+        },
+    },
 ]
 
 
@@ -311,6 +484,7 @@ class ToolExecutor:
         self._scene_reload_callback: Optional[Callable] = None
         self._scene_mutator: Optional[Callable] = None
         self._script_modified_callback: Optional[Callable[[str], None]] = None
+        self._asset_generator: Optional[Any] = None
         self.action_tracker: Optional[Any] = None  # AIActionTracker instance
 
     def set_scene_getter(self, getter: Callable):
@@ -318,6 +492,11 @@ class ToolExecutor:
 
     def set_project_path(self, path: str):
         self._project_path = path or ""
+        if self._asset_generator is not None:
+            try:
+                self._asset_generator.set_project_path(path or "")
+            except Exception:
+                pass
 
     def set_selected_entities_getter(self, getter: Callable):
         self._selected_getter = getter
@@ -333,6 +512,19 @@ class ToolExecutor:
     def set_script_modified_callback(self, callback: Callable[[str], None]):
         """Set callback invoked with absolute file path after write_script/edit_script."""
         self._script_modified_callback = callback
+
+    def set_asset_generator(self, generator: Optional[Any]):
+        """Set the AssetGenerator used by generate_* tools."""
+        self._asset_generator = generator
+        if generator is not None:
+            try:
+                generator.set_project_path(self._project_path)
+                generator.pre_write_hook = (
+                    lambda p: self.action_tracker.snapshot_file(p)
+                    if self.action_tracker else None
+                )
+            except Exception:
+                pass
 
     def _safe_project_path(self, rel_path: str) -> Optional[str]:
         """Resolve *rel_path* inside *self._project_path*, returning None on path traversal."""
@@ -503,6 +695,78 @@ class ToolExecutor:
         """Get detailed AxisPy Engine API documentation for a topic."""
         from core.ai.api_index import get_api_docs_topic
         return {"topic": topic, "docs": get_api_docs_topic(topic)}
+
+    # ------------------------------------------------------------------
+    # AI asset generation tools
+    # ------------------------------------------------------------------
+
+    def _require_asset_generator(self) -> Optional[Dict[str, Any]]:
+        if self._asset_generator is None:
+            return {"error": "Asset generation is not available. "
+                             "Open Project Settings > AI > Asset Generation to configure providers."}
+        return None
+
+    def _tool_generate_image(self, prompt: str, filename: str = "",
+                             width: int = 64, height: int = 64,
+                             negative_prompt: str = "") -> Dict[str, Any]:
+        """Generate an image asset into assets/images/."""
+        err = self._require_asset_generator()
+        if err:
+            return err
+        return self._asset_generator.generate_image(
+            prompt, width=width, height=height,
+            negative_prompt=negative_prompt, filename=filename,
+        )
+
+    def _tool_generate_sprite_sheet(self, prompt: str, columns: int = 4,
+                                    rows: int = 1, frame_width: int = 32,
+                                    frame_height: int = 32,
+                                    filename: str = "") -> Dict[str, Any]:
+        """Generate a spritesheet into assets/images/."""
+        err = self._require_asset_generator()
+        if err:
+            return err
+        return self._asset_generator.generate_sprite_sheet(
+            prompt, columns=columns, rows=rows,
+            frame_width=frame_width, frame_height=frame_height,
+            filename=filename,
+        )
+
+    def _tool_generate_sfx(self, prompt: str, duration_seconds: float = 1.0,
+                           filename: str = "") -> Dict[str, Any]:
+        """Generate a sound effect into assets/sounds/."""
+        err = self._require_asset_generator()
+        if err:
+            return err
+        return self._asset_generator.generate_sfx(
+            prompt, duration=duration_seconds, filename=filename,
+        )
+
+    def _tool_generate_music(self, prompt: str, duration_seconds: float = 15.0,
+                             filename: str = "") -> Dict[str, Any]:
+        """Generate a music track into assets/musics/."""
+        err = self._require_asset_generator()
+        if err:
+            return err
+        return self._asset_generator.generate_music(
+            prompt, duration=duration_seconds, filename=filename,
+        )
+
+    def _tool_create_spritesheet_animation(self, name: str, sheet_path: str,
+                                           frame_width: int, frame_height: int,
+                                           fps: float = 12.0, frame_count: int = 0,
+                                           states: list = None,
+                                           loop: bool = True) -> Dict[str, Any]:
+        """Create .anim clip(s) + .actrl controller for a spritesheet."""
+        err = self._require_asset_generator()
+        if err:
+            return err
+        return self._asset_generator.create_spritesheet_animation(
+            name=name, sheet_path=sheet_path,
+            frame_width=frame_width, frame_height=frame_height,
+            fps=fps, frame_count=frame_count,
+            states=states, loop=loop,
+        )
 
     def _tool_write_script(self, script_path: str, content: str) -> Dict[str, Any]:
         """Create or overwrite a script file."""

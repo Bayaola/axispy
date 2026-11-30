@@ -28,6 +28,7 @@ from core.ai.providers.openrouter_provider import OpenRouterProvider
 from core.ai.providers.google_provider import GoogleProvider
 from core.ai.providers.anthropic_provider import AnthropicProvider
 from core.ai.providers.nvidia_provider import NvidiaProvider
+from core.ai.asset_generator import AssetGenerator
 from core.resources import ResourceManager
 from core.logger import get_logger
 from core.runtime_launch import LaunchProfile, RuntimeCommandBuilder
@@ -922,6 +923,10 @@ class MainWindow(QMainWindow):
         self.chat_manager.tool_executor.set_scene_reload_callback(self._ai_scene_bridge.reload_requested.emit)
         self.chat_manager.tool_executor.set_scene_mutator(self._ai_scene_bridge.mutate)
         self.chat_manager.tool_executor.set_script_modified_callback(self._ai_scene_bridge.script_modified.emit)
+
+        # Configure AI asset generation (sprites, sfx, music) from the same ai config
+        asset_gen = AssetGenerator.from_config(ai_cfg, project_path=self.project_path or "")
+        self.chat_manager.tool_executor.set_asset_generator(asset_gen)
 
         self.chat_dock.update_model_label()
 

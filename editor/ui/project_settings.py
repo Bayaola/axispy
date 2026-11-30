@@ -97,6 +97,14 @@ class ProjectSettingsDialog(QDialog):
                 "google_model": "gemini-2.5-flash",
                 "anthropic_api_key": "",
                 "anthropic_model": "claude-3-5-sonnet-latest",
+                "image_provider": "pollinations",
+                "image_token": "",
+                "image_api_key": "",
+                "image_model": "gpt-image-1",
+                "image_base_url": "https://api.openai.com/v1",
+                "audio_provider": "procedural",
+                "audio_api_key": "",
+                "audio_model": "",
                 "temperature": 0.7,
                 "max_tokens": 4096
             },
@@ -501,6 +509,65 @@ class ProjectSettingsDialog(QDialog):
 
         ai_layout.addWidget(self.ai_nvidia_group)
 
+        # AI Asset Generation group (sprites, spritesheets, sfx, music)
+        asset_group = QGroupBox("AI Asset Generation")
+        asset_vlayout = QVBoxLayout(asset_group)
+
+        # Image provider
+        img_provider_group = QGroupBox("Image Provider")
+        img_provider_form = QFormLayout(img_provider_group)
+        self.ai_image_provider_combo = QComboBox()
+        self.ai_image_provider_combo.addItems(["pollinations", "openai_images", "off"])
+        self.ai_image_provider_combo.setCurrentText(ai_data.get("image_provider", "pollinations"))
+        self.ai_image_provider_combo.currentTextChanged.connect(self._on_asset_image_provider_changed)
+        img_provider_form.addRow("Provider:", self.ai_image_provider_combo)
+        img_provider_form.addRow(QLabel("pollinations = free, no key required (rate-limited)"))
+        self.ai_image_token_edit = QLineEdit(ai_data.get("image_token", ""))
+        self.ai_image_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ai_image_token_edit.setPlaceholderText("sk_... (optional Pollinations key for higher limits)")
+        img_provider_form.addRow("Pollinations Key:", self.ai_image_token_edit)
+        asset_vlayout.addWidget(img_provider_group)
+
+        # OpenAI Images settings (shown when image_provider == openai_images)
+        self.ai_img_settings_group = QGroupBox("OpenAI Image Settings")
+        img_form = QFormLayout(self.ai_img_settings_group)
+        self.ai_image_key_edit = QLineEdit(ai_data.get("image_api_key", ""))
+        self.ai_image_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ai_image_key_edit.setPlaceholderText("sk-...")
+        img_form.addRow("API Key:", self.ai_image_key_edit)
+        self.ai_image_model_edit = QLineEdit(ai_data.get("image_model", "gpt-image-1"))
+        self.ai_image_model_edit.setPlaceholderText("gpt-image-1, dall-e-3, etc.")
+        img_form.addRow("Model:", self.ai_image_model_edit)
+        self.ai_image_base_url_edit = QLineEdit(ai_data.get("image_base_url", "https://api.openai.com/v1"))
+        self.ai_image_base_url_edit.setPlaceholderText("https://api.openai.com/v1")
+        img_form.addRow("Base URL:", self.ai_image_base_url_edit)
+        asset_vlayout.addWidget(self.ai_img_settings_group)
+
+        # Audio provider
+        audio_provider_group = QGroupBox("Audio Provider")
+        audio_provider_form = QFormLayout(audio_provider_group)
+        self.ai_audio_provider_combo = QComboBox()
+        self.ai_audio_provider_combo.addItems(["procedural", "elevenlabs", "off"])
+        self.ai_audio_provider_combo.setCurrentText(ai_data.get("audio_provider", "procedural"))
+        self.ai_audio_provider_combo.currentTextChanged.connect(self._on_asset_audio_provider_changed)
+        audio_provider_form.addRow("Provider:", self.ai_audio_provider_combo)
+        audio_provider_form.addRow(QLabel("procedural = free offline chiptune synth"))
+        asset_vlayout.addWidget(audio_provider_group)
+
+        # ElevenLabs settings (shown when audio_provider == elevenlabs)
+        self.ai_audio_eleven_group = QGroupBox("ElevenLabs Settings")
+        audio_form = QFormLayout(self.ai_audio_eleven_group)
+        self.ai_audio_key_edit = QLineEdit(ai_data.get("audio_api_key", ""))
+        self.ai_audio_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ai_audio_key_edit.setPlaceholderText("ElevenLabs API key")
+        audio_form.addRow("API Key:", self.ai_audio_key_edit)
+        self.ai_audio_model_edit = QLineEdit(ai_data.get("audio_model", ""))
+        self.ai_audio_model_edit.setPlaceholderText("optional model id")
+        audio_form.addRow("Model:", self.ai_audio_model_edit)
+        asset_vlayout.addWidget(self.ai_audio_eleven_group)
+
+        ai_layout.addWidget(asset_group)
+
         # Common AI settings
         common_group = QGroupBox("Generation Settings")
         common_form = QFormLayout(common_group)
@@ -522,6 +589,8 @@ class ProjectSettingsDialog(QDialog):
 
         self.tabs.addTab(self._make_scrollable(ai_tab), "AI")
         self._on_ai_provider_changed(self.ai_provider_combo.currentText())
+        self._on_asset_image_provider_changed(self.ai_image_provider_combo.currentText())
+        self._on_asset_audio_provider_changed(self.ai_audio_provider_combo.currentText())
 
         # Android Tab
         android_tab = QWidget()
@@ -1051,6 +1120,14 @@ class ProjectSettingsDialog(QDialog):
         self.config_data["ai"]["nvidia_api_key"] = self.ai_nvidia_key_edit.text().strip()
         self.config_data["ai"]["nvidia_model"] = self.ai_nvidia_model_edit.text().strip() or "google/gemma-4-31b-it"
         self.config_data["ai"]["nvidia_url"] = self.ai_nvidia_url_edit.text().strip() or "https://integrate.api.nvidia.com/v1"
+        self.config_data["ai"]["image_provider"] = self.ai_image_provider_combo.currentText()
+        self.config_data["ai"]["image_token"] = self.ai_image_token_edit.text().strip()
+        self.config_data["ai"]["image_api_key"] = self.ai_image_key_edit.text().strip()
+        self.config_data["ai"]["image_model"] = self.ai_image_model_edit.text().strip() or "gpt-image-1"
+        self.config_data["ai"]["image_base_url"] = self.ai_image_base_url_edit.text().strip() or "https://api.openai.com/v1"
+        self.config_data["ai"]["audio_provider"] = self.ai_audio_provider_combo.currentText()
+        self.config_data["ai"]["audio_api_key"] = self.ai_audio_key_edit.text().strip()
+        self.config_data["ai"]["audio_model"] = self.ai_audio_model_edit.text().strip()
         self.config_data["ai"]["temperature"] = self.ai_temperature_spin.value() / 10.0
         self.config_data["ai"]["max_tokens"] = self.ai_max_tokens_spin.value()
 
@@ -1089,6 +1166,14 @@ class ProjectSettingsDialog(QDialog):
         self.ai_google_group.setVisible(provider == "google")
         self.ai_anthropic_group.setVisible(provider == "anthropic")
         self.ai_nvidia_group.setVisible(provider == "nvidia")
+
+    def _on_asset_image_provider_changed(self, provider: str):
+        """Show/hide OpenAI image settings based on asset image provider."""
+        self.ai_img_settings_group.setVisible(provider == "openai_images")
+
+    def _on_asset_audio_provider_changed(self, provider: str):
+        """Show/hide ElevenLabs settings based on asset audio provider."""
+        self.ai_audio_eleven_group.setVisible(provider == "elevenlabs")
 
     def _on_fetch_openrouter_models(self):
         """Fetch free models from OpenRouter and show a selection dialog."""

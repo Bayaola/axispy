@@ -1147,7 +1147,10 @@ class ChatDock(QDockWidget):
 
         # Track that this prompt had file-modifying actions
         modifying_tools = {"edit_script", "write_script", "create_entity",
-                           "add_component_to_entity", "modify_component"}
+                           "add_component_to_entity", "modify_component",
+                           "generate_image", "generate_sprite_sheet",
+                           "generate_sfx", "generate_music",
+                           "create_spritesheet_animation"}
         if tool_name in modifying_tools and data.get("success"):
             self._stream_had_actions = True
 

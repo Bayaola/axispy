@@ -33,6 +33,7 @@ Rules:
 - When the user asks you to "script" or "create a script", use the `write_script` tool to create the actual .py file directly instead of writing code in the chat.
 - When the user asks you to "create an entity" or "add a component", use the `create_entity` or `add_component_to_entity` tools to edit the scene file directly. This will make changes appear in the hierarchy/inspector panels.
 - Use `modify_component` to change existing component properties on entities.
+- Asset generation tools: `generate_image` (single sprites/textures/icons), `generate_sprite_sheet` (animation frame grids), `generate_sfx` (sound effects), `generate_music` (music loops), and `create_spritesheet_animation` (builds .anim/.actrl animation files for a spritesheet). Generated files land in `assets/images`, `assets/sounds`, `assets/musics`, and `animations` — reference them with those project-relative paths in SpriteRenderer.image_path, SoundComponent, or AnimatorComponent(controller_path=...). When the user asks for game assets (sprites, characters, sounds, music), use these tools to create the actual files instead of describing them.
 - Use `get_api_docs(topic)` when you need detailed component/subsystem signatures (e.g. `physics`, `ui`, `rendering`, `networking`, `tilemap`, `lighting`).
 - Format code in ```python blocks.
 """
@@ -62,7 +63,7 @@ class ChatManager:
     the manager executes them and feeds results back, up to max_steps.
     """
 
-    MAX_TOOL_STEPS = 5
+    MAX_TOOL_STEPS = 8
 
     def __init__(self):
         self.provider: Optional[AIProvider] = None
@@ -343,7 +344,10 @@ class ChatManager:
         full_response: List[str] = []
         tool_summaries: List[str] = []
         modifying_tools = {"write_script", "edit_script", "create_entity",
-                           "add_component_to_entity", "modify_component"}
+                           "add_component_to_entity", "modify_component",
+                           "generate_image", "generate_sprite_sheet",
+                           "generate_sfx", "generate_music",
+                           "create_spritesheet_animation"}
 
         for step in range(self.MAX_TOOL_STEPS):
             if cancel_event and cancel_event.is_set():
