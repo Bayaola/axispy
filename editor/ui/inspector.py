@@ -1314,6 +1314,340 @@ class {class_name}(ScriptComponent):
         # Backward compatibility, unused mostly now
         pass
 
+    def _create_entity_check(self, entities, getter, setter):
+        values = [bool(getter(entity)) for entity in entities]
+        check = QCheckBox()
+        first = values[0]
+        is_mixed = any(v != first for v in values)
+        if is_mixed:
+            check.setTristate(True)
+            check.setCheckState(Qt.CheckState.PartiallyChecked)
+            check.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
+        else:
+            check.setChecked(first)
+
+        def on_changed(state):
+            checked = state == Qt.CheckState.Checked.value
+            old_values = [bool(getter(entity)) for entity in entities]
+            for entity in entities:
+                setter(entity, checked)
+            check.setTristate(False)
+            check.setStyleSheet("")
+            mw = check.window()
+            if hasattr(mw, "undo_manager"):
+                cmd = EntityPropertyChangeCommand(entities, getter, setter, old_values, checked)
+                mw.undo_manager.push(cmd)
+
+        check.stateChanged.connect(on_changed)
+        return check
+
+    def _create_layer_widget(self, parent, entities):
+        world = entities[0].world if entities else None
+        layers = world.layers if world else ["Default"]
+
+        combo = NoScrollComboBox()
+        combo.addItems(layers)
+
+        current_layers = [e.layer for e in entities]
+        if not current_layers:
+            combo.setCurrentIndex(0)
+        else:
+            first_layer = current_layers[0]
+            is_mixed = any(l != first_layer for l in current_layers)
+            if is_mixed:
+                combo.addItem("Mixed...", "mixed")
+                combo.setCurrentText("Mixed...")
+            else:
+                if first_layer in layers:
+                    combo.setCurrentText(first_layer)
+                else:
+                    combo.setCurrentIndex(0)
+
+        def on_layer_changed(index):
+            new_layer = combo.currentText()
+            if new_layer == "Mixed...":
+                return
+            old_values = [e.layer for e in entities]
+            for entity in entities:
+                entity.set_layer(new_layer)
+            mw = combo.window()
+            if hasattr(mw, "undo_manager"):
+                cmd = EntityPropertyChangeCommand(
+                    entities,
+                    lambda e: e.layer,
+                    lambda e, v: e.set_layer(v),
+                    old_values,
+                    new_layer
+                )
+                mw.undo_manager.push(cmd)
+
+        combo.currentIndexChanged.connect(on_layer_changed)
+
+        layer_edit_btn = QPushButton("Edit Layers")
+
+        def open_layer_editor():
+            if not world:
+                return
+            dialog = QDialog(parent)
+            dialog.setWindowTitle("Edit Layers")
+            dialog.resize(300, 400)
+            layout = QVBoxLayout(dialog)
+
+            list_widget = QListWidget()
+            list_widget.addItems(world.layers)
+            layout.addWidget(list_widget)
+
+            def refresh_layer_combo():
+                current = entities[0].layer if entities else "Default"
+                combo.clear()
+                combo.addItems(world.layers)
+                if current in world.layers:
+                    combo.setCurrentText(current)
+                elif "Default" in world.layers:
+                    combo.setCurrentText("Default")
+
+            def sync_world_layers_from_list():
+                world.layers = [list_widget.item(i).text() for i in range(list_widget.count())]
+                refresh_layer_combo()
+
+            btn_layout = QHBoxLayout()
+            add_btn = QPushButton("Add")
+            del_btn = QPushButton("Remove")
+            up_btn = QPushButton("Up")
+            down_btn = QPushButton("Down")
+            btn_layout.addWidget(add_btn)
+            btn_layout.addWidget(del_btn)
+            btn_layout.addWidget(up_btn)
+            btn_layout.addWidget(down_btn)
+            layout.addLayout(btn_layout)
+
+            def add_layer():
+                name, ok = QInputDialog.getText(dialog, "Add Layer", "Layer Name:")
+                if ok and name:
+                    if name in world.layers:
+                        QMessageBox.warning(dialog, "Error", "Layer already exists")
+                        return
+                    world.layers.append(name)
+                    list_widget.addItem(name)
+                    refresh_layer_combo()
+
+            def remove_layer():
+                items = list_widget.selectedItems()
+                if not items:
+                    return
+                name = items[0].text()
+                if name == "Default":
+                    QMessageBox.warning(dialog, "Error", "Cannot delete Default layer")
+                    return
+                if name in world.layers:
+                    world.layers.remove(name)
+                    list_widget.takeItem(list_widget.row(items[0]))
+                    for ent in world.entities:
+                        if ent.layer == name:
+                            ent.set_layer("Default")
+                    refresh_layer_combo()
+
+            def move_layer_up():
+                row = list_widget.currentRow()
+                if row <= 0:
+                    return
+                item = list_widget.item(row)
+                if item.text() == "Default":
+                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
+                    return
+                previous_item = list_widget.item(row - 1)
+                if previous_item and previous_item.text() == "Default":
+                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
+                    return
+                moving = list_widget.takeItem(row)
+                list_widget.insertItem(row - 1, moving)
+                list_widget.setCurrentRow(row - 1)
+                sync_world_layers_from_list()
+
+            def move_layer_down():
+                row = list_widget.currentRow()
+                if row < 0 or row >= list_widget.count() - 1:
+                    return
+                item = list_widget.item(row)
+                if item.text() == "Default":
+                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
+                    return
+                next_item = list_widget.item(row + 1)
+                if next_item and next_item.text() == "Default":
+                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
+                    return
+                moving = list_widget.takeItem(row)
+                list_widget.insertItem(row + 1, moving)
+                list_widget.setCurrentRow(row + 1)
+                sync_world_layers_from_list()
+
+            add_btn.clicked.connect(add_layer)
+            del_btn.clicked.connect(remove_layer)
+            up_btn.clicked.connect(move_layer_up)
+            down_btn.clicked.connect(move_layer_down)
+
+            dialog.exec()
+
+        layer_edit_btn.clicked.connect(open_layer_editor)
+
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(combo)
+        layout.addWidget(layer_edit_btn)
+        return container
+
+    def _create_groups_widget(self, parent, entities):
+        if not entities:
+            return None
+
+        groups_edit = QLineEdit()
+        groups_edit.setReadOnly(True)
+
+        common_groups = set(entities[0].groups)
+        for e in entities[1:]:
+            common_groups &= e.groups
+        groups_edit.setText(", ".join(sorted(list(common_groups))))
+
+        edit_btn = QPushButton("Edit Groups")
+
+        def open_group_editor():
+            world = entities[0].world
+            if not world:
+                return
+
+            dialog = QDialog(parent)
+            dialog.setWindowTitle("Edit Groups")
+            dialog.resize(360, 460)
+            layout = QVBoxLayout(dialog)
+
+            list_widget = QListWidget()
+            layout.addWidget(list_widget)
+
+            btn_layout = QHBoxLayout()
+            add_group_btn = QPushButton("Create Group")
+            delete_group_btn = QPushButton("Delete Group")
+            select_members_btn = QPushButton("Select Members")
+            btn_layout.addWidget(add_group_btn)
+            btn_layout.addWidget(delete_group_btn)
+            btn_layout.addWidget(select_members_btn)
+            layout.addLayout(btn_layout)
+
+            def refresh_group_items():
+                all_groups = sorted(list(world.groups.keys()), key=lambda value: value.lower())
+                list_widget.clear()
+                for grp in all_groups:
+                    item = QListWidgetItem(f"{grp} ({len(world.groups.get(grp, set()))})")
+                    item.setData(Qt.ItemDataRole.UserRole, grp)
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    has_all = all(e.has_group(grp) for e in entities)
+                    has_any = any(e.has_group(grp) for e in entities)
+                    if has_all:
+                        item.setCheckState(Qt.CheckState.Checked)
+                    elif has_any:
+                        item.setCheckState(Qt.CheckState.PartiallyChecked)
+                    else:
+                        item.setCheckState(Qt.CheckState.Unchecked)
+                    list_widget.addItem(item)
+
+            def create_group():
+                name, ok = QInputDialog.getText(dialog, "Create Group", "Group Name:")
+                if not ok:
+                    return
+                name = str(name).strip()
+                if not name:
+                    return
+                for existing_name in world.groups.keys():
+                    if existing_name.lower() == name.lower():
+                        QMessageBox.warning(dialog, "Error", "Group already exists")
+                        return
+                world.groups[name] = set()
+                refresh_group_items()
+
+            def delete_group():
+                item = list_widget.currentItem()
+                if not item:
+                    return
+                grp = item.data(Qt.ItemDataRole.UserRole)
+                if grp not in world.groups:
+                    return
+                members = list(world.groups.get(grp, set()))
+                for member in members:
+                    member.remove_group(grp)
+                if grp in world.groups:
+                    del world.groups[grp]
+                refresh_group_items()
+                new_common = set(entities[0].groups)
+                for e in entities[1:]:
+                    new_common &= e.groups
+                groups_edit.setText(", ".join(sorted(list(new_common))))
+
+            def select_members():
+                item = list_widget.currentItem()
+                if not item:
+                    return
+                grp = item.data(Qt.ItemDataRole.UserRole)
+                members = sorted(list(world.groups.get(grp, set())), key=lambda e: e.name.lower())
+                mw = groups_edit.window()
+                if hasattr(mw, "on_viewport_entity_selected"):
+                    mw.on_viewport_entity_selected(members)
+
+            add_group_btn.clicked.connect(create_group)
+            delete_group_btn.clicked.connect(delete_group)
+            select_members_btn.clicked.connect(select_members)
+            refresh_group_items()
+
+            btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+            layout.addWidget(btn_box)
+
+            btn_box.accepted.connect(dialog.accept)
+            btn_box.rejected.connect(dialog.reject)
+
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                for i in range(list_widget.count()):
+                    item = list_widget.item(i)
+                    grp = item.data(Qt.ItemDataRole.UserRole)
+                    state = item.checkState()
+
+                    if state == Qt.CheckState.Checked:
+                        for e in entities:
+                            if not e.has_group(grp):
+                                e.add_group(grp)
+                    elif state == Qt.CheckState.Unchecked:
+                        for e in entities:
+                            if e.has_group(grp):
+                                e.remove_group(grp)
+
+                new_common = set(entities[0].groups)
+                for e in entities[1:]:
+                    new_common &= e.groups
+                groups_edit.setText(", ".join(sorted(list(new_common))))
+
+        edit_btn.clicked.connect(open_group_editor)
+
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(groups_edit)
+        layout.addWidget(edit_btn)
+        return container
+
+    def _add_entity_transform_rows(self, form, parent, entities):
+        if not entities:
+            return
+        form.addRow("Visible", self._create_entity_check(
+            entities,
+            lambda e: e.is_visible(),
+            lambda e, v: e.show() if v else e.hide()))
+        form.addRow("Process Physics", self._create_entity_check(
+            entities,
+            lambda e: e.is_physics_processing(),
+            lambda e, v: e.process_physics(v)))
+        form.addRow("Layer", self._create_layer_widget(parent, entities))
+        groups_widget = self._create_groups_widget(parent, entities)
+        if groups_widget is not None:
+            form.addRow("Groups", groups_widget)
+
     def add_transform_ui(self, transforms):
         if not isinstance(transforms, list):
             transforms = [transforms]
@@ -1379,34 +1713,6 @@ class {class_name}(ScriptComponent):
                 
             return spin
 
-        def create_entity_check(getter, setter):
-            entities = [t.entity for t in transforms if t.entity is not None]
-            values = [bool(getter(entity)) for entity in entities]
-            check = QCheckBox()
-            first = values[0]
-            is_mixed = any(v != first for v in values)
-            if is_mixed:
-                check.setTristate(True)
-                check.setCheckState(Qt.CheckState.PartiallyChecked)
-                check.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-            else:
-                check.setChecked(first)
-
-            def on_changed(state):
-                checked = state == Qt.CheckState.Checked.value
-                old_values = [bool(getter(entity)) for entity in entities]
-                for entity in entities:
-                    setter(entity, checked)
-                check.setTristate(False)
-                check.setStyleSheet("")
-                mw = check.window()
-                if hasattr(mw, "undo_manager"):
-                    cmd = EntityPropertyChangeCommand(entities, getter, setter, old_values, checked)
-                    mw.undo_manager.push(cmd)
-
-            check.stateChanged.connect(on_changed)
-            return check
-
         x_spin = create_spin('x', -10000, 10000)
         y_spin = create_spin('y', -10000, 10000)
         rot_spin = create_spin('rotation', -360, 360)
@@ -1446,332 +1752,8 @@ class {class_name}(ScriptComponent):
         form.addRow("Rotation", rot_spin)
         form.addRow("Scale X", scale_x_spin)
         form.addRow("Scale Y", scale_y_spin)
-        form.addRow("Visible", create_entity_check(lambda e: e.is_visible(), lambda e, v: e.show() if v else e.hide()))
-        form.addRow("Process Physics", create_entity_check(lambda e: e.is_physics_processing(), lambda e, v: e.process_physics(v)))
-        
-        # Layer Management
-        def create_layer_combo():
-            combo = NoScrollComboBox()
-            
-            # Get layers from world
-            world = transforms[0].entity.world if transforms and transforms[0].entity else None
-            layers = world.layers if world else ["Default"]
-            combo.addItems(layers)
-            
-            # Set initial value
-            current_layers = [t.entity.layer for t in transforms if t.entity]
-            if not current_layers:
-                combo.setCurrentIndex(0)
-            else:
-                first_layer = current_layers[0]
-                is_mixed = any(l != first_layer for l in current_layers)
-                
-                if is_mixed:
-                    combo.addItem("Mixed...", "mixed")
-                    combo.setCurrentText("Mixed...")
-                else:
-                    if first_layer in layers:
-                        combo.setCurrentText(first_layer)
-                    else:
-                        combo.setCurrentIndex(0)
-            
-            def on_layer_changed(index):
-                new_layer = combo.currentText()
-                if new_layer == "Mixed...":
-                    return
-                    
-                old_values = [t.entity.layer for t in transforms if t.entity]
-                entities = [t.entity for t in transforms if t.entity]
-                
-                for entity in entities:
-                    entity.set_layer(new_layer)
-                    
-                mw = combo.window()
-                if hasattr(mw, "undo_manager"):
-                    # Use a lambda for getter/setter to adapt to EntityPropertyChangeCommand interface
-                    # Or simpler: custom command for layer change?
-                    # Let's reuse EntityPropertyChangeCommand but we need to pass methods
-                    cmd = EntityPropertyChangeCommand(
-                        entities, 
-                        lambda e: e.layer, 
-                        lambda e, v: e.set_layer(v), 
-                        old_values, 
-                        new_layer
-                    )
-                    mw.undo_manager.push(cmd)
-
-            combo.currentIndexChanged.connect(on_layer_changed)
-            return combo
-
-        layer_combo = create_layer_combo()
-        
-        # Layer Edit Button
-        layer_edit_btn = QPushButton("Edit Layers")
-        def open_layer_editor():
-            # Basic dialog to edit layers
-            # Ideally this should be a full dialog class, but inline for now
-            world = transforms[0].entity.world if transforms and transforms[0].entity else None
-            if not world:
-                return
-                
-            dialog = QDialog(group)
-            dialog.setWindowTitle("Edit Layers")
-            dialog.resize(300, 400)
-            layout = QVBoxLayout(dialog)
-            
-            list_widget = QListWidget()
-            list_widget.addItems(world.layers)
-            layout.addWidget(list_widget)
-
-            def refresh_layer_combo():
-                current = transforms[0].entity.layer
-                layer_combo.clear()
-                layer_combo.addItems(world.layers)
-                if current in world.layers:
-                    layer_combo.setCurrentText(current)
-                elif "Default" in world.layers:
-                    layer_combo.setCurrentText("Default")
-
-            def sync_world_layers_from_list():
-                world.layers = [list_widget.item(i).text() for i in range(list_widget.count())]
-                refresh_layer_combo()
-            
-            btn_layout = QHBoxLayout()
-            add_btn = QPushButton("Add")
-            del_btn = QPushButton("Remove")
-            up_btn = QPushButton("Up")
-            down_btn = QPushButton("Down")
-            btn_layout.addWidget(add_btn)
-            btn_layout.addWidget(del_btn)
-            btn_layout.addWidget(up_btn)
-            btn_layout.addWidget(down_btn)
-            layout.addLayout(btn_layout)
-            
-            def add_layer():
-                name, ok = QInputDialog.getText(dialog, "Add Layer", "Layer Name:")
-                if ok and name:
-                    if name in world.layers:
-                        QMessageBox.warning(dialog, "Error", "Layer already exists")
-                        return
-                    world.layers.append(name)
-                    list_widget.addItem(name)
-                    refresh_layer_combo()
-            
-            def remove_layer():
-                items = list_widget.selectedItems()
-                if not items:
-                    return
-                name = items[0].text()
-                if name == "Default":
-                    QMessageBox.warning(dialog, "Error", "Cannot delete Default layer")
-                    return
-                
-                # Check if used? Maybe just fallback to Default
-                if name in world.layers:
-                    world.layers.remove(name)
-                    list_widget.takeItem(list_widget.row(items[0]))
-                    
-                    # Move entities on this layer to Default
-                    for ent in world.entities:
-                        if ent.layer == name:
-                            ent.set_layer("Default")
-                            
-                    refresh_layer_combo()
-
-            def move_layer_up():
-                row = list_widget.currentRow()
-                if row <= 0:
-                    return
-                item = list_widget.item(row)
-                if item.text() == "Default":
-                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
-                    return
-                previous_item = list_widget.item(row - 1)
-                if previous_item and previous_item.text() == "Default":
-                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
-                    return
-                moving = list_widget.takeItem(row)
-                list_widget.insertItem(row - 1, moving)
-                list_widget.setCurrentRow(row - 1)
-                sync_world_layers_from_list()
-
-            def move_layer_down():
-                row = list_widget.currentRow()
-                if row < 0 or row >= list_widget.count() - 1:
-                    return
-                item = list_widget.item(row)
-                if item.text() == "Default":
-                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
-                    return
-                next_item = list_widget.item(row + 1)
-                if next_item and next_item.text() == "Default":
-                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
-                    return
-                moving = list_widget.takeItem(row)
-                list_widget.insertItem(row + 1, moving)
-                list_widget.setCurrentRow(row + 1)
-                sync_world_layers_from_list()
-
-            add_btn.clicked.connect(add_layer)
-            del_btn.clicked.connect(remove_layer)
-            up_btn.clicked.connect(move_layer_up)
-            down_btn.clicked.connect(move_layer_down)
-            
-            dialog.exec()
-
-        layer_edit_btn.clicked.connect(open_layer_editor)
-        
-        layer_layout = QHBoxLayout()
-        layer_layout.addWidget(layer_combo)
-        layer_layout.addWidget(layer_edit_btn)
-        form.addRow("Layer", layer_layout)
-
-        # Groups Management
-        def create_groups_ui():
-            # Similar to layers but multi-select
-            # We can use a button to open a dialog or a list widget
-            # Let's use a readonly line edit + Edit button
-            
-            groups_edit = QLineEdit()
-            groups_edit.setReadOnly(True)
-            
-            entities = [t.entity for t in transforms if t.entity]
-            if not entities:
-                return None
-                
-            # Determine common groups
-            common_groups = set(entities[0].groups)
-            for e in entities[1:]:
-                common_groups &= e.groups
-            
-            groups_edit.setText(", ".join(sorted(list(common_groups))))
-            
-            edit_btn = QPushButton("Edit Groups")
-            
-            def open_group_editor():
-                world = entities[0].world
-                if not world:
-                    return
-                    
-                dialog = QDialog(group)
-                dialog.setWindowTitle("Edit Groups")
-                dialog.resize(360, 460)
-                layout = QVBoxLayout(dialog)
-
-                list_widget = QListWidget()
-                layout.addWidget(list_widget)
-
-                btn_layout = QHBoxLayout()
-                add_group_btn = QPushButton("Create Group")
-                delete_group_btn = QPushButton("Delete Group")
-                select_members_btn = QPushButton("Select Members")
-                btn_layout.addWidget(add_group_btn)
-                btn_layout.addWidget(delete_group_btn)
-                btn_layout.addWidget(select_members_btn)
-                layout.addLayout(btn_layout)
-
-                def refresh_group_items():
-                    all_groups = sorted(list(world.groups.keys()), key=lambda value: value.lower())
-                    list_widget.clear()
-                    for grp in all_groups:
-                        item = QListWidgetItem(f"{grp} ({len(world.groups.get(grp, set()))})")
-                        item.setData(Qt.ItemDataRole.UserRole, grp)
-                        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                        has_all = all(e.has_group(grp) for e in entities)
-                        has_any = any(e.has_group(grp) for e in entities)
-                        if has_all:
-                            item.setCheckState(Qt.CheckState.Checked)
-                        elif has_any:
-                            item.setCheckState(Qt.CheckState.PartiallyChecked)
-                        else:
-                            item.setCheckState(Qt.CheckState.Unchecked)
-                        list_widget.addItem(item)
-
-                def create_group():
-                    name, ok = QInputDialog.getText(dialog, "Create Group", "Group Name:")
-                    if not ok:
-                        return
-                    name = str(name).strip()
-                    if not name:
-                        return
-                    for existing_name in world.groups.keys():
-                        if existing_name.lower() == name.lower():
-                            QMessageBox.warning(dialog, "Error", "Group already exists")
-                            return
-                    world.groups[name] = set()
-                    refresh_group_items()
-
-                def delete_group():
-                    item = list_widget.currentItem()
-                    if not item:
-                        return
-                    grp = item.data(Qt.ItemDataRole.UserRole)
-                    if grp not in world.groups:
-                        return
-                    members = list(world.groups.get(grp, set()))
-                    for member in members:
-                        member.remove_group(grp)
-                    if grp in world.groups:
-                        del world.groups[grp]
-                    refresh_group_items()
-                    new_common = set(entities[0].groups)
-                    for e in entities[1:]:
-                        new_common &= e.groups
-                    groups_edit.setText(", ".join(sorted(list(new_common))))
-
-                def select_members():
-                    item = list_widget.currentItem()
-                    if not item:
-                        return
-                    grp = item.data(Qt.ItemDataRole.UserRole)
-                    members = sorted(list(world.groups.get(grp, set())), key=lambda e: e.name.lower())
-                    mw = groups_edit.window()
-                    if hasattr(mw, "on_viewport_entity_selected"):
-                        mw.on_viewport_entity_selected(members)
-
-                add_group_btn.clicked.connect(create_group)
-                delete_group_btn.clicked.connect(delete_group)
-                select_members_btn.clicked.connect(select_members)
-                refresh_group_items()
-                
-                btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-                layout.addWidget(btn_box)
-                
-                btn_box.accepted.connect(dialog.accept)
-                btn_box.rejected.connect(dialog.reject)
-                
-                if dialog.exec() == QDialog.DialogCode.Accepted:
-                    for i in range(list_widget.count()):
-                        item = list_widget.item(i)
-                        grp = item.data(Qt.ItemDataRole.UserRole)
-                        state = item.checkState()
-                        
-                        if state == Qt.CheckState.Checked:
-                            for e in entities:
-                                if not e.has_group(grp):
-                                    e.add_group(grp)
-                        elif state == Qt.CheckState.Unchecked:
-                            for e in entities:
-                                if e.has_group(grp):
-                                    e.remove_group(grp)
-                    
-                    new_common = set(entities[0].groups)
-                    for e in entities[1:]:
-                        new_common &= e.groups
-                    groups_edit.setText(", ".join(sorted(list(new_common))))
-
-            edit_btn.clicked.connect(open_group_editor)
-            
-            container = QWidget()
-            l = QHBoxLayout(container)
-            l.setContentsMargins(0,0,0,0)
-            l.addWidget(groups_edit)
-            l.addWidget(edit_btn)
-            return container
-
-        groups_ui = create_groups_ui()
-        if groups_ui:
-            form.addRow("Groups", groups_ui)
+        entities = [t.entity for t in transforms if t.entity is not None]
+        self._add_entity_transform_rows(form, group, entities)
 
         self._add_component_section("Transform", Transform, len(transforms), group)
 
@@ -3913,11 +3895,19 @@ class {class_name}:
         self._add_component_section("LightOccluder2D", LightOccluder2D, len(components), group)
 
     def add_transform3d_ui(self, transforms):
-        self._build_schema_ui("Transform3D", Transform3D, transforms, (
+        if not isinstance(transforms, list):
+            transforms = [transforms]
+        editor = ComponentEditor(transforms, Transform3D, owner_widget=self)
+        group = editor.build((
             Vec3Field("position", "Position", attrs=("x", "y", "z"), step=0.1, decimals=3),
             Vec3Field("rotation", "Rotation", attrs=("rotation_x", "rotation_y", "rotation_z"), min_val=-3600.0, max_val=3600.0, step=1.0, decimals=2),
             Vec3Field("scale", "Scale", attrs=("scale_x", "scale_y", "scale_z"), min_val=0.001, max_val=10000.0, step=0.1, decimals=3),
         ))
+        if hasattr(self, 'update_callbacks'):
+            self.update_callbacks.append(editor.refresh)
+        entities = [t.entity for t in transforms if t.entity is not None]
+        self._add_entity_transform_rows(editor.form, group, entities)
+        self._add_component_section("Transform3D", Transform3D, len(transforms), group)
 
     def add_camera3d_ui(self, cameras):
         self._build_schema_ui("Camera3D", Camera3D, cameras, (
