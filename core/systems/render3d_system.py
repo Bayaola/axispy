@@ -226,6 +226,10 @@ class Render3DSystem(System):
         self._standalone_init_failed = False
         # Latest GPU->CPU frame pixels (h, w, 3 uint8) for zero-copy Qt blits.
         self.last_frame_rgb: np.ndarray | None = None
+        # When False, skip compositing the FBO into target_surface after
+        # readback (the RGB array is still produced). The editor viewport
+        # sets this when it knows no CPU overlays will be drawn on top.
+        self.blit_frame_to_surface: bool = True
 
     def _ensure_renderer(self) -> Renderer3D | None:
         if self.renderer is not None:
@@ -557,9 +561,14 @@ class Render3DSystem(System):
                 )
 
         if use_shadows:
+            # Culling against the light frustum skips casters that can't
+            # contribute to the shadow map (outside shadow_distance or view).
+            light_frustum = _ClipFrustum(dir_light["light_vp"]._m)
             renderer.begin_shadow_pass(dir_light["light_vp"])
-            for mesh, tr, wm, _bounds in mesh_draws:
+            for mesh, tr, wm, (center, radius) in mesh_draws:
                 if not mesh.cast_shadows:
+                    continue
+                if not light_frustum.contains(center, radius):
                     continue
                 renderer.draw_shadow_mesh(
                     model=wm,
@@ -568,16 +577,19 @@ class Render3DSystem(System):
                     double_sided=mesh.double_sided,
                 )
 
-            for skin, tr, wm, bones, prim, bone_key, _bounds in skinned_draws:
-                if skin.cast_shadows and prim.alpha_mode != "BLEND":
-                    renderer.draw_skinned_shadow_mesh(
-                        mesh_path=skin.mesh_path,
-                        mesh_name=prim.key,
-                        bone_matrices=bones,
-                        model=wm,
-                        double_sided=bool(skin.double_sided or prim.double_sided),
-                        bone_cache_key=bone_key,
-                    )
+            for skin, tr, wm, bones, prim, bone_key, (center, radius) in skinned_draws:
+                if not skin.cast_shadows or prim.alpha_mode == "BLEND":
+                    continue
+                if not light_frustum.contains(center, radius):
+                    continue
+                renderer.draw_skinned_shadow_mesh(
+                    mesh_path=skin.mesh_path,
+                    mesh_name=prim.key,
+                    bone_matrices=bones,
+                    model=wm,
+                    double_sided=bool(skin.double_sided or prim.double_sided),
+                    bone_cache_key=bone_key,
+                )
 
         primary_clear = views[0]["clear_color"] if views else self.clear_color
         renderer.begin_target(width, height, clear_color=primary_clear, use_fbo=self.use_fbo)
@@ -777,7 +789,9 @@ class Render3DSystem(System):
                     )
 
         if self.use_fbo and self.target_surface is not None:
-            self.last_frame_rgb = renderer.read_fbo_to_surface(self.target_surface)
+            self.last_frame_rgb = renderer.read_fbo_to_surface(
+                self.target_surface, blit=self.blit_frame_to_surface
+            )
 
     def _get_bone_matrices(
         self, entity: Entity, skin: SkinnedMeshRenderer, skin_index: int = 0

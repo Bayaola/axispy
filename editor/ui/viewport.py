@@ -1134,6 +1134,9 @@ class PygameViewport(QWidget):
         # P11-10: Simulation mode — run full game loop with synced input
         if self.simulating and self.scene:
             self.surface.fill(self.bg_color)
+            # Sim playback may fall back to the surface pixels in paintEvent;
+            # always composite the 3D FBO into the surface here.
+            self.render3d_system.blit_frame_to_surface = True
             now = time.monotonic()
             dt = now - getattr(self, "_last_sim_frame_time", now)
             self._last_sim_frame_time = now
@@ -1188,6 +1191,13 @@ class PygameViewport(QWidget):
         else:
             self.render3d_system.show_editor_grid = False
             self.render3d_system.selected_entities = []
+        primary_capture_polygon = self._get_primary_camera_capture_polygon()
+        if is_3d:
+            # Skip the FBO->surface composite when no CPU overlays will be
+            # drawn afterwards — paintEvent then uses the zero-copy RGB buffer.
+            self.render3d_system.blit_frame_to_surface = self._expect_cpu_overlay(
+                primary_capture_polygon
+            )
         if self.scene:
             self.scene.update(1/60.0)
             
@@ -1212,7 +1222,6 @@ class PygameViewport(QWidget):
             if self.scene:
                 self.render_system.render_ui(self.scene.world.entities, viewport_rect=rect)
 
-        primary_capture_polygon = self._get_primary_camera_capture_polygon()
         if primary_capture_polygon:
             pygame.draw.polygon(self.surface, (255, 210, 80), primary_capture_polygon, 2)
             self._cpu_overlay_drawn = True
@@ -1575,6 +1584,34 @@ class PygameViewport(QWidget):
         if len(screen_points) != 4:
             return None
         return screen_points
+
+    def _expect_cpu_overlay(self, capture_polygon=None) -> bool:
+        """Conservative prediction of CPU overlay drawing after the 3D readback.
+
+        When this returns False, the 3D renderer skips compositing the FBO
+        into ``self.surface`` and ``paintEvent`` uses the zero-copy RGB buffer
+        directly. Must over-predict (return True) whenever unsure, since a
+        missed overlay would leave the surface without the 3D frame.
+        """
+        if (
+            self.selected_entities
+            or self.physics_debug_mode
+            or self.tilemap_edit_mode
+            or capture_polygon
+        ):
+            return True
+        if not self.scene or not self.scene.world:
+            return False
+        entities = self.scene.world.entities
+        # Screen-space UI is rasterized onto the surface by render_ui.
+        if self.render_system._get_ui_entities(entities):
+            return True
+        # Helper-entity icons (cameras, lights, sounds, ...).
+        if self.icon_overlay is not None:
+            for entity in entities:
+                if entity.is_visible() and self.icon_overlay.icon_for(entity) is not None:
+                    return True
+        return False
 
     def _get_gizmo_camera(self):
         zoom = max(0.1, float(self.camera_zoom))
@@ -2853,7 +2890,6 @@ class PygameViewport(QWidget):
             or self.collider_drag_state
             or self.gizmo_interaction_active
             or self.tilemap_edit_mode
-            or self.selected_entities
             or self._tilemap_stroke_changes is not None
         ):
             self.mark_dirty()
@@ -2885,21 +2921,28 @@ class PygameViewport(QWidget):
             if screen_ui:
                 self.screen_gizmo.set_targets(screen_ui)
                 sx, sy = self._ui_viewport_scale()
+                prev_hover = self.screen_gizmo.hover_axis
                 if self.screen_gizmo.handle_event("MOUSEMOTION", mouse_pos, sx, sy):
                     if self.screen_gizmo.active_axis != ScreenSpaceGizmo.AXIS_NONE and self.selected_entities:
                         self.entity_modified.emit(self.selected_entities[0])
                     self.last_mouse_pos = event.position()
                     return
+                if self.screen_gizmo.hover_axis != prev_hover:
+                    self.mark_dirty()
             else:
                 view, proj, eye, w, h = self._get_editor_camera_3d_matrices()
                 self.gizmo3d.set_targets(self.selected_entities)
+                prev_hover = self.gizmo3d.hover_axis
                 if self.gizmo3d.handle_event("MOUSEMOTION", mouse_pos, view, proj, w, h, eye):
                     if self.gizmo3d.active_axis != Gizmo3D.AXIS_NONE and self.selected_entities:
                         self.entity_modified.emit(self.selected_entities[0])
                     self.last_mouse_pos = event.position()
                     return
+                if self.gizmo3d.hover_axis != prev_hover:
+                    self.mark_dirty()
         else:
             gizmo_cam_x, gizmo_cam_y, gizmo_zoom = self._get_gizmo_camera()
+            prev_hover = self.gizmo.hover_axis
             if self.gizmo.handle_event("MOUSEMOTION", mouse_pos, gizmo_cam_x, gizmo_cam_y, gizmo_zoom):
                 if self.gizmo.active_axis != Gizmo.AXIS_NONE and self.selected_entities:
                     if self.selected_entities:
@@ -2907,6 +2950,8 @@ class PygameViewport(QWidget):
                 # Even if gizmo handled it, update last_mouse_pos for next frame consistency
                 self.last_mouse_pos = event.position()
                 return
+            if self.gizmo.hover_axis != prev_hover:
+                self.mark_dirty()
 
         if self.panning and self.last_mouse_pos:
             dx = event.position().x() - self.last_mouse_pos.x()

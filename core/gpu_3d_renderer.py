@@ -1131,11 +1131,14 @@ class Renderer3D:
         self._fbo_depth = None
         self._fbo_size = (0, 0)
 
-    def read_fbo_to_surface(self, target_surface: pygame.Surface):
+    def read_fbo_to_surface(self, target_surface: pygame.Surface, blit: bool = True):
         """Read the FBO into *target_surface*; returns the contiguous RGB array.
 
         The returned ``(h, w, 3)`` uint8 array lets callers (e.g. the editor
         viewport) wrap the pixels in a QImage without another full-surface copy.
+        When *blit* is False the pixels are still read back but the extra
+        ``frombuffer`` + ``blit`` composite into *target_surface* is skipped —
+        used when the caller knows no CPU overlays will need the surface copy.
         """
         if self._fbo is None or target_surface is None:
             return None
@@ -1146,8 +1149,9 @@ class Renderer3D:
         raw = self._fbo.read(components=3, alignment=1)
         arr = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))[::-1]
         rgb = np.ascontiguousarray(arr)
-        img = pygame.image.frombuffer(rgb, (w, h), "RGB")
-        target_surface.blit(img, (0, 0))
+        if blit:
+            img = pygame.image.frombuffer(rgb, (w, h), "RGB")
+            target_surface.blit(img, (0, 0))
         return rgb
 
     # -- Shadow Pass & Lighting Uniforms -------------------------------------
