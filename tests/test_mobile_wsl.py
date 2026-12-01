@@ -140,6 +140,33 @@ class TestEnsureReady:
         assert "buildozer" in script and "cython" in script
         assert ".axispy_wsl_ready" in script
 
+    def test_provisions_as_default_user_with_literal_home(self, tmp_path, monkeypatch):
+        # Regression: runuser inherits root's $HOME, so the venv path must be
+        # expanded literally or provisioning fails with EACCES on /root.
+        env = WslAndroidEnvironment()
+        scripts = []
+
+        def fake_run(argv, timeout=30):
+            script = argv[-1] if argv else ""
+            if "id -un" in script:
+                return 0, "israel\n/home/israel"
+            return 1, ""  # readiness probe fails
+
+        def fake_stream(argv, cancelled, log_path, feed_license_yes=False):
+            scripts.append(argv[-1])
+            return 0, "ok"
+
+        monkeypatch.setattr(env, "_run_simple", fake_run)
+        monkeypatch.setattr(env, "_run_streaming", fake_stream)
+        env.ensure_ready(threading.Event(), "Ubuntu", str(tmp_path))
+
+        assert len(scripts) == 1
+        script = scripts[0]
+        assert "runuser -u israel" in script
+        assert "/home/israel/.buildozer_venv" in script
+        assert "/home/israel/.axispy_wsl_ready" in script
+        assert "$HOME/.buildozer_venv" not in script
+
 
 class TestDesktopReady:
     def test_skips_when_ready(self, tmp_path, monkeypatch):

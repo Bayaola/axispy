@@ -28,7 +28,6 @@ WSL_APT_PACKAGES = [
 ]
 
 WSL_VENV_DIR = "$HOME/.buildozer_venv"
-WSL_READY_MARKER = "$HOME/.axispy_wsl_ready"
 
 # Separate venv for desktop (PyInstaller) builds inside WSL.
 WSL_DESKTOP_VENV_DIR = "$HOME/.axispy_desktop_venv"
@@ -350,13 +349,18 @@ class WslAndroidEnvironment:
 
     def ensure_ready(self, cancelled, distro: str, output_dir: str):
         """Idempotent one-time provisioning of build tools inside WSL."""
-        user, _home = self._default_user_shell(distro)
+        user, home = self._default_user_shell(distro)
         is_root_user = user == "root"
-        # Probe as the default (unprivileged) user so $HOME matches the
-        # venv/marker location used by builds.
+        # Expand $HOME literally: the provisioning script runs under
+        # ``runuser -u <user>``, which inherits root's environment, so $HOME
+        # would wrongly resolve to /root for non-root users.
+        venv_dir = f"{home}/.buildozer_venv"
+        ready_marker = f"{home}/.axispy_wsl_ready"
+        # Probe as the default (unprivileged) user so the venv/marker
+        # location matches the one used by builds.
         probe = self._wsl_argv(
             distro, "--", "bash", "-lc",
-            'test -x "$HOME/.buildozer_venv/bin/buildozer" && test -f "$HOME/.axispy_wsl_ready"',
+            f'test -x "{venv_dir}/bin/buildozer" && test -f "{ready_marker}"',
         )
         rc, _ = self._run_simple(probe, timeout=30)
         if rc == 0:
@@ -370,9 +374,9 @@ class WslAndroidEnvironment:
         # root we keep the previous all-root flow.
         user_setup = (
             "set -e\n"
-            f"if [ ! -x \"{WSL_VENV_DIR}/bin/python\" ]; then python3 -m venv {WSL_VENV_DIR}; fi\n"
-            f"\"{WSL_VENV_DIR}/bin/pip\" install --upgrade pip buildozer cython\n"
-            f"touch {WSL_READY_MARKER}\n"
+            f"if [ ! -x \"{venv_dir}/bin/python\" ]; then python3 -m venv {venv_dir}; fi\n"
+            f"\"{venv_dir}/bin/pip\" install --upgrade pip buildozer cython\n"
+            f"touch {ready_marker}\n"
         )
         if is_root_user:
             setup_script = (
