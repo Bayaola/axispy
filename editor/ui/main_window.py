@@ -81,6 +81,7 @@ class MainWindow(QMainWindow):
         self.project_path = None
         self.current_scene_path = None
         self._last_launch_handle = None
+        self._player_stop_requested = False
         self.plugin_manager = PluginManager()
         self.plugin_manager.load_all_plugins()
         if self.plugin_manager.load_errors:
@@ -1582,6 +1583,7 @@ class MainWindow(QMainWindow):
             handle = RuntimeCommandBuilder.launch(profile, scene_data, use_pipe=True)
             handle.suppress_error_dialog = from_ai
             self._last_launch_handle = handle
+            self._player_stop_requested = False
             self.console_dock.set_player_process(handle.process)
             self._logger.info(
                 "Runtime launched",
@@ -1646,17 +1648,20 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(1000, self._check_runtime_process_health)
             return
         
-        # Check if process exited with an error
-        if process.returncode == 0:
+        # Normal exit (code 0), or an intentional stop — terminate() yields
+        # code 1 on Windows, which is not a crash.
+        if process.returncode == 0 or self._player_stop_requested:
             # Normal exit - just log info and clean up
             self._logger.info(
-                "Runtime exited normally",
-                return_code=process.returncode
+                "Runtime exited",
+                return_code=process.returncode,
+                stopped_by_request=self._player_stop_requested
             )
             handle.close_logs()
             self._last_launch_handle = None
+            self._player_stop_requested = False
             return
-            
+
         # Process exited with error
         handle.close_logs()
         error_details = ""
@@ -1747,6 +1752,8 @@ class MainWindow(QMainWindow):
                 if proc is None or proc.poll() is not None:
                     result_box["result"] = {"success": True, "message": "No game is running."}
                     return
+                self._player_stop_requested = True
+                self.console_dock.expect_player_stop()
                 proc.terminate()
                 # Escalate to kill if the process is still alive after 3s
                 # (e.g. a game ignoring SIGTERM / stuck in a tight loop).
