@@ -7,9 +7,34 @@ from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
 from PyQt6.QtGui import QColor, QKeySequence
 from PyQt6.QtCore import Qt
 import pygame
+from core.input import Input
+from core.input_map import gamepad_button_code, gamepad_axis_code
 
 # Common pygame key names for the key picker dropdown
 _PYGAME_KEY_NAMES: dict[int, str] = {}
+
+# Gamepad binding names for the key picker dropdown (InputMap binding code -> name)
+_GAMEPAD_BUTTONS = [
+    ("A", "JOY_A"), ("B", "JOY_B"), ("X", "JOY_X"), ("Y", "JOY_Y"),
+    ("LB", "JOY_LB"), ("RB", "JOY_RB"), ("Back", "JOY_BACK"),
+    ("Start", "JOY_START"), ("L3", "JOY_L3"), ("R3", "JOY_R3"),
+]
+_GAMEPAD_AXES = [
+    ("Left X", "JOY_LEFT_X"), ("Left Y", "JOY_LEFT_Y"),
+    ("Right X", "JOY_RIGHT_X"), ("Right Y", "JOY_RIGHT_Y"),
+    ("LT", "JOY_LT"), ("RT", "JOY_RT"),
+]
+_GAMEPAD_BINDING_NAMES: dict[int, str] = {}
+
+def _build_gamepad_binding_names():
+    """Build a mapping of InputMap gamepad binding code -> display name."""
+    global _GAMEPAD_BINDING_NAMES
+    if _GAMEPAD_BINDING_NAMES:
+        return
+    for label, attr in _GAMEPAD_BUTTONS:
+        _GAMEPAD_BINDING_NAMES[gamepad_button_code(getattr(Input, attr))] = f"Gamepad Button {label}"
+    for label, attr in _GAMEPAD_AXES:
+        _GAMEPAD_BINDING_NAMES[gamepad_axis_code(getattr(Input, attr))] = f"Gamepad Axis {label}"
 
 def _build_key_names():
     """Build a mapping of pygame key code -> human-readable name."""
@@ -23,10 +48,17 @@ def _build_key_names():
                 _PYGAME_KEY_NAMES[code] = attr[2:]  # strip K_ prefix
 
 def _key_name(code: int) -> str:
+    _build_gamepad_binding_names()
+    if code in _GAMEPAD_BINDING_NAMES:
+        return _GAMEPAD_BINDING_NAMES[code]
     _build_key_names()
     return _PYGAME_KEY_NAMES.get(code, str(code))
 
 def _key_code_from_name(name: str) -> int | None:
+    _build_gamepad_binding_names()
+    for code, n in _GAMEPAD_BINDING_NAMES.items():
+        if n.lower() == name.lower():
+            return code
     _build_key_names()
     for code, n in _PYGAME_KEY_NAMES.items():
         if n.lower() == name.lower():
@@ -82,31 +114,6 @@ class ProjectSettingsDialog(QDialog):
             "input_actions": {},
             "lighting": {
                 "shadow_extend": 2000
-            },
-            "ai": {
-                "provider": "openai",
-                "api_key": "",
-                "model": "gpt-4o-mini",
-                "base_url": "https://api.openai.com/v1",
-                "local_model": "llama3",
-                "local_url": "http://localhost:11434/v1",
-                "openrouter_api_key": "",
-                "openrouter_model": "deepseek/deepseek-chat:free",
-                "openrouter_url": "https://openrouter.ai/api/v1",
-                "google_api_key": "",
-                "google_model": "gemini-2.5-flash",
-                "anthropic_api_key": "",
-                "anthropic_model": "claude-3-5-sonnet-latest",
-                "image_provider": "pollinations",
-                "image_token": "",
-                "image_api_key": "",
-                "image_model": "gpt-image-1",
-                "image_base_url": "https://api.openai.com/v1",
-                "audio_provider": "procedural",
-                "audio_api_key": "",
-                "audio_model": "",
-                "temperature": 0.7,
-                "max_tokens": 4096
             },
             "android": {
                 "sdk_path": "",
@@ -368,229 +375,6 @@ class ProjectSettingsDialog(QDialog):
         lighting_layout.addRow("Shadow Extend:", self.shadow_extend_spin)
 
         self.tabs.addTab(self._make_scrollable(lighting_tab), "Lighting")
-
-        # AI Tab
-        ai_tab = QWidget()
-        ai_layout = QVBoxLayout(ai_tab)
-
-        ai_data = self.config_data.get("ai", {})
-
-        provider_group = QGroupBox("AI Provider")
-        provider_form = QFormLayout(provider_group)
-
-        self.ai_provider_combo = QComboBox()
-        self.ai_provider_combo.addItems(["openai", "openrouter", "local", "google", "anthropic", "nvidia"])
-        self.ai_provider_combo.setCurrentText(ai_data.get("provider", "openai"))
-        self.ai_provider_combo.currentTextChanged.connect(self._on_ai_provider_changed)
-        provider_form.addRow("Provider:", self.ai_provider_combo)
-
-        ai_layout.addWidget(provider_group)
-
-        # OpenAI settings group
-        self.ai_openai_group = QGroupBox("OpenAI Settings")
-        openai_form = QFormLayout(self.ai_openai_group)
-
-        self.ai_api_key_edit = QLineEdit(ai_data.get("api_key", ""))
-        self.ai_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ai_api_key_edit.setPlaceholderText("sk-...")
-        openai_form.addRow("API Key:", self.ai_api_key_edit)
-
-        self.ai_model_edit = QLineEdit(ai_data.get("model", "gpt-4o-mini"))
-        self.ai_model_edit.setPlaceholderText("gpt-4o-mini, gpt-4o, gpt-4-turbo, etc.")
-        openai_form.addRow("Model:", self.ai_model_edit)
-
-        self.ai_base_url_edit = QLineEdit(ai_data.get("base_url", "https://api.openai.com/v1"))
-        self.ai_base_url_edit.setPlaceholderText("https://api.openai.com/v1")
-        openai_form.addRow("Base URL:", self.ai_base_url_edit)
-
-        self._fetch_openai_btn = QPushButton("Browse Models...")
-        self._fetch_openai_btn.setToolTip("Fetch available models from OpenAI API")
-        self._fetch_openai_btn.clicked.connect(self._on_fetch_openai_models)
-        openai_form.addRow("", self._fetch_openai_btn)
-
-        ai_layout.addWidget(self.ai_openai_group)
-
-        # Local LLM settings group
-        self.ai_local_group = QGroupBox("Local LLM Settings")
-        local_form = QFormLayout(self.ai_local_group)
-
-        self.ai_local_model_edit = QLineEdit(ai_data.get("local_model", "llama3"))
-        self.ai_local_model_edit.setPlaceholderText("llama3, mistral, codellama, etc.")
-        local_form.addRow("Model:", self.ai_local_model_edit)
-
-        self.ai_local_url_edit = QLineEdit(ai_data.get("local_url", "http://localhost:11434/v1"))
-        self.ai_local_url_edit.setPlaceholderText("http://localhost:11434/v1")
-        local_form.addRow("Server URL:", self.ai_local_url_edit)
-
-        ai_layout.addWidget(self.ai_local_group)
-
-        # OpenRouter settings group (300+ models including DeepSeek, Claude, GPT, etc.)
-        self.ai_openrouter_group = QGroupBox("OpenRouter Settings (300+ models, free tier)")
-        openrouter_form = QFormLayout(self.ai_openrouter_group)
-
-        self.ai_openrouter_key_edit = QLineEdit(ai_data.get("openrouter_api_key", ""))
-        self.ai_openrouter_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ai_openrouter_key_edit.setPlaceholderText("sk-or-...")
-        openrouter_form.addRow("API Key:", self.ai_openrouter_key_edit)
-
-        self.ai_openrouter_model_edit = QLineEdit(ai_data.get("openrouter_model", "deepseek/deepseek-chat:free"))
-        self.ai_openrouter_model_edit.setPlaceholderText("deepseek/deepseek-chat:free, openrouter/auto, anthropic/claude-3.5-sonnet, etc.")
-        openrouter_form.addRow("Model:", self.ai_openrouter_model_edit)
-
-        self.ai_openrouter_url_edit = QLineEdit(ai_data.get("openrouter_url", "https://openrouter.ai/api/v1"))
-        self.ai_openrouter_url_edit.setPlaceholderText("https://openrouter.ai/api/v1")
-        openrouter_form.addRow("Base URL:", self.ai_openrouter_url_edit)
-
-        # Fetch models button
-        self._fetch_models_btn = QPushButton("Browse Free Models...")
-        self._fetch_models_btn.setToolTip("Fetch available free models from OpenRouter")
-        self._fetch_models_btn.clicked.connect(self._on_fetch_openrouter_models)
-        openrouter_form.addRow("", self._fetch_models_btn)
-
-        ai_layout.addWidget(self.ai_openrouter_group)
-
-        # Google settings group
-        self.ai_google_group = QGroupBox("Google Settings")
-        google_form = QFormLayout(self.ai_google_group)
-
-        self.ai_google_key_edit = QLineEdit(ai_data.get("google_api_key", ""))
-        self.ai_google_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ai_google_key_edit.setPlaceholderText("AIza...")
-        google_form.addRow("API Key:", self.ai_google_key_edit)
-
-        self.ai_google_model_edit = QLineEdit(ai_data.get("google_model", "gemini-2.5-flash"))
-        self.ai_google_model_edit.setPlaceholderText("gemini-2.5-flash, gemini-2.0-flash, etc.")
-        google_form.addRow("Model:", self.ai_google_model_edit)
-
-        # Fetch models button
-        self._fetch_google_btn = QPushButton("Browse Models...")
-        self._fetch_google_btn.setToolTip("Fetch available models from Google API")
-        self._fetch_google_btn.clicked.connect(self._on_fetch_google_models)
-        google_form.addRow("", self._fetch_google_btn)
-
-        ai_layout.addWidget(self.ai_google_group)
-
-        # Anthropic settings group
-        self.ai_anthropic_group = QGroupBox("Anthropic Settings")
-        anthropic_form = QFormLayout(self.ai_anthropic_group)
-
-        self.ai_anthropic_key_edit = QLineEdit(ai_data.get("anthropic_api_key", ""))
-        self.ai_anthropic_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ai_anthropic_key_edit.setPlaceholderText("sk-ant-...")
-        anthropic_form.addRow("API Key:", self.ai_anthropic_key_edit)
-
-        self.ai_anthropic_model_edit = QLineEdit(ai_data.get("anthropic_model", "claude-3-5-sonnet-latest"))
-        self.ai_anthropic_model_edit.setPlaceholderText("claude-3-5-sonnet-latest, claude-3-opus-latest, etc.")
-        anthropic_form.addRow("Model:", self.ai_anthropic_model_edit)
-
-        self._fetch_anthropic_btn = QPushButton("Browse Models...")
-        self._fetch_anthropic_btn.setToolTip("Fetch available models from Anthropic API")
-        self._fetch_anthropic_btn.clicked.connect(self._on_fetch_anthropic_models)
-        anthropic_form.addRow("", self._fetch_anthropic_btn)
-
-        ai_layout.addWidget(self.ai_anthropic_group)
-
-        # NVIDIA settings group
-        self.ai_nvidia_group = QGroupBox("NVIDIA Settings (Free tier via build.nvidia.com)")
-        nvidia_form = QFormLayout(self.ai_nvidia_group)
-
-        self.ai_nvidia_key_edit = QLineEdit(ai_data.get("nvidia_api_key", ""))
-        self.ai_nvidia_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ai_nvidia_key_edit.setPlaceholderText("nvapi-...")
-        nvidia_form.addRow("API Key:", self.ai_nvidia_key_edit)
-
-        self.ai_nvidia_model_edit = QLineEdit(ai_data.get("nvidia_model", "google/gemma-4-31b-it"))
-        self.ai_nvidia_model_edit.setPlaceholderText("google/gemma-4-31b-it, meta/llama-3.3-70b-instruct, etc.")
-        nvidia_form.addRow("Model:", self.ai_nvidia_model_edit)
-
-        self.ai_nvidia_url_edit = QLineEdit(ai_data.get("nvidia_url", "https://integrate.api.nvidia.com/v1"))
-        self.ai_nvidia_url_edit.setPlaceholderText("https://integrate.api.nvidia.com/v1")
-        nvidia_form.addRow("Base URL:", self.ai_nvidia_url_edit)
-
-        ai_layout.addWidget(self.ai_nvidia_group)
-
-        # AI Asset Generation group (sprites, spritesheets, sfx, music)
-        asset_group = QGroupBox("AI Asset Generation")
-        asset_vlayout = QVBoxLayout(asset_group)
-
-        # Image provider
-        img_provider_group = QGroupBox("Image Provider")
-        img_provider_form = QFormLayout(img_provider_group)
-        self.ai_image_provider_combo = QComboBox()
-        self.ai_image_provider_combo.addItems(["pollinations", "openai_images", "off"])
-        self.ai_image_provider_combo.setCurrentText(ai_data.get("image_provider", "pollinations"))
-        self.ai_image_provider_combo.currentTextChanged.connect(self._on_asset_image_provider_changed)
-        img_provider_form.addRow("Provider:", self.ai_image_provider_combo)
-        img_provider_form.addRow(QLabel("pollinations = free, no key required (rate-limited)"))
-        self.ai_image_token_edit = QLineEdit(ai_data.get("image_token", ""))
-        self.ai_image_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ai_image_token_edit.setPlaceholderText("sk_... (optional Pollinations key for higher limits)")
-        img_provider_form.addRow("Pollinations Key:", self.ai_image_token_edit)
-        asset_vlayout.addWidget(img_provider_group)
-
-        # OpenAI Images settings (shown when image_provider == openai_images)
-        self.ai_img_settings_group = QGroupBox("OpenAI Image Settings")
-        img_form = QFormLayout(self.ai_img_settings_group)
-        self.ai_image_key_edit = QLineEdit(ai_data.get("image_api_key", ""))
-        self.ai_image_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ai_image_key_edit.setPlaceholderText("sk-...")
-        img_form.addRow("API Key:", self.ai_image_key_edit)
-        self.ai_image_model_edit = QLineEdit(ai_data.get("image_model", "gpt-image-1"))
-        self.ai_image_model_edit.setPlaceholderText("gpt-image-1, dall-e-3, etc.")
-        img_form.addRow("Model:", self.ai_image_model_edit)
-        self.ai_image_base_url_edit = QLineEdit(ai_data.get("image_base_url", "https://api.openai.com/v1"))
-        self.ai_image_base_url_edit.setPlaceholderText("https://api.openai.com/v1")
-        img_form.addRow("Base URL:", self.ai_image_base_url_edit)
-        asset_vlayout.addWidget(self.ai_img_settings_group)
-
-        # Audio provider
-        audio_provider_group = QGroupBox("Audio Provider")
-        audio_provider_form = QFormLayout(audio_provider_group)
-        self.ai_audio_provider_combo = QComboBox()
-        self.ai_audio_provider_combo.addItems(["procedural", "elevenlabs", "off"])
-        self.ai_audio_provider_combo.setCurrentText(ai_data.get("audio_provider", "procedural"))
-        self.ai_audio_provider_combo.currentTextChanged.connect(self._on_asset_audio_provider_changed)
-        audio_provider_form.addRow("Provider:", self.ai_audio_provider_combo)
-        audio_provider_form.addRow(QLabel("procedural = free offline chiptune synth"))
-        asset_vlayout.addWidget(audio_provider_group)
-
-        # ElevenLabs settings (shown when audio_provider == elevenlabs)
-        self.ai_audio_eleven_group = QGroupBox("ElevenLabs Settings")
-        audio_form = QFormLayout(self.ai_audio_eleven_group)
-        self.ai_audio_key_edit = QLineEdit(ai_data.get("audio_api_key", ""))
-        self.ai_audio_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ai_audio_key_edit.setPlaceholderText("ElevenLabs API key")
-        audio_form.addRow("API Key:", self.ai_audio_key_edit)
-        self.ai_audio_model_edit = QLineEdit(ai_data.get("audio_model", ""))
-        self.ai_audio_model_edit.setPlaceholderText("optional model id")
-        audio_form.addRow("Model:", self.ai_audio_model_edit)
-        asset_vlayout.addWidget(self.ai_audio_eleven_group)
-
-        ai_layout.addWidget(asset_group)
-
-        # Common AI settings
-        common_group = QGroupBox("Generation Settings")
-        common_form = QFormLayout(common_group)
-
-        self.ai_temperature_spin = QSpinBox()
-        self.ai_temperature_spin.setRange(0, 20)
-        self.ai_temperature_spin.setValue(int(ai_data.get("temperature", 0.7) * 10))
-        self.ai_temperature_spin.setSuffix(" (x0.1)")
-        common_form.addRow("Temperature:", self.ai_temperature_spin)
-
-        self.ai_max_tokens_spin = QSpinBox()
-        self.ai_max_tokens_spin.setRange(256, 32768)
-        self.ai_max_tokens_spin.setValue(int(ai_data.get("max_tokens", 4096)))
-        self.ai_max_tokens_spin.setSingleStep(256)
-        common_form.addRow("Max Tokens:", self.ai_max_tokens_spin)
-
-        ai_layout.addWidget(common_group)
-        ai_layout.addStretch()
-
-        self.tabs.addTab(self._make_scrollable(ai_tab), "AI")
-        self._on_ai_provider_changed(self.ai_provider_combo.currentText())
-        self._on_asset_image_provider_changed(self.ai_image_provider_combo.currentText())
-        self._on_asset_audio_provider_changed(self.ai_audio_provider_combo.currentText())
 
         # Android Tab
         android_tab = QWidget()
@@ -1101,36 +885,6 @@ class ProjectSettingsDialog(QDialog):
             self.config_data["lighting"] = {}
         self.config_data["lighting"]["shadow_extend"] = self.shadow_extend_spin.value()
 
-        # Save AI settings
-        if "ai" not in self.config_data:
-            self.config_data["ai"] = {}
-        self.config_data["ai"]["provider"] = self.ai_provider_combo.currentText()
-        self.config_data["ai"]["api_key"] = self.ai_api_key_edit.text().strip()
-        self.config_data["ai"]["model"] = self.ai_model_edit.text().strip() or "gpt-4o-mini"
-        self.config_data["ai"]["base_url"] = self.ai_base_url_edit.text().strip() or "https://api.openai.com/v1"
-        self.config_data["ai"]["local_model"] = self.ai_local_model_edit.text().strip() or "llama3"
-        self.config_data["ai"]["local_url"] = self.ai_local_url_edit.text().strip() or "http://localhost:11434/v1"
-        self.config_data["ai"]["openrouter_api_key"] = self.ai_openrouter_key_edit.text().strip()
-        self.config_data["ai"]["openrouter_model"] = self.ai_openrouter_model_edit.text().strip() or "deepseek/deepseek-chat:free"
-        self.config_data["ai"]["openrouter_url"] = self.ai_openrouter_url_edit.text().strip() or "https://openrouter.ai/api/v1"
-        self.config_data["ai"]["google_api_key"] = self.ai_google_key_edit.text().strip()
-        self.config_data["ai"]["google_model"] = self.ai_google_model_edit.text().strip() or "gemini-2.5-flash"
-        self.config_data["ai"]["anthropic_api_key"] = self.ai_anthropic_key_edit.text().strip()
-        self.config_data["ai"]["anthropic_model"] = self.ai_anthropic_model_edit.text().strip() or "claude-3-5-sonnet-latest"
-        self.config_data["ai"]["nvidia_api_key"] = self.ai_nvidia_key_edit.text().strip()
-        self.config_data["ai"]["nvidia_model"] = self.ai_nvidia_model_edit.text().strip() or "google/gemma-4-31b-it"
-        self.config_data["ai"]["nvidia_url"] = self.ai_nvidia_url_edit.text().strip() or "https://integrate.api.nvidia.com/v1"
-        self.config_data["ai"]["image_provider"] = self.ai_image_provider_combo.currentText()
-        self.config_data["ai"]["image_token"] = self.ai_image_token_edit.text().strip()
-        self.config_data["ai"]["image_api_key"] = self.ai_image_key_edit.text().strip()
-        self.config_data["ai"]["image_model"] = self.ai_image_model_edit.text().strip() or "gpt-image-1"
-        self.config_data["ai"]["image_base_url"] = self.ai_image_base_url_edit.text().strip() or "https://api.openai.com/v1"
-        self.config_data["ai"]["audio_provider"] = self.ai_audio_provider_combo.currentText()
-        self.config_data["ai"]["audio_api_key"] = self.ai_audio_key_edit.text().strip()
-        self.config_data["ai"]["audio_model"] = self.ai_audio_model_edit.text().strip()
-        self.config_data["ai"]["temperature"] = self.ai_temperature_spin.value() / 10.0
-        self.config_data["ai"]["max_tokens"] = self.ai_max_tokens_spin.value()
-
         # Save Android settings
         self.config_data["android"] = {
             "sdk_path": self.android_sdk_edit.text().strip(),
@@ -1155,299 +909,6 @@ class ProjectSettingsDialog(QDialog):
             self.accept()
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to save project settings: {e}")
-
-    # ── AI helpers ────────────────────────────────────────────────────
-
-    def _on_ai_provider_changed(self, provider: str):
-        """Show/hide provider-specific settings groups."""
-        self.ai_openai_group.setVisible(provider == "openai")
-        self.ai_local_group.setVisible(provider == "local")
-        self.ai_openrouter_group.setVisible(provider == "openrouter")
-        self.ai_google_group.setVisible(provider == "google")
-        self.ai_anthropic_group.setVisible(provider == "anthropic")
-        self.ai_nvidia_group.setVisible(provider == "nvidia")
-
-    def _on_asset_image_provider_changed(self, provider: str):
-        """Show/hide OpenAI image settings based on asset image provider."""
-        self.ai_img_settings_group.setVisible(provider == "openai_images")
-
-    def _on_asset_audio_provider_changed(self, provider: str):
-        """Show/hide ElevenLabs settings based on asset audio provider."""
-        self.ai_audio_eleven_group.setVisible(provider == "elevenlabs")
-
-    def _on_fetch_openrouter_models(self):
-        """Fetch free models from OpenRouter and show a selection dialog."""
-        import threading
-
-        self._fetch_models_btn.setEnabled(False)
-        self._fetch_models_btn.setText("Fetching...")
-
-        def _fetch():
-            try:
-                import urllib.request
-                url = "https://openrouter.ai/api/v1/models"
-                req = urllib.request.Request(url, method="GET")
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                models = data.get("data", [])
-                # Filter free models
-                free = []
-                for m in models:
-                    pricing = m.get("pricing", {})
-                    pp = float(pricing.get("prompt", "1"))
-                    cp = float(pricing.get("completion", "1"))
-                    if pp == 0 and cp == 0:
-                        free.append(m)
-                # Sort by name
-                free.sort(key=lambda m: m.get("name", m["id"]))
-                self._fetched_models = free
-            except Exception as e:
-                self._fetched_models = None
-                self._fetch_error = str(e)
-
-        def _on_done():
-            self._fetch_models_btn.setEnabled(True)
-            self._fetch_models_btn.setText("Browse Free Models...")
-            if hasattr(self, '_fetch_error') and self._fetched_models is None:
-                QMessageBox.warning(self, "Error", f"Failed to fetch models:\n{self._fetch_error}")
-                return
-            if not self._fetched_models:
-                QMessageBox.information(self, "Models", "No free models found.")
-                return
-            # Show selection dialog
-            from PyQt6.QtWidgets import QInputDialog
-            items = []
-            for m in self._fetched_models:
-                ctx = m.get("context_length", 0)
-                name = m.get("name", m["id"])
-                items.append(f"{m['id']}  —  {name}  (ctx: {ctx:,})")
-            selected, ok = QInputDialog.getItem(
-                self, "Select Model", "Free OpenRouter Models:", items, 0, False)
-            if ok and selected:
-                model_id = selected.split("  —  ")[0].strip()
-                self.ai_openrouter_model_edit.setText(model_id)
-
-        t = threading.Thread(target=_fetch, daemon=True)
-        t.start()
-
-        # Poll for completion
-        from PyQt6.QtCore import QTimer
-        timer = QTimer(self)
-
-        def _check():
-            if not t.is_alive():
-                timer.stop()
-                _on_done()
-
-        timer.timeout.connect(_check)
-        timer.start(100)
-
-    def _on_fetch_google_models(self):
-        """Fetch available models from Google API and show a selection dialog."""
-        import threading
-
-        api_key = self.ai_google_key_edit.text().strip()
-        if not api_key:
-            QMessageBox.warning(self, "API Key Required", "Please enter a Google API Key first to fetch models.")
-            return
-
-        self._fetch_google_btn.setEnabled(False)
-        self._fetch_google_btn.setText("Fetching...")
-
-        def _fetch():
-            try:
-                import urllib.request
-                url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
-                req = urllib.request.Request(url, method="GET")
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                models = data.get("models", [])
-                
-                # Filter models that support generateContent
-                available = []
-                for m in models:
-                    if "generateContent" in m.get("supportedGenerationMethods", []):
-                        available.append(m)
-                
-                self._fetched_google_models = available
-            except Exception as e:
-                self._fetched_google_models = None
-                self._fetch_google_error = str(e)
-
-        def _on_done():
-            self._fetch_google_btn.setEnabled(True)
-            self._fetch_google_btn.setText("Browse Models...")
-            if hasattr(self, '_fetch_google_error') and self._fetched_google_models is None:
-                QMessageBox.warning(self, "Error", f"Failed to fetch models:\n{self._fetch_google_error}")
-                return
-            if not self._fetched_google_models:
-                QMessageBox.information(self, "Models", "No models found supporting generateContent.")
-                return
-            # Show selection dialog
-            from PyQt6.QtWidgets import QInputDialog
-            items = []
-            for m in self._fetched_google_models:
-                name = m.get("name", "")
-                display = m.get("displayName", name)
-                if name.startswith("models/"):
-                    name = name[7:]
-                items.append(f"{name}  —  {display}")
-            selected, ok = QInputDialog.getItem(
-                self, "Select Model", "Available Google Models:", items, 0, False)
-            if ok and selected:
-                model_id = selected.split("  —  ")[0].strip()
-                self.ai_google_model_edit.setText(model_id)
-
-        t = threading.Thread(target=_fetch, daemon=True)
-        t.start()
-
-        # Poll for completion
-        from PyQt6.QtCore import QTimer
-        timer = QTimer(self)
-
-        def _check():
-            if not t.is_alive():
-                timer.stop()
-                _on_done()
-
-        timer.timeout.connect(_check)
-        timer.start(100)
-
-    def _on_fetch_openai_models(self):
-        """Fetch available models from OpenAI API and show a selection dialog."""
-        import threading
-
-        api_key = self.ai_api_key_edit.text().strip()
-        base_url = self.ai_base_url_edit.text().strip() or "https://api.openai.com/v1"
-        url = f"{base_url.rstrip('/')}/models"
-
-        if not api_key:
-            QMessageBox.warning(self, "API Key Required", "Please enter an OpenAI API Key first to fetch models.")
-            return
-
-        self._fetch_openai_btn.setEnabled(False)
-        self._fetch_openai_btn.setText("Fetching...")
-
-        def _fetch():
-            try:
-                import urllib.request
-                req = urllib.request.Request(url, method="GET")
-                req.add_header("Authorization", f"Bearer {api_key}")
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                
-                models = data.get("data", [])
-                
-                # Sort by id
-                models.sort(key=lambda m: m.get("id", ""))
-                
-                self._fetched_openai_models = models
-            except Exception as e:
-                self._fetched_openai_models = None
-                self._fetch_openai_error = str(e)
-
-        def _on_done():
-            self._fetch_openai_btn.setEnabled(True)
-            self._fetch_openai_btn.setText("Browse Models...")
-            if hasattr(self, '_fetch_openai_error') and self._fetched_openai_models is None:
-                QMessageBox.warning(self, "Error", f"Failed to fetch models:\n{self._fetch_openai_error}")
-                return
-            if not self._fetched_openai_models:
-                QMessageBox.information(self, "Models", "No models found.")
-                return
-            # Show selection dialog
-            from PyQt6.QtWidgets import QInputDialog
-            items = []
-            for m in self._fetched_openai_models:
-                name = m.get("id", "")
-                items.append(name)
-            selected, ok = QInputDialog.getItem(
-                self, "Select Model", "Available OpenAI Models:", items, 0, False)
-            if ok and selected:
-                self.ai_model_edit.setText(selected.strip())
-
-        t = threading.Thread(target=_fetch, daemon=True)
-        t.start()
-
-        from PyQt6.QtCore import QTimer
-        timer = QTimer(self)
-
-        def _check():
-            if not t.is_alive():
-                timer.stop()
-                _on_done()
-
-        timer.timeout.connect(_check)
-        timer.start(100)
-
-    def _on_fetch_anthropic_models(self):
-        """Fetch available models from Anthropic API and show a selection dialog."""
-        import threading
-
-        api_key = self.ai_anthropic_key_edit.text().strip()
-        url = "https://api.anthropic.com/v1/models"
-
-        if not api_key:
-            QMessageBox.warning(self, "API Key Required", "Please enter an Anthropic API Key first to fetch models.")
-            return
-
-        self._fetch_anthropic_btn.setEnabled(False)
-        self._fetch_anthropic_btn.setText("Fetching...")
-
-        def _fetch():
-            try:
-                import urllib.request
-                req = urllib.request.Request(url, method="GET")
-                req.add_header("x-api-key", api_key)
-                req.add_header("anthropic-version", "2023-06-01")
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                
-                models = data.get("data", [])
-                
-                # Sort by id/name
-                models.sort(key=lambda m: m.get("display_name", m.get("id", "")))
-                
-                self._fetched_anthropic_models = models
-            except Exception as e:
-                self._fetched_anthropic_models = None
-                self._fetch_anthropic_error = str(e)
-
-        def _on_done():
-            self._fetch_anthropic_btn.setEnabled(True)
-            self._fetch_anthropic_btn.setText("Browse Models...")
-            if hasattr(self, '_fetch_anthropic_error') and self._fetched_anthropic_models is None:
-                QMessageBox.warning(self, "Error", f"Failed to fetch models:\n{self._fetch_anthropic_error}")
-                return
-            if not self._fetched_anthropic_models:
-                QMessageBox.information(self, "Models", "No models found.")
-                return
-            # Show selection dialog
-            from PyQt6.QtWidgets import QInputDialog
-            items = []
-            for m in self._fetched_anthropic_models:
-                id_ = m.get("id", "")
-                name = m.get("display_name", id_)
-                items.append(f"{id_}  —  {name}")
-            selected, ok = QInputDialog.getItem(
-                self, "Select Model", "Available Anthropic Models:", items, 0, False)
-            if ok and selected:
-                model_id = selected.split("  —  ")[0].strip()
-                self.ai_anthropic_model_edit.setText(model_id)
-
-        t = threading.Thread(target=_fetch, daemon=True)
-        t.start()
-
-        from PyQt6.QtCore import QTimer
-        timer = QTimer(self)
-
-        def _check():
-            if not t.is_alive():
-                timer.stop()
-                _on_done()
-
-        timer.timeout.connect(_check)
-        timer.start(100)
 
     # ── Input Actions helpers ─────────────────────────────────────────
 
@@ -1531,10 +992,12 @@ class ProjectSettingsDialog(QDialog):
             QMessageBox.warning(self, "No Action Selected", "Select an action row first.")
             return
         _build_key_names()
+        _build_gamepad_binding_names()
         sorted_names = sorted(_PYGAME_KEY_NAMES.values(), key=str.lower)
+        sorted_names += sorted(_GAMEPAD_BINDING_NAMES.values(), key=str.lower)
         chosen, ok = QInputDialog.getItem(
             self, "Add Key",
-            "Select a key to bind:",
+            "Select a key or gamepad input to bind:",
             sorted_names, 0, True
         )
         if not ok or not chosen.strip():

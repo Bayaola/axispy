@@ -116,7 +116,7 @@ class PollinationsImageProvider(ImageProvider):
                         "Pollinations free tier rate limit reached "
                         "(~1 image per 45s per IP). Wait a minute and retry, "
                         "or add a free Pollinations API key (enter.pollinations.ai) "
-                        "in Project Settings > AI > Asset Generation, "
+                        "in Engine Settings > AI > AI Asset Generation, "
                         "or switch the image provider to openai_images."
                     ) from e
                 if e.code in (429, 500, 502, 503, 504) and attempt < 2:

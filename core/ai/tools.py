@@ -703,7 +703,7 @@ class ToolExecutor:
     def _require_asset_generator(self) -> Optional[Dict[str, Any]]:
         if self._asset_generator is None:
             return {"error": "Asset generation is not available. "
-                             "Open Project Settings > AI > Asset Generation to configure providers."}
+                             "Open Engine Settings > AI > AI Asset Generation to configure providers."}
         return None
 
     def _tool_generate_image(self, prompt: str, filename: str = "",

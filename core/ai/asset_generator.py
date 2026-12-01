@@ -1,8 +1,8 @@
 """AssetGenerator — facade that turns media provider output into project asset files.
 
-Configured from the ``ai`` section of project.config. Used by the AI tool
-executor so the chat assistant can generate sprites, spritesheets, SFX and
-music directly into ``assets/images``, ``assets/sounds`` and ``assets/musics``.
+Configured from the ``ai`` section of engine settings (engine_config.json). Used
+by the AI tool executor so the chat assistant can generate sprites, spritesheets,
+SFX and music directly into ``assets/images``, ``assets/sounds`` and ``assets/musics``.
 """
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ class AssetGenerator:
         """Generate a single image into assets/images/."""
         if not self.image_provider or not self.image_provider.is_available():
             return {"error": "No image provider configured. "
-                             "Open Project Settings > AI > Asset Generation."}
+                             "Open Engine Settings > AI > AI Asset Generation."}
         if not prompt or not prompt.strip():
             return {"error": "prompt is required."}
         width = _clamp(int(width or 64), 16, 2048)
@@ -175,7 +175,7 @@ class AssetGenerator:
                         seed: Optional[int]) -> Dict[str, Any]:
         if not self.audio_provider or not self.audio_provider.is_available():
             return {"error": "No audio provider configured. "
-                             "Open Project Settings > AI > Asset Generation."}
+                             "Open Engine Settings > AI > AI Asset Generation."}
         if not prompt or not prompt.strip():
             return {"error": "prompt is required."}
         duration = _clamp(float(duration or 1.0), 0.1, 300.0)

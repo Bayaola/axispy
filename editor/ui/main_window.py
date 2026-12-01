@@ -17,7 +17,7 @@ from editor.ui.code_editor import ScriptEditorWidget
 from editor.ui.animation_editor import AnimationEditor
 from editor.ui.project_settings import ProjectSettingsDialog
 from editor.ui.export_dialog import ExportDialog
-from editor.ui.engine_settings import EngineSettings
+from editor.ui.engine_settings import EngineSettings, load_ai_settings
 from editor.ui.project_hub import ProjectHub
 from editor.ui.console_dock import ConsoleDock
 from editor.ui.chat_dock import ChatDock
@@ -174,6 +174,9 @@ class MainWindow(QMainWindow):
         spacer_right.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.toolbar.addWidget(spacer_right)
 
+        # Configure AI provider from shared engine settings
+        self._configure_ai_provider()
+
 
     def closeEvent(self, event):
         self.console_dock.cleanup()
@@ -182,7 +185,8 @@ class MainWindow(QMainWindow):
 
     def open_engine_settings(self):
         dialog = EngineSettings(self)
-        dialog.exec()
+        if dialog.exec():
+            self._configure_ai_provider()
         
     def show_about_dialog(self):
         dialog = QDialog(self)
@@ -907,14 +911,14 @@ class MainWindow(QMainWindow):
                     world.physics_collision_matrix = normalized_matrix
                     
                     print(f"Loaded bg_color: {bg_color}, res: {self.viewport.game_resolution}")
-
-                    # Configure AI provider
-                    self._configure_ai_provider(config)
             except Exception as e:
                 print(f"Failed to load project settings: {e}")
 
-    def _configure_ai_provider(self, config: dict):
-        """Create and set the AI provider from project config."""
+        # Configure AI provider from shared engine settings
+        self._configure_ai_provider()
+
+    def _configure_ai_provider(self, config: dict | None = None):
+        """Create and set the AI provider from shared engine settings."""
         # First: ensure sessions are loaded (before any callbacks are set)
         if self.project_path:
             self.script_editor.project_path = self.project_path
@@ -926,7 +930,7 @@ class MainWindow(QMainWindow):
             self.chat_dock.refresh_sessions()
             self.chat_dock._reload_messages()
 
-        ai_cfg = config.get("ai", {})
+        ai_cfg = load_ai_settings()
         provider_name = ai_cfg.get("provider", "openai")
 
         if provider_name == "openrouter":

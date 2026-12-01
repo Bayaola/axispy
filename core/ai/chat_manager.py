@@ -186,7 +186,7 @@ class ChatManager:
                      context_snapshot: Optional[str] = None) -> str:
         """Send a message and get a complete response (blocking)."""
         if not self.provider:
-            return "[Error] No AI provider configured. Set your API key in Project Settings > AI."
+            return "[Error] No AI provider configured. Set your API key in Engine Settings > AI."
         if not self.provider.is_available():
             return "[Error] AI provider is not available. Check your API key and connection."
 
@@ -267,7 +267,7 @@ class ChatManager:
         """Send a message and stream the response via callbacks.
         Returns the full response when complete."""
         if not self.provider:
-            err = "[Error] No AI provider configured. Set your API key in Project Settings > AI."
+            err = "[Error] No AI provider configured. Set your API key in Engine Settings > AI."
             if self._on_error:
                 self._on_error(err)
             return err
