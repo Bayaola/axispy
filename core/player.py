@@ -127,6 +127,8 @@ class RuntimePlayer:
         self._editor_overlay_surface = None
         self._editor_cursor_revealed = False
         self._editor_relmode_suspended = False
+        self._editor_launch_mode = os.environ.get("AXISPY_LAUNCH_MODE", "scene")
+        self._editor_reload_path = os.environ.get("AXISPY_RELOAD_SCENE", "")
 
         # Physics debug (editor mode)
         self.physics_debug_mode = False
@@ -937,7 +939,7 @@ class RuntimePlayer:
         y = (self._EDITOR_BAR_HEIGHT - self._EDITOR_BUTTON_H) // 2
         x = w - 12
         rects = {}
-        for name in ("stop", "pause", "play"):
+        for name in ("stop", "pause", "play", "reload"):
             x -= self._EDITOR_BUTTON_W
             rects[name] = pygame.Rect(x, y, self._EDITOR_BUTTON_W, self._EDITOR_BUTTON_H)
             x -= self._EDITOR_BUTTON_GAP
@@ -960,7 +962,9 @@ class RuntimePlayer:
         self._editor_overlay_surface = surface
         rects, bar = self._editor_button_rects(size)
 
-        pygame.draw.rect(surface, (22, 24, 32), bar)
+        bar_surface = pygame.Surface((bar.width, bar.height), pygame.SRCALPHA)
+        bar_surface.fill((22, 24, 32, 85))
+        surface.blit(bar_surface, bar.topleft)
         pygame.draw.line(surface, (72, 76, 92), (0, bar.height - 1), (bar.width, bar.height - 1), 1)
 
         font = self._editor_font_obj()
@@ -970,6 +974,8 @@ class RuntimePlayer:
                 label, base_color = "Play", (52, 140, 76)
             elif name == "pause":
                 label, base_color = "Pause", (178, 132, 22) if self.paused else (64, 96, 168)
+            elif name == "reload":
+                label, base_color = "Reload", (96, 140, 210)
             else:
                 label, base_color = "Stop", (178, 60, 60)
             hovered = rect.collidepoint(mouse_x, mouse_y)
@@ -1053,9 +1059,38 @@ class RuntimePlayer:
                     self.running = False
                 elif name == "pause":
                     self.paused = True
+                elif name == "reload":
+                    self._request_editor_reload()
                 else:
                     self.paused = False
                 return
+
+    def _editor_reload_target(self):
+        """Resolve which .scn file the Reload button should load."""
+        candidates = []
+        if self._editor_launch_mode == "game":
+            entry = str(self.project_config.get("entry_scene", "")).strip()
+            if entry:
+                resolved = self._resolve_scene_change_path(entry)
+                if resolved:
+                    candidates.append(resolved)
+        if self._editor_reload_path:
+            candidates.append(self._editor_reload_path)
+        if self.current_scene_path:
+            candidates.append(self.current_scene_path)
+        for c in candidates:
+            if c and os.path.exists(c):
+                return os.path.abspath(c)
+        return ""
+
+    def _request_editor_reload(self):
+        target = self._editor_reload_target()
+        if not target:
+            _player_logger.warning("Editor reload failed: no scene source found")
+            return
+        if self._pending_scene_path is None:
+            self._pending_scene_path = target
+            self._scene_transition.start_out()
 
     # ------------------------------------------------------------------
     # Main loop

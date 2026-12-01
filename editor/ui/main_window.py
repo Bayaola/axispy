@@ -1559,7 +1559,8 @@ class MainWindow(QMainWindow):
             self.viewport.gizmo.set_targets([])
         self.viewport.mark_dirty()
 
-    def _launch_runtime(self, scene_data: str, scene_name: str, from_ai: bool = False):
+    def _launch_runtime(self, scene_data: str, scene_name: str, from_ai: bool = False,
+                        launch_mode: str = "scene", reload_scene_path: str = ""):
         base_path = self.project_path if self.project_path else os.getcwd()
         engine_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         temp_scene_path = os.path.join(base_path, "temp_scene.scn")
@@ -1572,7 +1573,9 @@ class MainWindow(QMainWindow):
             python_path_entries=[engine_root],
             env_overrides={
                 "AXISPY_PROJECT_PATH": base_path,
-                "AXISPY_EDITOR_MODE": "1"  # Flag to indicate running in editor
+                "AXISPY_EDITOR_MODE": "1",  # Flag to indicate running in editor
+                "AXISPY_LAUNCH_MODE": launch_mode,
+                "AXISPY_RELOAD_SCENE": reload_scene_path or temp_scene_path,
             }
         )
         try:
@@ -1600,7 +1603,9 @@ class MainWindow(QMainWindow):
     def run_current_scene(self, from_ai: bool = False):
         self.scene.editor_view_state = self.viewport.get_scene_view_state()
         scene_data = SceneSerializer.to_json(self.scene)
-        self._launch_runtime(scene_data, self.scene.name, from_ai=from_ai)
+        reload_path = getattr(self.scene, "_file_path", None) or self.current_scene_path or ""
+        self._launch_runtime(scene_data, self.scene.name, from_ai=from_ai,
+                             launch_mode="scene", reload_scene_path=reload_path)
 
     def run_game(self):
         if not self.project_path:
@@ -1619,7 +1624,8 @@ class MainWindow(QMainWindow):
             with open(entry_scene_path, "r", encoding="utf-8") as f:
                 scene_data = f.read()
             scene_name = os.path.basename(entry_scene_path)
-            self._launch_runtime(scene_data, scene_name)
+            self._launch_runtime(scene_data, scene_name, launch_mode="game",
+                                 reload_scene_path=entry_scene_path)
         except Exception as error:
             QMessageBox.critical(self, "Run Game", f"Failed to read entry scene:\n{error}")
 
@@ -1727,7 +1733,8 @@ class MainWindow(QMainWindow):
                 except Exception as e:
                     result_box["result"] = {"error": f"Failed to read entry scene: {e}"}
                     return
-                self._launch_runtime(scene_data, os.path.basename(entry_scene_path), from_ai=True)
+                self._launch_runtime(scene_data, os.path.basename(entry_scene_path), from_ai=True,
+                                     launch_mode="game", reload_scene_path=entry_scene_path)
                 result_box["result"] = {
                     "success": True,
                     "message": f"Game launched with entry scene '{entry_scene_value}'.",
