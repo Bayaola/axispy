@@ -11,7 +11,7 @@ from PyQt6.QtCore import Qt, pyqtSignal, QSize, QUrl, QRectF, QRect
 from PyQt6.QtGui import (QPixmap, QIcon, QPainter, QColor, QFont, QFontMetrics,
                          QDesktopServices, QShortcut, QKeySequence, QPen)
 from editor.ui.engine_settings import load_saved_theme_mode, get_user_config_dir
-from editor.ui.dimension_dialog import template_source_dir
+from editor.ui.dimension_dialog import choose_dimension, template_source_dir
 from editor.ui.new_project_dialog import NewProjectDialog
 
 CARD_WIDTH = 208
@@ -22,6 +22,11 @@ ROLE_PATH = Qt.ItemDataRole.UserRole
 ROLE_NAME = Qt.ItemDataRole.UserRole + 1
 ROLE_DIMENSION = Qt.ItemDataRole.UserRole + 2
 ROLE_VERSION = Qt.ItemDataRole.UserRole + 3
+
+STANDARD_PROJECT_SUBDIRS = (
+    "assets/images", "assets/sounds", "assets/musics",
+    "assets/fonts", "scenes", "scripts", "prefabs", "animations",
+)
 
 
 class ProjectCardDelegate(QStyledItemDelegate):
@@ -636,8 +641,7 @@ class ProjectHub(QWidget):
             dir_was_empty = not os.listdir(project_path)
 
             # Create standard project directories
-            for sub in ("assets/images", "assets/sounds", "assets/musics",
-                        "assets/fonts", "scenes", "scripts", "prefabs", "animations"):
+            for sub in STANDARD_PROJECT_SUBDIRS:
                 os.makedirs(os.path.join(project_path, *sub.split("/")), exist_ok=True)
 
             # Optionally seed from a template project (only into a fresh/empty folder)
@@ -689,7 +693,43 @@ class ProjectHub(QWidget):
         if dir_path:
             self.open_project(dir_path)
 
+    def _ensure_project_ready(self, path):
+        """Create any missing project folders and, for plain folders that were
+        never initialized as an AxisPy project, ask for a dimension and write a
+        default project.config. Returns True if the project can be opened."""
+        for sub in STANDARD_PROJECT_SUBDIRS:
+            os.makedirs(os.path.join(path, *sub.split("/")), exist_ok=True)
+
+        config_path = os.path.join(path, "project.config")
+        if os.path.exists(config_path):
+            return True
+
+        dimension = choose_dimension(self, "Open Folder as Project", default="2d")
+        if not dimension:
+            return False
+
+        config = {
+            "game_name": os.path.basename(path),
+            "mode": dimension,
+            "resolution": {"width": 800, "height": 600},
+            "display": {
+                "window": {"width": 800, "height": 600, "resizable": True, "fullscreen": False},
+                "virtual_resolution": {"width": 800, "height": 600},
+                "stretch": {"mode": "fit", "aspect": "keep", "scale": "fractional"}
+            },
+            "version": "1.0.0",
+        }
+        try:
+            with open(config_path, "w") as f:
+                json.dump(config, f, indent=4)
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to initialize project: {e}")
+            return False
+        return True
+
     def open_project(self, path):
+        if not self._ensure_project_ready(path):
+            return
         self.add_recent_project(path)
         self.project_selected.emit(path)
         self.close()

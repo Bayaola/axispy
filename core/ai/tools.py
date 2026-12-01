@@ -424,6 +424,23 @@ ENGINE_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_asset_info",
+            "description": "Inspect an asset file and return its metadata: image dimensions, audio duration/format, 3D model bounds and triangle counts, animation clip details, or file size for other types. Use this before referencing an asset when its properties matter.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "asset_path": {
+                        "type": "string",
+                        "description": "Path to the asset, relative to project root (e.g. 'assets/images/player.png', 'assets/sounds/jump.wav', 'models/enemy.glb').",
+                    },
+                },
+                "required": ["asset_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_current_scene",
             "description": "Launch the currently open scene in the game runtime player. Use to test/play the scene the user is editing.",
             "parameters": {
@@ -1029,8 +1046,9 @@ class ToolExecutor:
 
     def _require_asset_generator(self) -> Optional[Dict[str, Any]]:
         if self._asset_generator is None:
-            return {"error": "Asset generation is not available. "
-                             "Open Engine Settings > AI > AI Asset Generation to configure providers."}
+            return {"error": "AI asset generation is not available. "
+                             "Ask the user to enable it in Engine Settings > AI > "
+                             "AI Asset Generation."}
         return None
 
     def _tool_generate_image(self, prompt: str, filename: str = "",
@@ -1863,6 +1881,21 @@ class ToolExecutor:
                 entry["truncated"] = f"showing first {cap}"
             result[cat] = entry
         return {"categories": result}
+
+    def _tool_get_asset_info(self, asset_path: str) -> Dict[str, Any]:
+        """Return metadata for an asset file (image size, audio duration, model bounds, etc.)."""
+        if not self._project_path:
+            return {"error": "No project loaded."}
+        full_path = self._safe_project_path(asset_path)
+        if not full_path or not os.path.isfile(full_path):
+            return {"error": f"Asset not found: {asset_path}"}
+        try:
+            from core.ai.asset_inspector import inspect_asset
+            info = inspect_asset(full_path)
+        except Exception as e:
+            return {"error": f"Failed to inspect asset: {e}"}
+        info["path"] = asset_path.replace("\\", "/")
+        return info
 
     # ------------------------------------------------------------------
     # Runtime tools (run/verify loop)

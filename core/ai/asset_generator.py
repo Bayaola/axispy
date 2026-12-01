@@ -40,9 +40,11 @@ class AssetGenerator:
     """Generates image/audio files inside a project using configured providers."""
 
     def __init__(self, image_provider: Optional[ImageProvider] = None,
-                 audio_provider: Optional[AudioProvider] = None):
+                 audio_provider: Optional[AudioProvider] = None,
+                 enabled: bool = True):
         self.image_provider = image_provider
         self.audio_provider = audio_provider
+        self.enabled = bool(enabled)
         self.project_path = ""
         # Optional hook invoked with the absolute path before each file write
         # (used by AIActionTracker for revert support).
@@ -59,6 +61,7 @@ class AssetGenerator:
         gen = cls(
             image_provider=_build_image_provider(cfg),
             audio_provider=_build_audio_provider(cfg),
+            enabled=bool(cfg.get("asset_generation_enabled", False)),
         )
         gen.project_path = project_path or ""
         return gen
@@ -70,10 +73,17 @@ class AssetGenerator:
     # Public API
     # ------------------------------------------------------------------
 
+    _DISABLED_ERROR = (
+        "AI asset generation is disabled. The user can enable it in "
+        "Engine Settings > AI > AI Asset Generation."
+    )
+
     def generate_image(self, prompt: str, width: int = 64, height: int = 64,
                        negative_prompt: str = "", filename: str = "",
                        seed: Optional[int] = None) -> Dict[str, Any]:
         """Generate a single image into assets/images/."""
+        if not self.enabled:
+            return {"error": self._DISABLED_ERROR}
         if not self.image_provider or not self.image_provider.is_available():
             return {"error": "No image provider configured. "
                              "Open Engine Settings > AI > AI Asset Generation."}
@@ -120,6 +130,8 @@ class AssetGenerator:
                               filename: str = "", negative_prompt: str = "",
                               seed: Optional[int] = None) -> Dict[str, Any]:
         """Generate a spritesheet grid image into assets/images/."""
+        if not self.enabled:
+            return {"error": self._DISABLED_ERROR}
         columns = _clamp(int(columns or 4), 1, 16)
         rows = _clamp(int(rows or 1), 1, 16)
         frame_width = _clamp(int(frame_width or 32), 8, 512)
@@ -173,6 +185,8 @@ class AssetGenerator:
     def _generate_audio(self, prompt: str, duration: float, kind: str,
                         base_dir: str, name: str,
                         seed: Optional[int]) -> Dict[str, Any]:
+        if not self.enabled:
+            return {"error": self._DISABLED_ERROR}
         if not self.audio_provider or not self.audio_provider.is_available():
             return {"error": "No audio provider configured. "
                              "Open Engine Settings > AI > AI Asset Generation."}

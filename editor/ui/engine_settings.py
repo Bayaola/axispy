@@ -8,7 +8,7 @@ import urllib.request
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QComboBox, QLabel, QApplication, QPushButton,
     QHBoxLayout, QTabWidget, QWidget, QFormLayout, QGroupBox, QLineEdit,
-    QSpinBox, QScrollArea, QMessageBox, QInputDialog,
+    QSpinBox, QScrollArea, QMessageBox, QInputDialog, QCheckBox,
 )
 from PyQt6.QtGui import QPalette, QColor
 from PyQt6.QtCore import Qt, QTimer
@@ -32,6 +32,7 @@ DEFAULT_AI_CONFIG = {
     "nvidia_api_key": "",
     "nvidia_model": "google/gemma-4-31b-it",
     "nvidia_url": "https://integrate.api.nvidia.com/v1",
+    "asset_generation_enabled": False,
     "image_provider": "pollinations",
     "image_token": "",
     "image_api_key": "",
@@ -327,6 +328,19 @@ class EngineSettings(QDialog):
         asset_group = QGroupBox("AI Asset Generation")
         asset_vlayout = QVBoxLayout(asset_group)
 
+        self.ai_asset_gen_enabled = QCheckBox(
+            "Enable AI asset generation (images, spritesheets, SFX, music)"
+        )
+        self.ai_asset_gen_enabled.setChecked(
+            bool(ai_data.get("asset_generation_enabled", False))
+        )
+        self.ai_asset_gen_enabled.toggled.connect(self._on_asset_generation_toggled)
+        asset_vlayout.addWidget(self.ai_asset_gen_enabled)
+
+        self._asset_options = QWidget()
+        asset_options_layout = QVBoxLayout(self._asset_options)
+        asset_options_layout.setContentsMargins(0, 0, 0, 0)
+
         # Image provider
         img_provider_group = QGroupBox("Image Provider")
         img_provider_form = QFormLayout(img_provider_group)
@@ -340,7 +354,7 @@ class EngineSettings(QDialog):
         self.ai_image_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.ai_image_token_edit.setPlaceholderText("sk_... (optional Pollinations key for higher limits)")
         img_provider_form.addRow("Pollinations Key:", self.ai_image_token_edit)
-        asset_vlayout.addWidget(img_provider_group)
+        asset_options_layout.addWidget(img_provider_group)
 
         # OpenAI Images settings (shown when image_provider == openai_images)
         self.ai_img_settings_group = QGroupBox("OpenAI Image Settings")
@@ -355,7 +369,7 @@ class EngineSettings(QDialog):
         self.ai_image_base_url_edit = QLineEdit(ai_data.get("image_base_url", "https://api.openai.com/v1"))
         self.ai_image_base_url_edit.setPlaceholderText("https://api.openai.com/v1")
         img_form.addRow("Base URL:", self.ai_image_base_url_edit)
-        asset_vlayout.addWidget(self.ai_img_settings_group)
+        asset_options_layout.addWidget(self.ai_img_settings_group)
 
         # Audio provider
         audio_provider_group = QGroupBox("Audio Provider")
@@ -366,7 +380,7 @@ class EngineSettings(QDialog):
         self.ai_audio_provider_combo.currentTextChanged.connect(self._on_asset_audio_provider_changed)
         audio_provider_form.addRow("Provider:", self.ai_audio_provider_combo)
         audio_provider_form.addRow(QLabel("procedural = free offline chiptune synth"))
-        asset_vlayout.addWidget(audio_provider_group)
+        asset_options_layout.addWidget(audio_provider_group)
 
         # ElevenLabs settings (shown when audio_provider == elevenlabs)
         self.ai_audio_eleven_group = QGroupBox("ElevenLabs Settings")
@@ -378,7 +392,9 @@ class EngineSettings(QDialog):
         self.ai_audio_model_edit = QLineEdit(ai_data.get("audio_model", ""))
         self.ai_audio_model_edit.setPlaceholderText("optional model id")
         audio_form.addRow("Model:", self.ai_audio_model_edit)
-        asset_vlayout.addWidget(self.ai_audio_eleven_group)
+        asset_options_layout.addWidget(self.ai_audio_eleven_group)
+
+        asset_vlayout.addWidget(self._asset_options)
 
         ai_layout.addWidget(asset_group)
 
@@ -405,6 +421,7 @@ class EngineSettings(QDialog):
         self._on_ai_provider_changed(self.ai_provider_combo.currentText())
         self._on_asset_image_provider_changed(self.ai_image_provider_combo.currentText())
         self._on_asset_audio_provider_changed(self.ai_audio_provider_combo.currentText())
+        self._on_asset_generation_toggled(self.ai_asset_gen_enabled.isChecked())
 
         actions = QHBoxLayout()
         actions.addStretch(1)
@@ -441,6 +458,7 @@ class EngineSettings(QDialog):
             "nvidia_api_key": self.ai_nvidia_key_edit.text().strip(),
             "nvidia_model": self.ai_nvidia_model_edit.text().strip() or "google/gemma-4-31b-it",
             "nvidia_url": self.ai_nvidia_url_edit.text().strip() or "https://integrate.api.nvidia.com/v1",
+            "asset_generation_enabled": self.ai_asset_gen_enabled.isChecked(),
             "image_provider": self.ai_image_provider_combo.currentText(),
             "image_token": self.ai_image_token_edit.text().strip(),
             "image_api_key": self.ai_image_key_edit.text().strip(),
@@ -482,6 +500,10 @@ class EngineSettings(QDialog):
     def _on_asset_audio_provider_changed(self, provider: str):
         """Show/hide ElevenLabs settings based on asset audio provider."""
         self.ai_audio_eleven_group.setVisible(provider == "elevenlabs")
+
+    def _on_asset_generation_toggled(self, enabled: bool):
+        """Enable/disable the asset-generation provider options."""
+        self._asset_options.setEnabled(enabled)
 
     def _fetch_models_async(self, button: QPushButton, original_text: str,
                             fetch_fn, empty_message: str, dialog_label: str,
