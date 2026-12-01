@@ -12,6 +12,7 @@ import codecs
 import json
 import os
 import re
+import shlex
 import subprocess
 import threading
 import time
@@ -121,6 +122,32 @@ class WslAndroidEnvironment:
     def _check_cancelled(self, cancelled):
         if cancelled is not None and cancelled.is_set():
             raise WslCancelled("Export cancelled by user")
+
+    def _default_user_shell(self, distro: str) -> tuple[str, str]:
+        """Return ``(username, home)`` of the WSL distro's default user.
+
+        Builds and venvs run unprivileged as this user so artifacts under
+        ``/mnt/<drive>`` aren't root-owned. Cached per distro.
+        """
+        cache = getattr(self, "_default_user_cache", None)
+        if cache is None:
+            cache = self._default_user_cache = {}
+        if distro in cache:
+            return cache[distro]
+        user, home = "root", "/root"
+        rc, out = self._run_simple(
+            self._wsl_argv(
+                distro, "--", "bash", "-lc",
+                'echo "$(id -un)"; echo "$HOME"',
+            ),
+            timeout=30,
+        )
+        if rc == 0:
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            if len(lines) >= 2:
+                user, home = lines[0], lines[1]
+        cache[distro] = (user, home)
+        return user, home
 
     @staticmethod
     def _wsl_argv(distro: str | None, *args: str) -> list[str]:
@@ -323,9 +350,12 @@ class WslAndroidEnvironment:
 
     def ensure_ready(self, cancelled, distro: str, output_dir: str):
         """Idempotent one-time provisioning of build tools inside WSL."""
-        # Probe as root: provisioning also runs as root, so $HOME must match.
+        user, _home = self._default_user_shell(distro)
+        is_root_user = user == "root"
+        # Probe as the default (unprivileged) user so $HOME matches the
+        # venv/marker location used by builds.
         probe = self._wsl_argv(
-            distro, "-u", "root", "--", "bash", "-lc",
+            distro, "--", "bash", "-lc",
             'test -x "$HOME/.buildozer_venv/bin/buildozer" && test -f "$HOME/.axispy_wsl_ready"',
         )
         rc, _ = self._run_simple(probe, timeout=30)
@@ -335,17 +365,34 @@ class WslAndroidEnvironment:
 
         self._progress("Provisioning WSL Android build environment (one-time setup)...")
         packages = " ".join(WSL_APT_PACKAGES)
-        setup_script = (
+        # apt requires root, but the venv must be created by the default user
+        # so build artifacts aren't root-owned. When the default user *is*
+        # root we keep the previous all-root flow.
+        user_setup = (
             "set -e\n"
-            "export DEBIAN_FRONTEND=noninteractive\n"
-            "apt-get update\n"
-            f"apt-get install -y {packages}\n"
             f"if [ ! -x \"{WSL_VENV_DIR}/bin/python\" ]; then python3 -m venv {WSL_VENV_DIR}; fi\n"
             f"\"{WSL_VENV_DIR}/bin/pip\" install --upgrade pip buildozer cython\n"
             f"touch {WSL_READY_MARKER}\n"
         )
+        if is_root_user:
+            setup_script = (
+                "set -e\n"
+                "export DEBIAN_FRONTEND=noninteractive\n"
+                "apt-get update\n"
+                f"apt-get install -y {packages}\n"
+                + user_setup
+            )
+            argv = self._wsl_argv(distro, "-u", "root", "--", "bash", "-lc", setup_script)
+        else:
+            setup_script = (
+                "set -e\n"
+                "export DEBIAN_FRONTEND=noninteractive\n"
+                "apt-get update\n"
+                f"apt-get install -y {packages}\n"
+                f"runuser -u {user} -- bash -lc {shlex.quote(user_setup)}\n"
+            )
+            argv = self._wsl_argv(distro, "-u", "root", "--", "bash", "-lc", setup_script)
         log_path = os.path.join(output_dir, "wsl_provision.log")
-        argv = self._wsl_argv(distro, "-u", "root", "--", "bash", "-lc", setup_script)
         rc, _ = self._run_streaming(argv, cancelled, log_path)
         if rc != 0:
             raise RuntimeError(
@@ -358,18 +405,18 @@ class WslAndroidEnvironment:
               distro: str, log_path: str) -> dict:
         """Run ``buildozer android <action>`` inside WSL."""
         wsl_dir = windows_path_to_wsl(windows_output_dir)
-        # The build dir lives on /mnt/<drive> (DrvFs), owned by the Windows
-        # user while we run as root — git refuses with "dubious ownership"
-        # unless every directory is marked safe. Idempotent and cheap.
+        # The build dir lives on /mnt/<drive> (DrvFs) — git may refuse with
+        # "dubious ownership" depending on which user owns the files.
+        # Idempotent and cheap.
         script = (
             "git config --global --add safe.directory '*' 2>/dev/null; "
             f"cd '{wsl_dir}' && "
             f"source \"{WSL_VENV_DIR}/bin/activate\" && "
             f"buildozer android {action}"
         )
-        # Run as root so $HOME matches the provisioning step and no sudo
-        # password is ever needed. Buildozer only warns about root.
-        argv = self._wsl_argv(distro, "-u", "root", "--", "bash", "-lc", script)
+        # Run as the default (unprivileged) user so build artifacts under
+        # /mnt/<drive> stay user-owned and match the provisioning $HOME.
+        argv = self._wsl_argv(distro, "--", "bash", "-lc", script)
         self._progress(f"Buildozer android {action} running inside WSL...")
         try:
             rc, _ = self._run_streaming(argv, cancelled, log_path, feed_license_yes=True)
@@ -380,8 +427,8 @@ class WslAndroidEnvironment:
 
     def run(self, cancelled, distro: str, bash_script: str, log_path: str,
             kill_match: str = "") -> dict:
-        """Run an arbitrary bash script as root inside WSL."""
-        argv = self._wsl_argv(distro, "-u", "root", "--", "bash", "-lc", bash_script)
+        """Run an arbitrary bash script as the default WSL user."""
+        argv = self._wsl_argv(distro, "--", "bash", "-lc", bash_script)
         self._progress("Running build inside WSL...")
         try:
             rc, _ = self._run_streaming(argv, cancelled, log_path)
@@ -403,8 +450,10 @@ class WslAndroidEnvironment:
 
     def ensure_desktop_ready(self, cancelled, distro: str, output_dir: str):
         """Idempotent provisioning of a PyInstaller-capable venv inside WSL."""
+        # No apt packages needed — run entirely as the default user so the
+        # venv and marker live in that user's $HOME.
         probe = self._wsl_argv(
-            distro, "-u", "root", "--", "bash", "-lc",
+            distro, "--", "bash", "-lc",
             f'test -x "{WSL_DESKTOP_VENV_DIR}/bin/pyinstaller" && test -f "{WSL_DESKTOP_READY_MARKER}"',
         )
         rc, _ = self._run_simple(probe, timeout=30)
@@ -422,7 +471,7 @@ class WslAndroidEnvironment:
             f"touch {WSL_DESKTOP_READY_MARKER}\n"
         )
         log_path = os.path.join(output_dir, "wsl_desktop_provision.log")
-        argv = self._wsl_argv(distro, "-u", "root", "--", "bash", "-lc", setup_script)
+        argv = self._wsl_argv(distro, "--", "bash", "-lc", setup_script)
         rc, _ = self._run_streaming(argv, cancelled, log_path)
         if rc != 0:
             raise RuntimeError(

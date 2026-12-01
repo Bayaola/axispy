@@ -977,6 +977,13 @@ class AnimationEditor(QMainWindow):
         self.controller_editor.hide()
         self.clip_editor.hide()
 
+    def save_current(self):
+        """Save whichever sub-editor is currently visible."""
+        if self.controller_editor.isVisible():
+            self.controller_editor.save_controller()
+        elif self.clip_editor.isVisible():
+            self.clip_editor.save_clip()
+
     def open_file_dialog(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open Animation File", self.project_dir, "Animation Files (*.actrl *.anim)")
         if path:

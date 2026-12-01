@@ -55,11 +55,12 @@ def test_coroutine_manager_tick_wait_time():
     import math
     assert math.isclose(cm._coroutines[0].wait_time, 0.1)
     
-    # This tick will expire the wait, advance, and hit the next Wait(0.2)
+    # This tick will expire the wait, advance, and hit the next Wait(0.2).
+    # The 0.1s overshoot carries into the next wait, leaving 0.1s remaining.
     cm.tick(0.2)
     assert cm.count == 1
-    assert cm._coroutines[0].wait_time == 0.2
-    
+    assert math.isclose(cm._coroutines[0].wait_time, 0.1)
+
     cm.tick(0.3)
     # Coroutine finished
     assert cm.count == 0

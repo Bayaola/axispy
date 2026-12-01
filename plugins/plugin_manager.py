@@ -33,7 +33,23 @@ class PluginManager:
             "network:outbound"
         }
         self._logger = get_logger("plugins")
-        
+        # plugin_name -> human-readable reason the plugin didn't load.
+        # Surfaced to the editor UI so failures aren't silent.
+        self.load_errors: dict[str, str] = {}
+        self._error_listeners = []
+
+    def add_error_listener(self, callback):
+        """Register callback(plugin_name, reason) invoked on load failure."""
+        self._error_listeners.append(callback)
+
+    def _record_load_error(self, plugin_name: str, reason: str):
+        self.load_errors[plugin_name] = reason
+        for cb in list(self._error_listeners):
+            try:
+                cb(plugin_name, reason)
+            except Exception:
+                pass
+
     def load_all_plugins(self):
         if not os.path.exists(self.plugins_dir):
             return
@@ -55,6 +71,10 @@ class PluginManager:
                 self._logger.info("Plugin disabled by manifest", plugin=plugin_name)
                 return
             if not self._is_engine_version_compatible(manifest):
+                reason = (
+                    f"incompatible with engine {self.engine_version} "
+                    f"(requires {manifest.engine_api_min}–{manifest.engine_api_max})"
+                )
                 self._logger.warning(
                     "Plugin incompatible with engine version",
                     plugin=plugin_name,
@@ -62,10 +82,13 @@ class PluginManager:
                     required_min=manifest.engine_api_min,
                     required_max=manifest.engine_api_max
                 )
+                self._record_load_error(plugin_name, reason)
                 return
             denied_permissions = [perm for perm in manifest.permissions if perm not in self._allowed_permissions]
             if denied_permissions:
+                reason = f"unsupported permissions: {', '.join(sorted(denied_permissions))}"
                 self._logger.warning("Plugin has unsupported permissions", plugin=plugin_name, denied=denied_permissions)
+                self._record_load_error(plugin_name, reason)
                 return
 
             module_name = manifest.module or plugin_name
@@ -86,6 +109,7 @@ class PluginManager:
             )
         except Exception as e:
             self._logger.error("Failed to load plugin", plugin=plugin_name, error=str(e))
+            self._record_load_error(plugin_name, str(e))
 
     def unload_plugin(self, plugin_name: str):
         module = self.loaded_plugins.get(plugin_name)
@@ -167,10 +191,12 @@ class PluginManager:
                 data = json.load(file)
         except Exception as error:
             self._logger.error("Invalid plugin manifest", plugin=plugin_name, path=manifest_path, error=str(error))
+            self._record_load_error(plugin_name, f"invalid plugin.json: {error}")
             return None
 
         if not isinstance(data, dict):
             self._logger.error("Invalid plugin manifest schema", plugin=plugin_name, path=manifest_path)
+            self._record_load_error(plugin_name, "plugin.json is not a JSON object")
             return None
 
         permissions = data.get("permissions", [])

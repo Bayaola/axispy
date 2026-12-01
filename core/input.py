@@ -61,6 +61,10 @@ class Input:
     _mouse_delta = (0.0, 0.0)
     _events = []
     _last_polled_events = []
+    _keys_down_edge: set[int] = set()
+    _keys_up_edge: set[int] = set()
+    _mouse_down_edge: set[int] = set()
+    _mouse_up_edge: set[int] = set()
 
     # --- Joystick / Gamepad ---
     _joysticks: dict[int, pygame.joystick.JoystickType] = {}   # instance_id -> Joystick
@@ -160,9 +164,14 @@ class Input:
             }
             cls._joy_buttons_down_edge.clear()
             cls._joy_buttons_up_edge.clear()
+            cls._keys_down_edge.clear()
+            cls._keys_up_edge.clear()
+            cls._mouse_down_edge.clear()
+            cls._mouse_up_edge.clear()
 
         # Process events
         for event in polled_events:
+            cls._process_input_edge_event(event)
             cls._process_joystick_event(event)
             cls._process_touch_event(event)
 
@@ -189,6 +198,10 @@ class Input:
         }
         cls._joy_buttons_down_edge.clear()
         cls._joy_buttons_up_edge.clear()
+        cls._keys_down_edge.clear()
+        cls._keys_up_edge.clear()
+        cls._mouse_down_edge.clear()
+        cls._mouse_up_edge.clear()
         cls._mouse_delta = (0.0, 0.0)
 
     # -----------------------------------------------------------------------
@@ -253,6 +266,33 @@ class Input:
             return cls._provider.get_key(key_code)
         return cls._keys[key_code] if cls._keys else False
 
+    @classmethod
+    def get_key_down(cls, key_code) -> bool:
+        """True if the key went down during the current frame/step."""
+        if cls._provider and hasattr(cls._provider, "get_key_down"):
+            return cls._provider.get_key_down(key_code)
+        return key_code in cls._keys_down_edge
+
+    @classmethod
+    def get_key_up(cls, key_code) -> bool:
+        """True if the key was released during the current frame/step."""
+        if cls._provider and hasattr(cls._provider, "get_key_up"):
+            return cls._provider.get_key_up(key_code)
+        return key_code in cls._keys_up_edge
+
+    @classmethod
+    def _process_input_edge_event(cls, event):
+        etype = event.type
+        if etype == pygame.KEYDOWN:
+            if not getattr(event, "repeat", False):
+                cls._keys_down_edge.add(event.key)
+        elif etype == pygame.KEYUP:
+            cls._keys_up_edge.add(event.key)
+        elif etype == pygame.MOUSEBUTTONDOWN:
+            cls._mouse_down_edge.add(event.button - 1)
+        elif etype == pygame.MOUSEBUTTONUP:
+            cls._mouse_up_edge.add(event.button - 1)
+
     # -----------------------------------------------------------------------
     # Mouse
     # -----------------------------------------------------------------------
@@ -262,6 +302,20 @@ class Input:
             return cls._provider.get_mouse_button(button_index)
         # 0: left, 1: middle, 2: right
         return cls._mouse_buttons[button_index] if cls._mouse_buttons else False
+
+    @classmethod
+    def get_mouse_button_down(cls, button_index) -> bool:
+        """True if the mouse button went down during the current frame/step."""
+        if cls._provider and hasattr(cls._provider, "get_mouse_button_down"):
+            return cls._provider.get_mouse_button_down(button_index)
+        return button_index in cls._mouse_down_edge
+
+    @classmethod
+    def get_mouse_button_up(cls, button_index) -> bool:
+        """True if the mouse button was released during the current frame/step."""
+        if cls._provider and hasattr(cls._provider, "get_mouse_button_up"):
+            return cls._provider.get_mouse_button_up(button_index)
+        return button_index in cls._mouse_up_edge
 
     @classmethod
     def get_mouse_position(cls):

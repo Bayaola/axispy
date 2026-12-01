@@ -204,7 +204,7 @@ _ENGINE_API_REFERENCE = (
     "    def on_update(self, dt):   # Called every simulation step, dt = delta time in seconds\n"
     "        pass\n"
     "    def on_collision_enter(self, other_entity, collision_info):  # collision or trigger begins\n"
-    "        # collision_info has .normal (Vector2/Vector3), .penetration (float), .point (3D only)\n"
+    "        # collision_info has .normal (Vector2/Vector3), .penetration (float), .point (Vector3 in 3D, Vector2/None in 2D)\n"
     "        pass\n"
     "    def on_collision_exit(self, other_entity):  # collision or trigger ends\n"
     "        pass\n"

@@ -70,15 +70,50 @@ class DeleteEntitiesCommand(Command):
         self.world = world
         self.entities = list(entities) # Copy list
         self.indices = [] # List of (entity, parent, index_in_parent, index_in_world)
-        
-        # Capture state
+        self._restore = [] # (entity, parent, idx_parent, idx_world) for whole subtrees, parents first
+
+        # Capture state for every entity in the deleted subtrees (destroy_entity
+        # recursively removes children, so undo must restore them too).
+        seen = set()
+
+        def capture(entity, parent):
+            if entity in seen:
+                return
+            seen.add(entity)
+            idx_in_parent = -1
+            if parent is not None and entity in parent.children:
+                idx_in_parent = parent.children.index(entity)
+            idx_in_world = -1
+            entity_set = getattr(self.world, '_entity_set', None)
+            in_world = entity_set is not None and entity in entity_set or (
+                entity_set is None and entity in self.world.entities
+            )
+            if in_world:
+                idx_map = getattr(self.world, '_entity_index', None)
+                if idx_map is not None and entity in idx_map:
+                    idx_in_world = idx_map[entity]
+                else:
+                    try:
+                        idx_in_world = self.world.entities.index(entity)
+                    except ValueError:
+                        idx_in_world = -1
+            self._restore.append({
+                'entity': entity,
+                'parent': parent,
+                'idx_parent': idx_in_parent,
+                'idx_world': idx_in_world,
+            })
+            for child in list(entity.children):
+                capture(child, entity)
+
         for entity in self.entities:
+            capture(entity, entity.parent)
             parent = entity.parent
             idx_in_parent = -1
             if parent:
                 if entity in parent.children:
                     idx_in_parent = parent.children.index(entity)
-            
+
             idx_in_world = -1
             if entity in getattr(self.world, '_entity_set', self.world.entities):
                 idx_map = getattr(self.world, '_entity_index', None)
@@ -86,7 +121,7 @@ class DeleteEntitiesCommand(Command):
                     idx_in_world = idx_map[entity]
                 else:
                     idx_in_world = self.world.entities.index(entity)
-                
+
             self.indices.append({
                 'entity': entity,
                 'parent': parent,
@@ -105,19 +140,19 @@ class DeleteEntitiesCommand(Command):
                 self.world.destroy_entity(entity)
 
     def undo(self):
-        # Restore in reverse order of deletion to maintain indices if possible
-        # But indices were captured at start.
-        # We should restore based on captured indices.
-        
-        # Sort indices by world index to restore order?
-        sorted_items = sorted(self.indices, key=lambda x: x['idx_world'])
-        
-        for item in sorted_items:
+        # Restore parents before children so hierarchy links resolve correctly.
+        entity_set = getattr(self.world, '_entity_set', None)
+
+        for item in self._restore:
             entity = item['entity']
+            if entity_set is not None and entity in entity_set:
+                continue
+            if entity_set is None and entity in self.world.entities:
+                continue
             parent = item['parent']
             idx_parent = item['idx_parent']
             idx_world = item['idx_world']
-            
+
             # Add back to world
             if idx_world >= 0 and idx_world <= len(self.world.entities):
                 self.world.entities.insert(idx_world, entity)
@@ -125,14 +160,21 @@ class DeleteEntitiesCommand(Command):
                 self.world.entities.append(entity)
             self.world._register_entity(entity)
             self.world._sync_entity_indices()
-            
+
+            # Re-register components and groups so systems/queries see the entity
+            for component in entity.components.values():
+                self.world.on_component_added(entity, component)
+            for group in entity.groups:
+                self.world.on_entity_group_changed(entity, group, added=True)
+
             # Add back to parent
-            if parent:
+            if parent is not None and parent is not entity:
                 entity.parent = parent
-                if idx_parent >= 0 and idx_parent <= len(parent.children):
-                    parent.children.insert(idx_parent, entity)
-                else:
-                    parent.children.append(entity)
+                if entity not in parent.children:
+                    if idx_parent >= 0 and idx_parent <= len(parent.children):
+                        parent.children.insert(idx_parent, entity)
+                    else:
+                        parent.children.append(entity)
             else:
                 entity.parent = None
 

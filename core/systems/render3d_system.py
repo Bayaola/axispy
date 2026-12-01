@@ -106,6 +106,40 @@ def _build_ui_quad_wireframe(model: Matrix4, color=(0.35, 1.0, 0.45)) -> list:
     return rows
 
 
+class _ClipFrustum:
+    """Conservative sphere-vs-frustum test in clip space.
+
+    Precomputes the 7 clip-volume plane functionals (|x|<=w, |y|<=w,
+    -w<=z<=w, w>=0) as linear rows plus their spatial norms, so each
+    sphere test is 7 dot products. A sphere is only rejected when a plane
+    distance provably exceeds the sphere's clip-space radius bound.
+    """
+
+    __slots__ = ("rows", "nrms")
+
+    def __init__(self, vp_m: np.ndarray):
+        m = vp_m
+        combos = (
+            m[0] - m[3],   # x - w <= 0
+            -m[0] - m[3],  # -x - w <= 0
+            m[1] - m[3],   # y - w <= 0
+            -m[1] - m[3],  # -y - w <= 0
+            m[2] - m[3],   # z - w <= 0
+            -m[2] - m[3],  # -z - w <= 0
+            -m[3],         # -w <= 0  (w >= 0)
+        )
+        self.rows = combos
+        self.nrms = [float(np.sqrt((r[:3] ** 2).sum())) for r in combos]
+
+    def contains(self, center: Vector3, radius: float) -> bool:
+        cx, cy, cz = center.x, center.y, center.z
+        for row, nrm in zip(self.rows, self.nrms):
+            v = row[0] * cx + row[1] * cy + row[2] * cz + row[3]
+            if v > radius * nrm + 1e-9:
+                return False
+        return True
+
+
 def _build_obb_wireframe(world_matrix: Matrix4, half: float = 0.505, color=(0.35, 1.0, 0.45)) -> list:
     corners_local = [
         Vector3(-half, -half, -half),
@@ -155,6 +189,7 @@ class Render3DSystem(System):
         self.target_surface = target_surface
         self.use_fbo = bool(use_fbo)
         self.use_camera_components = True
+        self.interpolation_alpha = 1.0
         self.clear_color: tuple[int, int, int, int] = (33, 33, 45, 255)
         self.viewport_size: tuple[int, int] | None = None
 
@@ -172,6 +207,8 @@ class Render3DSystem(System):
         self._grid_lines: np.ndarray | None = None
 
         self._standalone_init_failed = False
+        # Latest GPU->CPU frame pixels (h, w, 3 uint8) for zero-copy Qt blits.
+        self.last_frame_rgb: np.ndarray | None = None
 
     def _ensure_renderer(self) -> Renderer3D | None:
         if self.renderer is not None:
@@ -186,6 +223,15 @@ class Render3DSystem(System):
             self._standalone_init_failed = True
             _r3d_sys_logger.warning("Failed to create standalone 3D renderer", error=str(exc))
             return None
+
+    @staticmethod
+    def _world_bounds(world_matrix: Matrix4) -> tuple[Vector3, float]:
+        """Conservative world-space bounding sphere (center, radius) for culling."""
+        m = world_matrix._m
+        center = Vector3(float(m[0, 3]), float(m[1, 3]), float(m[2, 3]))
+        scale = world_matrix.to_scale()
+        radius = max(abs(scale.x), abs(scale.y), abs(scale.z), 0.0) * 1.5 + 0.1
+        return center, radius
 
     def _resolve_target_size(self) -> tuple[int, int]:
         if self.target_surface is not None:
@@ -244,7 +290,12 @@ class Render3DSystem(System):
             )
         return views
 
-    def _collect_lights(self, entities: list[Entity]) -> tuple[dict | None, list[dict], list[dict]]:
+    def _collect_lights(
+        self,
+        entities: list[Entity],
+        shadow_anchor: tuple[Vector3, Vector3] | None = None,
+        shadow_map_size: int = 0,
+    ) -> tuple[dict | None, list[dict], list[dict]]:
         dir_light_info = None
         point_lights: list[dict] = []
         spot_lights: list[dict] = []
@@ -273,7 +324,19 @@ class Render3DSystem(System):
                     (c[2] / 255.0) * amb,
                 )
                 dist = dl.shadow_distance
-                center = Vector3(0.0, 0.0, 0.0)
+                if shadow_anchor is not None:
+                    cam_pos, cam_fwd = shadow_anchor
+                    center = cam_pos + cam_fwd * (dist * 0.5)
+                else:
+                    center = Vector3(0.0, 0.0, 0.0)
+                # Snap the ortho center to the shadow-map texel grid to reduce shimmer
+                if shadow_map_size > 0:
+                    texel = dist / float(shadow_map_size)
+                    center = Vector3(
+                        round(center.x / texel) * texel,
+                        round(center.y / texel) * texel,
+                        round(center.z / texel) * texel,
+                    )
                 light_pos = center + (to_light * (dist * 1.1))
                 up = Vector3.up() if abs(fwd.y) < 0.99 else Vector3(0.0, 0.0, 1.0)
                 light_view = Matrix4.look_at(light_pos, center, up)
@@ -325,6 +388,7 @@ class Render3DSystem(System):
         return dir_light_info, point_lights, spot_lights
 
     def update(self, dt: float, entities: list[Entity]) -> None:
+        self.last_frame_rgb = None
         renderer = self._ensure_renderer()
         if renderer is None:
             return
@@ -367,42 +431,81 @@ class Render3DSystem(System):
             and measure_ui_entity(e)[0] > 0
         ]
 
-        dir_light, point_lights, spot_lights = self._collect_lights(entities)
+        width, height = self._resolve_target_size()
+        views = self.get_camera_views(entities, width, height)
+
+        # Anchor the directional shadow frustum to the primary camera so
+        # shadows persist when the viewpoint moves away from the world origin.
+        shadow_anchor = None
+        shadow_map_size = int(getattr(renderer, "shadow_size", 0) or 0)
+        if views:
+            primary = views[0]
+            vm = primary["view"]._m
+            cam_fwd = Vector3(-float(vm[2, 0]), -float(vm[2, 1]), -float(vm[2, 2]))
+            cp = primary["camera_pos"]
+            shadow_anchor = (Vector3(cp[0], cp[1], cp[2]), cam_fwd)
+
+        dir_light, point_lights, spot_lights = self._collect_lights(
+            entities, shadow_anchor=shadow_anchor, shadow_map_size=shadow_map_size
+        )
         use_shadows = bool(dir_light is not None and dir_light["cast_shadows"])
+
+        # Single gather pass: resolve components, world matrices, bone palettes
+        # and bounding spheres once per frame instead of once per view/draw.
+        interp = getattr(self, "interpolation_alpha", 1.0)
+        interp_active = interp < 0.999 and self.world is not None
+
+        def _draw_matrix(entity: Entity, tr: Transform3D) -> Matrix4:
+            if interp_active:
+                state = self.world.get_interpolated_transform3d(entity, interp)
+                if state is not None:
+                    pos, rot, scale = state
+                    return Matrix4.from_trs(pos, rot, scale)
+            return tr.world_matrix
+
+        mesh_draws = []
+        for entity in mesh_entities:
+            mesh = entity.get_component(MeshRenderer)
+            if not mesh.visible:
+                continue
+            tr = entity.get_component(Transform3D)
+            wm = _draw_matrix(entity, tr)
+            mesh_draws.append((mesh, tr, wm, self._world_bounds(wm)))
+
+        skinned_draws = []
+        for entity in skinned_entities:
+            skin = entity.get_component(SkinnedMeshRenderer)
+            if not skin.visible:
+                continue
+            bones = self._get_bone_matrices(entity, skin)
+            if bones is None:
+                continue
+            tr = entity.get_component(Transform3D)
+            wm = _draw_matrix(entity, tr)
+            skinned_draws.append((skin, tr, wm, bones, self._world_bounds(wm)))
 
         if use_shadows:
             renderer.begin_shadow_pass(dir_light["light_vp"])
-            for entity in mesh_entities:
-                mesh = entity.get_component(MeshRenderer)
-                if not mesh.visible or not mesh.cast_shadows:
+            for mesh, tr, wm, _bounds in mesh_draws:
+                if not mesh.cast_shadows:
                     continue
-                tr = entity.get_component(Transform3D)
                 renderer.draw_shadow_mesh(
-                    model=tr.world_matrix,
+                    model=wm,
                     primitive=mesh.primitive,
                     mesh_path=mesh.mesh_path,
                     double_sided=mesh.double_sided,
                 )
 
-            for entity in skinned_entities:
-                skin = entity.get_component(SkinnedMeshRenderer)
-                if not skin.visible:
-                    continue
-                bones = self._get_bone_matrices(entity, skin)
-                if bones is None:
-                    continue
-                tr = entity.get_component(Transform3D)
+            for skin, tr, wm, bones, _bounds in skinned_draws:
                 if skin.cast_shadows:
                     renderer.draw_skinned_shadow_mesh(
                         mesh_path=skin.mesh_path,
                         mesh_name=skin.mesh_name,
                         bone_matrices=bones,
-                        model=tr.world_matrix,
+                        model=wm,
                         double_sided=skin.double_sided,
                     )
 
-        width, height = self._resolve_target_size()
-        views = self.get_camera_views(entities, width, height)
         primary_clear = views[0]["clear_color"] if views else self.clear_color
         renderer.begin_target(width, height, clear_color=primary_clear, use_fbo=self.use_fbo)
 
@@ -421,13 +524,14 @@ class Render3DSystem(System):
                 use_shadows=use_shadows,
             )
 
-            for entity in mesh_entities:
-                mesh = entity.get_component(MeshRenderer)
-                if not mesh.visible:
+            # Conservative sphere-vs-frustum culling for this view.
+            frustum = _ClipFrustum(proj_mat._m @ view_mat._m)
+
+            for mesh, tr, wm, (center, radius) in mesh_draws:
+                if not frustum.contains(center, radius):
                     continue
-                tr = entity.get_component(Transform3D)
                 renderer.draw_mesh(
-                    model=tr.world_matrix,
+                    model=wm,
                     view=view_mat,
                     proj=proj_mat,
                     primitive=mesh.primitive,
@@ -439,16 +543,11 @@ class Render3DSystem(System):
                     receive_shadows=mesh.receive_shadows,
                 )
 
-            for entity in skinned_entities:
-                skin = entity.get_component(SkinnedMeshRenderer)
-                if not skin.visible:
+            for skin, tr, wm, bones, (center, radius) in skinned_draws:
+                if not frustum.contains(center, radius):
                     continue
-                bones = self._get_bone_matrices(entity, skin)
-                if bones is None:
-                    continue
-                tr = entity.get_component(Transform3D)
                 renderer.draw_skinned_mesh(
-                    model=tr.world_matrix,
+                    model=wm,
                     view=view_mat,
                     proj=proj_mat,
                     mesh_path=skin.mesh_path,
@@ -527,7 +626,7 @@ class Render3DSystem(System):
                     )
 
         if self.use_fbo and self.target_surface is not None:
-            renderer.read_fbo_to_surface(self.target_surface)
+            self.last_frame_rgb = renderer.read_fbo_to_surface(self.target_surface)
 
     def _get_bone_matrices(self, entity: Entity, skin: SkinnedMeshRenderer):
         """Return the bone palette for a skinned entity (animated or bind pose)."""

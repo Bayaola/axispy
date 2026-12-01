@@ -12,6 +12,8 @@ class TimerSystem(System):
         else:
             target_entities = entities
         for entity in target_entities:
+            if not entity.is_logic_processing():
+                continue
             timer = entity.get_component(TimerComponent)
             if timer:
                 timer.tick(dt)

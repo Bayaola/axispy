@@ -110,12 +110,33 @@ def _collectable_packages() -> list[str]:
         "aiortc",
         "buildozer",
         "qtawesome",
+        "moderngl",
+        "glcontext",
+        "pygltflib",
+        "numpy",
     ]
     available: list[str] = []
     for name in candidates:
         if importlib.util.find_spec(name) is not None:
             available.append(name)
     return available
+
+
+_STAGE_IGNORE_DIRS = {"__pycache__", ".git", ".venv", "venv", ".pytest_cache", ".mypy_cache", ".ai_cache", "dist", "build"}
+
+
+def _stage_data_dir(source: Path, stage_root: Path, name: str) -> Path:
+    """Copy a data directory into the build staging area without caches/dev files."""
+    dest = stage_root / name
+    if dest.exists():
+        shutil.rmtree(dest)
+
+    def _ignore(_dir, names):
+        return [n for n in names
+                if n in _STAGE_IGNORE_DIRS or n.endswith((".pyc", ".pyo"))]
+
+    shutil.copytree(source, dest, ignore=_ignore)
+    return dest
 
 
 def build(app_name: str, entrypoint: str, project_root: Path, icon: str | None = None, version: str | None = None):
@@ -147,14 +168,19 @@ def build(app_name: str, entrypoint: str, project_root: Path, icon: str | None =
         str(spec_dir),
         "--paths",
         str(project_root),
-        "--add-data",
-        f"{project_root / 'core'}{path_sep}core",
-        "--add-data",
-        f"{project_root / 'editor'}{path_sep}editor",
-        "--add-data",
-        f"{project_root / 'export'}{path_sep}export",
-        "--add-data",
-        f"{project_root / 'plugins'}{path_sep}plugins",
+    ]
+    # Stage data dirs without __pycache__/.venv/caches so they don't bloat
+    # the frozen bundle (raw trees would ship every dev artifact).
+    stage_root = build_root / "_data_stage"
+    for data_name in ("core", "editor", "export", "plugins"):
+        src = project_root / data_name
+        if src.is_dir():
+            staged = _stage_data_dir(src, stage_root, data_name)
+            command.extend([
+                "--add-data",
+                f"{staged}{path_sep}{data_name}",
+            ])
+    command.extend([
         "--hidden-import",
         "PyQt6.Qsci",
         "--hidden-import",
@@ -181,7 +207,7 @@ def build(app_name: str, entrypoint: str, project_root: Path, icon: str | None =
         "PySide2",
         "--exclude-module",
         "PySide6",
-    ]
+    ])
     for package_name in _collectable_packages():
         command.extend(["--collect-all", package_name])
     icon_path = Path(icon) if icon else _resolve_default_icon(project_root)

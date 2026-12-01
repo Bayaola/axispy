@@ -127,24 +127,41 @@ def _buffer_bytes(gltf, buffer_index: int, base_dir: str) -> bytes:
         return b""
     buf = buffers[buffer_index]
     uri = getattr(buf, "uri", None)
+    # Cache decoded buffer bytes on the gltf object: accessors share buffers,
+    # and re-reading the whole .bin per accessor dominates load time.
+    cache = getattr(gltf, "_axispy_buf_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            gltf._axispy_buf_cache = cache
+        except Exception:
+            pass
+    cache_key = ("uri", uri) if uri else ("blob", buffer_index)
+    if cache_key in cache:
+        return cache[cache_key]
+    data = b""
     if uri:
         if uri.startswith("data:"):
             try:
                 _, _, payload = uri.partition(",")
-                return base64.b64decode(payload)
+                data = base64.b64decode(payload)
             except Exception:
-                return b""
-        path = uri if os.path.isabs(uri) else os.path.join(base_dir, uri.replace("/", os.sep))
+                data = b""
+        else:
+            path = uri if os.path.isabs(uri) else os.path.join(base_dir, uri.replace("/", os.sep))
+            try:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                data = b""
+    else:
         try:
-            with open(path, "rb") as fh:
-                return fh.read()
-        except OSError:
-            return b""
-    try:
-        blob = gltf.binary_blob()
-        return bytes(blob) if blob else b""
-    except Exception:
-        return b""
+            blob = gltf.binary_blob()
+            data = bytes(blob) if blob else b""
+        except Exception:
+            data = b""
+    cache[cache_key] = data
+    return data
 
 
 def _accessor_array(gltf, accessor_index, base_dir: str) -> np.ndarray | None:
@@ -468,17 +485,19 @@ def _load_asset(path: str) -> GltfAsset | None:
     if not roots and node_count:
         roots = [i for i in range(node_count) if parents[i] < 0]
     order: list[int] = []
+    order_set = set(order)
     stack = list(reversed(roots))
     while stack:
         idx = stack.pop()
-        if idx < 0 or idx >= node_count or idx in order:
+        if idx < 0 or idx >= node_count or idx in order_set:
             continue
         order.append(idx)
+        order_set.add(idx)
         for child in reversed(getattr(nodes[idx], "children", None) or []):
             stack.append(int(child))
     # Include orphan nodes not reachable from the scene
     for idx in range(node_count):
-        if idx not in order:
+        if idx not in order_set:
             order.append(idx)
     asset.node_order = order
 

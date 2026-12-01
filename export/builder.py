@@ -52,6 +52,58 @@ class ExportCancelled(Exception):
     """Raised when the user cancels an in-progress export."""
 
 
+# Shared project-payload filtering for every exporter.  Keeps VCS/venv/cache
+# dirs, editor temp scenes, and source-art files out of shipped packages.
+_PAYLOAD_IGNORE_DIRS = {
+    "__pycache__", ".axispy", ".git", ".github", ".gitlab", ".svn",
+    ".hg", ".venv", "venv", "env",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".ai_cache",
+    ".vscode", ".idea", "dist", "build", ".axispy_build",
+}
+_PAYLOAD_IGNORE_NAMES = {
+    "temp_scene", "temp_scene.scn", "temp_scene_runcheck", "temp_scene_runcheck.scn",
+}
+_PAYLOAD_IGNORE_EXTS = {
+    ".psd", ".xcf", ".blend", ".blend1", ".aseprite", ".ase",
+    ".kra", ".clip", ".piskel",
+}
+# Media a dedicated server never loads (headless: no renderer/audio output).
+_SERVER_STRIP_EXTS = {
+    ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tga", ".svg",
+    ".wav", ".mp3", ".ogg", ".flac", ".aif", ".aiff",
+    ".glb", ".gltf", ".obj", ".fbx", ".stl", ".ply", ".dae",
+}
+
+
+def _payload_ignore(output_root: str,
+                    extra_dirs=(), extra_names=(), extra_exts=(),
+                    strip_exts=()):
+    """Build a shutil.copytree ignore callback with the shared payload rules."""
+    dirs = _PAYLOAD_IGNORE_DIRS | set(extra_dirs)
+    names = _PAYLOAD_IGNORE_NAMES | set(extra_names)
+    exts = _PAYLOAD_IGNORE_EXTS | set(extra_exts) | set(strip_exts)
+    output_root = os.path.abspath(output_root)
+
+    def ignore_names(current_dir: str, dir_names: list[str]):
+        ignored = []
+        for name in dir_names:
+            child_path = os.path.abspath(os.path.join(current_dir, name))
+            try:
+                if os.path.commonpath([output_root, child_path]) == child_path:
+                    ignored.append(name)
+                    continue
+            except ValueError:
+                pass
+            if name in dirs or name in names:
+                ignored.append(name)
+                continue
+            if os.path.splitext(name)[1].lower() in exts:
+                ignored.append(name)
+        return ignored
+
+    return ignore_names
+
+
 @dataclass
 class BuildContext:
     project_path: str
@@ -1245,6 +1297,47 @@ class WebExporter(Exporter):
     # a local path.  pythons.js auto-detects its CDN base from its own <script src>.
     _CDN_RELATIVE = "./cdn/0.9.3/"
 
+    @staticmethod
+    def _cdn_cache_root() -> str:
+        """Global cache dir shared across builds (override via AXISPY_CDN_CACHE)."""
+        override = os.environ.get("AXISPY_CDN_CACHE")
+        if override:
+            return override
+        if sys.platform == "win32":
+            base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+            return os.path.join(base, "axispy", "cdn_cache")
+        return os.path.join(os.path.expanduser("~"), ".axispy", "cdn_cache")
+
+    @staticmethod
+    def _sha256_file(path: str) -> str:
+        digest = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _cdn_cached_copy(self, cache_path: str, dest_path: str) -> bool:
+        """Copy a verified cache entry to the build dir. Returns True on success."""
+        sidecar = cache_path + ".sha256"
+        if not (os.path.isfile(cache_path) and os.path.isfile(sidecar)):
+            return False
+        try:
+            expected = open(sidecar, "r", encoding="ascii").read().strip()
+            if not expected or self._sha256_file(cache_path) != expected:
+                return False  # corrupted cache entry — redownload
+        except OSError:
+            return False
+        shutil.copyfile(cache_path, dest_path)
+        return True
+
+    def _cdn_store_from(self, dest_path: str, cache_path: str):
+        """Copy a completed download into the global cache with a hash sidecar."""
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        shutil.copyfile(dest_path, cache_path + ".part")
+        os.replace(cache_path + ".part", cache_path)
+        with open(cache_path + ".sha256", "w", encoding="ascii") as f:
+            f.write(self._sha256_file(cache_path) + "\n")
+
     def _bundle_cdn_runtime(
         self,
         web_build_path: str,
@@ -1291,16 +1384,40 @@ class WebExporter(Exporter):
                     self.logger.info(f"CDN file already cached: {filename}")
                 continue
 
+            # Consult the global CDN cache first so repeated builds don't
+            # re-download the same runtime files.
+            cache_dir = os.path.join(self._cdn_cache_root(), "0.9.3")
+            cache_subdir = os.path.normpath(os.path.join(cache_dir, local_subdir)) if local_subdir else cache_dir
+            cache_path = os.path.join(cache_subdir, filename)
+            if self._cdn_cached_copy(cache_path, dest_path):
+                if self.logger:
+                    self.logger.info(f"CDN file restored from global cache: {filename}")
+                continue
+
             url = self._CDN_GH_RAW + remote_suffix
             if self.logger:
                 self.logger.info(f"Downloading CDN file: {filename}", url=url)
 
+            tmp_path = dest_path + ".download"
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "axispy-export/1.0"})
                 with urllib.request.urlopen(req, timeout=60) as resp:
-                    with open(dest_path, "wb") as out:
+                    with open(tmp_path, "wb") as out:
                         shutil.copyfileobj(resp, out)
+                os.replace(tmp_path, dest_path)
+                # Populate the global cache from the completed download
+                # (best-effort; the build output is what matters).
+                try:
+                    if os.path.abspath(cache_path) != os.path.abspath(dest_path):
+                        self._cdn_store_from(dest_path, cache_path)
+                except OSError:
+                    pass
             except Exception as e:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
                 if self.logger:
                     self.logger.error(f"Failed to download CDN file: {filename}", url=url, error=str(e))
                 raise RuntimeError(
@@ -1537,37 +1654,12 @@ class WebExporter(Exporter):
         if os.path.exists(project_payload):
             shutil.rmtree(project_payload)
         project_root = os.path.abspath(context.project_path)
-        output_root = os.path.abspath(context.output_path)
 
-        _WEB_IGNORE_DIRS = {
-            "__pycache__", ".axispy", ".git", ".github", ".venv", "venv",
-            ".pytest_cache", ".mypy_cache", ".ai_cache", ".vscode", ".idea", "dist",
-        }
-        _WEB_IGNORE_NAMES = {"temp_scene", "temp_scene.scn", "temp_scene_runcheck", "temp_scene_runcheck.scn", "build"}
-        _WEB_IGNORE_EXTS = {".psd", ".xcf", ".blend", ".blend1", ".aseprite", ".ase"}
-
-        def ignore_names(current_dir: str, names: list[str]):
-            ignored = []
-            for name in names:
-                child_path = os.path.abspath(os.path.join(current_dir, name))
-                try:
-                    if os.path.commonpath([output_root, child_path]) == child_path:
-                        ignored.append(name)
-                        continue
-                except ValueError:
-                    pass
-                if name in _WEB_IGNORE_DIRS:
-                    ignored.append(name)
-                    continue
-                if name in _WEB_IGNORE_NAMES:
-                    ignored.append(name)
-                    continue
-                _ext = os.path.splitext(name)[1].lower()
-                if _ext in _WEB_IGNORE_EXTS:
-                    ignored.append(name)
-            return ignored
-
-        shutil.copytree(project_root, project_payload, ignore=ignore_names)
+        shutil.copytree(
+            project_root,
+            project_payload,
+            ignore=_payload_ignore(context.output_path),
+        )
         pruned_count = self._prune_images_if_atlas_ready(project_payload)
         context.metadata["pruned_source_images_count"] = pruned_count
 
@@ -2015,25 +2107,12 @@ class DesktopExporter(Exporter):
         if os.path.exists(project_payload):
             shutil.rmtree(project_payload)
         project_root = os.path.abspath(context.project_path)
-        output_root = os.path.abspath(context.output_path)
 
-        def ignore_names(current_dir: str, names: list[str]):
-            ignored = []
-            for name in names:
-                child_path = os.path.abspath(os.path.join(current_dir, name))
-                try:
-                    if os.path.commonpath([output_root, child_path]) == child_path:
-                        ignored.append(name)
-                        continue
-                except ValueError:
-                    pass
-                if name == "__pycache__":
-                    ignored.append(name)
-                if name in {"temp_scene", "temp_scene.scn", "temp_scene_runcheck", "temp_scene_runcheck.scn", "build"}:
-                    ignored.append(name)
-            return ignored
-
-        shutil.copytree(project_root, project_payload, ignore=ignore_names)
+        shutil.copytree(
+            project_root,
+            project_payload,
+            ignore=_payload_ignore(context.output_path),
+        )
         pruned_count = self._prune_images_if_atlas_ready(project_payload)
         context.metadata["pruned_source_images_count"] = pruned_count
 
@@ -2172,25 +2251,14 @@ class MobileExporter(Exporter):
         if os.path.exists(project_payload):
             shutil.rmtree(project_payload)
         project_root = os.path.abspath(context.project_path)
-        output_root = os.path.abspath(context.output_path)
 
-        def ignore_names(current_dir: str, names: list[str]):
-            ignored = []
-            for name in names:
-                child_path = os.path.abspath(os.path.join(current_dir, name))
-                try:
-                    if os.path.commonpath([output_root, child_path]) == child_path:
-                        ignored.append(name)
-                        continue
-                except ValueError:
-                    pass
-                if name == "__pycache__":
-                    ignored.append(name)
-                if name in {"build", "temp_scene", "temp_scene.scn", "temp_scene_runcheck", "temp_scene_runcheck.scn"}:
-                    ignored.append(name)
-            return ignored
-
-        shutil.copytree(project_root, project_payload, ignore=ignore_names)
+        shutil.copytree(
+            project_root,
+            project_payload,
+            ignore=_payload_ignore(context.output_path),
+        )
+        pruned_count = self._prune_images_if_atlas_ready(project_payload)
+        context.metadata["pruned_source_images_count"] = pruned_count
 
     def _read_android_config(self, project_path: str) -> dict:
         config_path = os.path.join(project_path, "project.config")
@@ -2897,8 +2965,6 @@ class ServerExporter(Exporter):
             "pygame.math",
             "--hidden-import",
             "pygame.pixelcopy",
-            "--collect-all",
-            "pygame",
             "--hidden-import",
             "websockets",
         ]
@@ -2970,30 +3036,14 @@ class ServerExporter(Exporter):
         if os.path.exists(project_payload):
             shutil.rmtree(project_payload)
         project_root = os.path.abspath(context.project_path)
-        output_root = os.path.abspath(context.output_path)
 
-        def ignore_names(current_dir: str, names: list[str]):
-            ignored = []
-            for name in names:
-                child_path = os.path.abspath(os.path.join(current_dir, name))
-                try:
-                    if os.path.commonpath([output_root, child_path]) == child_path:
-                        ignored.append(name)
-                        continue
-                except ValueError:
-                    pass
-                if name == "__pycache__":
-                    ignored.append(name)
-                if name in {"temp_scene", "temp_scene.scn", "temp_scene_runcheck", "temp_scene_runcheck.scn", "build"}:
-                    ignored.append(name)
-                # Strip assets not needed on server (images, sounds)
-                lower = name.lower()
-                if lower.endswith((".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp",
-                                   ".wav", ".mp3", ".ogg", ".flac")):
-                    ignored.append(name)
-            return ignored
-
-        shutil.copytree(project_root, project_payload, ignore=ignore_names)
+        # Dedicated server: shared ignores plus media and 3D model assets the
+        # headless runtime never loads.
+        shutil.copytree(
+            project_root,
+            project_payload,
+            ignore=_payload_ignore(context.output_path, strip_exts=_SERVER_STRIP_EXTS),
+        )
         context.metadata["server_project_payload"] = project_payload
 
     def _resolve_entry_scene(self, context: BuildContext):

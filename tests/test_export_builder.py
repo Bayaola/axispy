@@ -232,6 +232,8 @@ class TestWebExporter:
         exporter = WebExporter()
         web_build = tmp_path / "build" / "web"
         web_build.mkdir(parents=True)
+        # Isolate the global CDN cache so tests don't read/write the real one.
+        monkeypatch.setenv("AXISPY_CDN_CACHE", str(tmp_path / "cdn_cache"))
 
         downloaded_urls = []
 

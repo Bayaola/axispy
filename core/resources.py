@@ -14,6 +14,7 @@ class ResourceManager:
     _atlas_surfaces = {}
     _atlas_enabled = False
     _atlas_manifest_mtime = 0.0
+    _atlas_prebuild_pending = False
     _headless = False
     _logger = get_logger("resources")
     _NATIVE_BGRA_MASKS = (0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000)
@@ -26,7 +27,15 @@ class ResourceManager:
     @classmethod
     def set_base_path(cls, path: str):
         cls._base_path = os.path.abspath(os.path.normpath(path))
-        if not cls._headless:
+        # Defer the synchronous atlas prebuild (walks + stats every sprite)
+        # until the first image load so project load doesn't stall.
+        cls._atlas_prebuild_pending = not cls._headless
+        cls.load_sprite_atlas_manifest()
+
+    @classmethod
+    def _maybe_prebuild_atlas(cls):
+        if cls._atlas_prebuild_pending:
+            cls._atlas_prebuild_pending = False
             cls.prebuild_sprite_atlas()
 
     @classmethod
@@ -449,20 +458,22 @@ class ResourceManager:
     def load_image(cls, path: str) -> pygame.Surface:
         if cls._headless:
             return None
-        if path in cls._images:
-            return cls._images[path]
-        
+        cls._maybe_prebuild_atlas()
+        key = cls._normalize_key(path)
+        if key in cls._images:
+            return cls._images[key]
+
         resolved_path = cls.resolve_path(path)
-        
+
         try:
             atlas_image = cls._load_image_from_atlas(path, resolved_path)
             if atlas_image is not None:
-                cls._images[path] = atlas_image
+                cls._images[key] = atlas_image
                 return atlas_image
             if os.path.exists(resolved_path):
                 image = cls._load_raw_image(resolved_path)
-                    
-                cls._images[path] = image
+
+                cls._images[key] = image
                 return image
             else:
                 cls._logger.warning("Image not found", requested_path=path, resolved_path=resolved_path)
@@ -475,15 +486,16 @@ class ResourceManager:
     def load_sound(cls, path: str):
         if cls._headless:
             return None
-        if path in cls._sounds:
-            return cls._sounds[path]
-            
+        key = cls._normalize_key(path)
+        if key in cls._sounds:
+            return cls._sounds[key]
+
         resolved_path = cls.resolve_path(path)
-        
+
         try:
             if os.path.exists(resolved_path):
                 sound = pygame.mixer.Sound(resolved_path)
-                cls._sounds[path] = sound
+                cls._sounds[key] = sound
                 return sound
             else:
                 cls._logger.warning("Sound not found", requested_path=path, resolved_path=resolved_path)
@@ -507,7 +519,7 @@ class ResourceManager:
         if frame_width <= 0 or frame_height <= 0:
             return []
 
-        cache_key = (path, int(frame_width), int(frame_height), int(frame_count), int(margin), int(spacing))
+        cache_key = (cls._normalize_key(path), int(frame_width), int(frame_height), int(frame_count), int(margin), int(spacing))
         if cache_key in cls._spritesheet_frames:
             return cls._spritesheet_frames[cache_key]
 

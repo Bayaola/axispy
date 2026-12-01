@@ -387,7 +387,11 @@ class SceneSerializer:
             codec = cls._component_codecs_by_name.get("Transform")
             if codec:
                 entity.add_component(codec["from_data"](components_data.get("Transform", {})))
-        elif ensure_transform:
+        elif (
+            ensure_transform
+            and "Transform3D" not in components_data
+            and entity.get_component(Transform3D) is None
+        ):
             entity.add_component(Transform())
 
         for comp_name, comp_data in components_data.items():
@@ -1567,7 +1571,7 @@ class SceneSerializer:
         return {
             "duration": component.duration,
             "one_shot": component.one_shot,
-            "autostart": component._running,
+            "autostart": component.autostart,
         }
 
     @staticmethod

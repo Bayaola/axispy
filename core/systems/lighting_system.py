@@ -32,6 +32,8 @@ class LightingSystem(System):
         self.ambient_color: tuple = (30, 30, 30)  # Base ambient light RGB
         self.enabled: bool = True
         self._light_map: pygame.Surface | None = None
+        self._unshadowed_map: pygame.Surface | None = None
+        self._scratch_pool: OrderedDict[tuple, pygame.Surface] = OrderedDict()
         self._light_cache: dict[tuple, pygame.Surface] = {}
         self._light_cache_max: int = 64
         self._spot_light_cache: OrderedDict[tuple, pygame.Surface] = OrderedDict()
@@ -52,6 +54,19 @@ class LightingSystem(System):
         if self._light_map is None or self._light_map.get_size() != (w, h):
             self._light_map = pygame.Surface((w, h))
         return self._light_map
+
+    def _get_scratch(self, w: int, h: int, tag: int = 0) -> pygame.Surface:
+        """LRU pool of temporary surfaces (stencil masks, patch copies)."""
+        key = (int(w), int(h), int(tag))
+        surf = self._scratch_pool.get(key)
+        if surf is not None:
+            self._scratch_pool.move_to_end(key)
+            return surf
+        surf = pygame.Surface(key)
+        self._scratch_pool[key] = surf
+        while len(self._scratch_pool) > 16:
+            self._scratch_pool.popitem(last=False)
+        return surf
 
     def _get_point_light_surface(self, radius: int, color: tuple,
                                   intensity: float, falloff: float) -> pygame.Surface:
@@ -275,7 +290,9 @@ class LightingSystem(System):
         need_unshadowed = any(not od[2] for od in occluder_data)
         light_map_unshadowed: pygame.Surface | None = None
         if need_unshadowed:
-            light_map_unshadowed = pygame.Surface((vp_w, vp_h))
+            if self._unshadowed_map is None or self._unshadowed_map.get_size() != (vp_w, vp_h):
+                self._unshadowed_map = pygame.Surface((vp_w, vp_h))
+            light_map_unshadowed = self._unshadowed_map
             light_map_unshadowed.fill(self.ambient_color)
 
         for ent, transform, light in light_entities:
@@ -299,15 +316,17 @@ class LightingSystem(System):
                 scr_y + scaled_radius < 0 or scr_y - scaled_radius > vp_h):
                 continue
 
+            # Quantize the cache radius so smooth zoom doesn't thrash the cache
+            cache_radius = int(math.ceil(scaled_radius / 8.0) * 8)
             if isinstance(light, SpotLight2D):
                 total_angle = light.angle - cam_rotation + transform.rotation
                 light_surf = self._get_spot_light_surface(
-                    scaled_radius, light.color, light.intensity,
+                    cache_radius, light.color, light.intensity,
                     light.falloff, light.cone_angle, total_angle
                 )
             else:
                 light_surf = self._get_point_light_surface(
-                    scaled_radius, light.color, light.intensity, light.falloff
+                    cache_radius, light.color, light.intensity, light.falloff
                 )
 
             lw, lh = light_surf.get_size()
@@ -376,13 +395,13 @@ class LightingSystem(System):
                 if rw > 0 and rh > 0:
                     local_pts = [(px - min_x, py - min_y) for px, py in int_poly]
                     # Stencil: white polygon on black = multiply mask
-                    stencil = pygame.Surface((rw, rh))
+                    stencil = self._get_scratch(rw, rh, tag=0)
                     stencil.fill((0, 0, 0))
                     pygame.draw.polygon(stencil, (255, 255, 255), local_pts)
                     # Get unshadowed patch, mask it to the polygon shape
-                    patch = light_map_unshadowed.subsurface(
-                        pygame.Rect(min_x, min_y, rw, rh)
-                    ).copy()
+                    patch = self._get_scratch(rw, rh, tag=1)
+                    patch.blit(light_map_unshadowed, (0, 0),
+                               area=pygame.Rect(min_x, min_y, rw, rh))
                     patch.blit(stencil, (0, 0), special_flags=pygame.BLEND_MULT)
                     # Erase polygon region on light_map (fill black)
                     pygame.draw.polygon(light_map, (0, 0, 0), int_poly)

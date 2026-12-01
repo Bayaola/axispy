@@ -694,9 +694,10 @@ class Renderer3D:
         self._particle_capacity = 0
         self._particle_texture = self._create_particle_texture()
 
-        self._texture_cache: OrderedDict[tuple[int, int, int], object] = OrderedDict()
-        self._texture_keys_by_surf_id: dict[int, set[tuple[int, int, int]]] = {}
-        self._tracked_surf_ids: set[int] = set()
+        self._texture_cache: OrderedDict[tuple, object] = OrderedDict()
+        self._texture_keys_by_ref: dict = {}
+        self._tracked_surf_refs: set = set()
+        self._gltf_texture_cache: OrderedDict = OrderedDict()
         self._white_texture = self._create_solid_texture((255, 255, 255, 255))
         self._checker_texture = self._create_checker_texture()
         self._overlay_texture = None
@@ -781,9 +782,9 @@ class Renderer3D:
         tex.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
         return tex
 
-    def _evict_surface_id(self, surf_id: int) -> None:
-        self._tracked_surf_ids.discard(surf_id)
-        keys = self._texture_keys_by_surf_id.pop(surf_id, None)
+    def _evict_surface_ref(self, surf_ref) -> None:
+        self._tracked_surf_refs.discard(surf_ref)
+        keys = self._texture_keys_by_ref.pop(surf_ref, None)
         if keys:
             for key in keys:
                 tex = self._texture_cache.pop(key, None)
@@ -799,8 +800,10 @@ class Renderer3D:
         w, h = surface.get_size()
         if w <= 0 or h <= 0:
             return self._checker_texture if fallback_checker else self._white_texture
-        surf_id = id(surface)
-        key = (surf_id, w, h)
+        # Key by weakref (not id()): a recycled id() must never alias a live
+        # surface's cached texture.
+        surf_ref = weakref.ref(surface)
+        key = (surf_ref, w, h)
         cached = self._texture_cache.get(key)
         if cached is not None:
             self._texture_cache.move_to_end(key)
@@ -811,12 +814,12 @@ class Renderer3D:
         tex.build_mipmaps()
         tex.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
         self._texture_cache[key] = tex
-        self._texture_keys_by_surf_id.setdefault(surf_id, set()).add(key)
+        self._texture_keys_by_ref.setdefault(surf_ref, set()).add(key)
 
-        if surf_id not in self._tracked_surf_ids:
-            self._tracked_surf_ids.add(surf_id)
+        if surf_ref not in self._tracked_surf_refs:
+            self._tracked_surf_refs.add(surf_ref)
             try:
-                weakref.finalize(surface, self._evict_surface_id, surf_id)
+                weakref.finalize(surface, self._evict_surface_ref, surf_ref)
             except TypeError:
                 pass
 
@@ -826,12 +829,12 @@ class Renderer3D:
                 old_tex.release()
             except Exception:
                 pass
-            old_id = old_key[0]
-            key_set = self._texture_keys_by_surf_id.get(old_id)
+            old_ref = old_key[0]
+            key_set = self._texture_keys_by_ref.get(old_ref)
             if key_set is not None:
                 key_set.discard(old_key)
                 if not key_set:
-                    del self._texture_keys_by_surf_id[old_id]
+                    del self._texture_keys_by_ref[old_ref]
         return tex
 
     # -- Mesh VAO cache ------------------------------------------------------
@@ -996,17 +999,24 @@ class Renderer3D:
         self._fbo_depth = None
         self._fbo_size = (0, 0)
 
-    def read_fbo_to_surface(self, target_surface: pygame.Surface) -> None:
+    def read_fbo_to_surface(self, target_surface: pygame.Surface):
+        """Read the FBO into *target_surface*; returns the contiguous RGB array.
+
+        The returned ``(h, w, 3)`` uint8 array lets callers (e.g. the editor
+        viewport) wrap the pixels in a QImage without another full-surface copy.
+        """
         if self._fbo is None or target_surface is None:
-            return
+            return None
         w, h = self._fbo_size
         sw, sh = target_surface.get_size()
         if w != sw or h != sh or w <= 0 or h <= 0:
-            return
+            return None
         raw = self._fbo.read(components=3, alignment=1)
         arr = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))[::-1]
-        img = pygame.image.frombuffer(np.ascontiguousarray(arr).tobytes(), (w, h), "RGB")
+        rgb = np.ascontiguousarray(arr)
+        img = pygame.image.frombuffer(rgb, (w, h), "RGB")
         target_surface.blit(img, (0, 0))
+        return rgb
 
     # -- Shadow Pass & Lighting Uniforms -------------------------------------
 
@@ -1172,7 +1182,8 @@ class Renderer3D:
         )
 
         self.ctx.enable(moderngl.DEPTH_TEST)
-        self.ctx.disable(moderngl.BLEND)
+        self.ctx.enable(moderngl.BLEND)
+        self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
         if double_sided:
             self.ctx.disable(moderngl.CULL_FACE)
         else:
@@ -1180,6 +1191,7 @@ class Renderer3D:
             self.ctx.front_face = "ccw"
 
         vao.render(moderngl.TRIANGLES)
+        self.ctx.disable(moderngl.BLEND)
 
     # -- Skinned mesh & particle drawing --------------------------------------
 
@@ -1219,10 +1231,20 @@ class Renderer3D:
         vao = self.get_skinned_mesh_vao(mesh_path, mesh_name)
         if vao is None:
             return
-        # Prefer the glTF material texture, then explicit override, then checker
-        asset = load_gltf_asset(mesh_path)
-        gmesh = asset.find_mesh(mesh_name) if asset is not None else None
-        gltf_texture = gmesh.texture if gmesh is not None else None
+        # Prefer the glTF material texture, then explicit override, then checker.
+        # Cache the asset lookup — load_gltf_asset is too expensive per draw.
+        cache_key = (mesh_path, mesh_name)
+        gltf_texture = self._gltf_texture_cache.get(cache_key)
+        if cache_key not in self._gltf_texture_cache:
+            asset = load_gltf_asset(mesh_path)
+            gmesh = asset.find_mesh(mesh_name) if asset is not None else None
+            gltf_texture = gmesh.texture if gmesh is not None else None
+            self._gltf_texture_cache[cache_key] = gltf_texture
+            self._gltf_texture_cache.move_to_end(cache_key)
+            while len(self._gltf_texture_cache) > 64:
+                self._gltf_texture_cache.popitem(last=False)
+        else:
+            self._gltf_texture_cache.move_to_end(cache_key)
         tex = self.get_texture(
             texture_surface if texture_surface is not None else gltf_texture,
             fallback_checker=use_checker_fallback,
@@ -1245,7 +1267,8 @@ class Renderer3D:
         )
 
         self.ctx.enable(moderngl.DEPTH_TEST)
-        self.ctx.disable(moderngl.BLEND)
+        self.ctx.enable(moderngl.BLEND)
+        self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
         if double_sided:
             self.ctx.disable(moderngl.CULL_FACE)
         else:
@@ -1253,6 +1276,7 @@ class Renderer3D:
             self.ctx.front_face = "ccw"
 
         vao.render(moderngl.TRIANGLES)
+        self.ctx.disable(moderngl.BLEND)
 
     def draw_particles(
         self,
@@ -1522,8 +1546,8 @@ class Renderer3D:
             except Exception:
                 pass
         self._texture_cache.clear()
-        self._texture_keys_by_surf_id.clear()
-        self._tracked_surf_ids.clear()
+        self._texture_keys_by_ref.clear()
+        self._tracked_surf_refs.clear()
         for obj in (
             self._white_texture,
             self._checker_texture,
@@ -1537,6 +1561,7 @@ class Renderer3D:
             self.skinned_mesh_program,
             self.skinned_shadow_program,
             self.particle_program,
+            self.ui_program,
         ):
             if obj is not None:
                 try:

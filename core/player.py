@@ -349,7 +349,7 @@ class RuntimePlayer:
                 self.physics3d_system = Physics3DSystem()
         else:
             self.physics3d_system = Physics3DSystem()
-        self.script_system = ScriptSystem()
+        self.script_system = ScriptSystem(hot_reload=EDITOR_MODE)
         self.audio_system = AudioSystem()
         self.network_system = NetworkSystem()
         self.animation_system = AnimationSystem()
@@ -379,6 +379,8 @@ class RuntimePlayer:
             self.use_3d_mode or self.renderer_3d is not None
         )
         self.ui_system.viewport_size = self.render_surface.get_size()
+        self.ui_system.design_size = (self.design_width, self.design_height)
+        self.ui_system.ui_map_design_to_surface = self.render_system.ui_map_design_to_surface
         self.render_system.design_size = (self.design_width, self.design_height)
         self.render_system.set_gpu_renderer(self.gpu_renderer)
         if self.web_mode:
@@ -1102,19 +1104,24 @@ class RuntimePlayer:
             else:
                 raw_dt = min(self.max_frame_dt, clock.tick(240) / 1000.0)
 
-            # Smooth delta time with a rolling average to reduce jitter
+            # Smoothed dt is only used for render-phase systems; the fixed-step
+            # accumulator must see raw_dt or the rolling average adds latency
+            # and slows simulation after frame hitches.
             self._dt_buffer.append(raw_dt)
             frame_dt = sum(self._dt_buffer) / len(self._dt_buffer)
             if self.paused:
                 self.accumulator = 0.0
             else:
-                self.accumulator += frame_dt
+                self.accumulator += raw_dt
             
             # Poll OS input once per render frame; preserve unconsumed edge
-            # triggers across 0-step frames until a simulation substep consumes them.
-            Input.update(accumulate=self._input_pending_step)
+            # triggers across 0-step frames until a simulation substep consumes
+            # them.  While paused no substep runs, so don't accumulate —
+            # otherwise paused input piles up and dumps on resume.
+            accumulate_input = self._input_pending_step and not self.paused
+            Input.update(accumulate=accumulate_input)
             InputMap.update(
-                accumulate=self._input_pending_step,
+                accumulate=accumulate_input,
                 events=Input._last_polled_events,
             )
             self._input_pending_step = True
@@ -1201,7 +1208,14 @@ class RuntimePlayer:
                 self._scene_transition.draw(self.render_surface)
                 DebugOverlay.draw(self.render_surface)
                 self._draw_editor_controls(self.render_surface)
-                self.renderer_3d.draw_overlay_surface(self.render_surface)
+                overlay_dirty = (
+                    getattr(self.render_system, "overlay_dirty", False)
+                    or self._scene_transition.is_active()
+                    or DebugOverlay.enabled
+                    or bool(self._editor_controls)
+                )
+                if overlay_dirty:
+                    self.renderer_3d.draw_overlay_surface(self.render_surface)
                 pygame.display.flip()
             elif self._can_render_direct_gpu() and not self._editor_controls:
                 self._render_frame_direct_gpu(frame_dt, alpha)

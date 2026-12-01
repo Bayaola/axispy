@@ -419,6 +419,26 @@ class InspectorDock(QDockWidget):
         self._rename_sync_timer.setSingleShot(True)
         self._rename_sync_timer.setInterval(150)
         self._rename_sync_timer.timeout.connect(self._flush_hierarchy_rename)
+        # Signature of the last built selection; identical selections skip
+        # the full widget teardown/rebuild (value updates go through
+        # refresh_values -> update_callbacks instead).
+        self._last_selection_signature = None
+
+    @staticmethod
+    def _selection_signature(entities) -> tuple:
+        """Cheap structural fingerprint of the selection for rebuild skipping."""
+        entries = []
+        for e in entities:
+            comp_names = sorted(t.__name__ for t in e.components.keys())
+            extra_names = sorted(type(c).__name__ for c in getattr(e, "_extra_components", ()))
+            entries.append((
+                getattr(e, "id", id(e)),
+                e.name,
+                tuple(comp_names),
+                tuple(extra_names),
+            ))
+        entries.sort(key=lambda item: item[0])
+        return tuple(entries)
 
     def set_entities(self, entities):
         self._flush_hierarchy_rename()
@@ -427,8 +447,13 @@ class InspectorDock(QDockWidget):
             entities = [entities]
         
         self.current_entities = entities or []
+
+        signature = self._selection_signature(self.current_entities)
+        if signature == self._last_selection_signature and self.layout.count() > 0:
+            return
+        self._last_selection_signature = signature
         self.update_callbacks = []
-        
+
         # Clear previous widgets
         while self.layout.count():
             item = self.layout.takeAt(0)
@@ -706,15 +731,15 @@ class InspectorDock(QDockWidget):
         self._mark_viewport_dirty()
 
     def _remove_component_from_selection(self, component_type):
-        if component_type == Transform:
+        if component_type in (Transform, Transform3D):
             return
-        if component_type == CameraComponent:
+        if component_type in (CameraComponent, Camera3D):
             protected = [
                 entity for entity in self.current_entities
-                if self._is_protected_main_camera(entity) and CameraComponent in entity.components
+                if self._is_protected_main_camera(entity, component_type) and component_type in entity.components
             ]
             if protected:
-                QMessageBox.information(self, "Protected Component", "Main Camera CameraComponent cannot be removed. You can deactivate it or give more priority to your custom camera component")
+                QMessageBox.information(self, "Protected Component", f"Main Camera {component_type.__name__} cannot be removed. You can deactivate it or give more priority to your custom camera component")
         if component_type == SpriteRenderer:
             entities_with_collaborator = [
                 entity for entity in self.current_entities
@@ -743,7 +768,7 @@ class InspectorDock(QDockWidget):
             self._mark_viewport_dirty()
             return
         for entity in self.current_entities:
-            if component_type == CameraComponent and self._is_protected_main_camera(entity):
+            if component_type in (CameraComponent, Camera3D) and self._is_protected_main_camera(entity, component_type):
                 continue
             if component_type in entity.components:
                 entity.remove_component(component_type)
@@ -854,13 +879,13 @@ class InspectorDock(QDockWidget):
         down_btn.clicked.connect(lambda _=False, ct=component_type: self._move_component_in_selection(ct, 1))
         remove_btn.clicked.connect(lambda _=False, ct=component_type: self._remove_component_from_selection(ct))
 
-        if component_type == Transform:
+        if component_type in (Transform, Transform3D):
             up_btn.setEnabled(False)
             down_btn.setEnabled(False)
             remove_btn.setEnabled(False)
-        elif component_type == CameraComponent:
+        elif component_type in (CameraComponent, Camera3D):
             removable_exists = any(
-                CameraComponent in entity.components and not self._is_protected_main_camera(entity)
+                component_type in entity.components and not self._is_protected_main_camera(entity, component_type)
                 for entity in self.current_entities
             )
             remove_btn.setEnabled(removable_exists)
@@ -879,12 +904,12 @@ class InspectorDock(QDockWidget):
 
         collapse_btn.toggled.connect(on_collapse_toggled)
 
-    def _is_protected_main_camera(self, entity):
+    def _is_protected_main_camera(self, entity, component_type=CameraComponent):
         if not entity:
             return False
         if entity.name != "Main Camera":
             return False
-        return entity.get_component(CameraComponent) is not None
+        return entity.get_component(component_type) is not None
 
     def update_theme_icons(self):
         """Refresh icons when the theme changes."""

@@ -154,11 +154,28 @@ def _resolve_attr(obj, path: str):
         if current is None:
             # Try component lookup
             if hasattr(obj, "get_component"):
-                from core.components import Transform
-                _component_map = {"transform": Transform}
+                from core.components import Transform, SpriteRenderer
+                from core.components.transform3d import Transform3D
+                from core.components.light import PointLight2D, SpotLight2D
+                from core.components.light3d import (
+                    DirectionalLight3D, PointLight3D, SpotLight3D,
+                )
+                _component_map = {
+                    "transform": Transform,
+                    "transform3d": Transform3D,
+                    "sprite": SpriteRenderer,
+                    "light": (PointLight2D, SpotLight2D,
+                              DirectionalLight3D, PointLight3D, SpotLight3D),
+                }
                 comp_type = _component_map.get(part.lower())
                 if comp_type:
-                    current = obj.get_component(comp_type)
+                    if isinstance(comp_type, tuple):
+                        for ct in comp_type:
+                            current = obj.get_component(ct)
+                            if current is not None:
+                                break
+                    else:
+                        current = obj.get_component(comp_type)
             if current is None:
                 return None, None
     return current, parts[-1]
@@ -237,7 +254,9 @@ class TweenManager:
                 # Loop handling
                 if tw.loops == -1 or tw.loop_count < tw.loops:
                     tw.loop_count += 1
-                    tw.elapsed = 0.0
+                    # Preserve overshoot so the next loop starts mid-easing
+                    # curve position instead of snapping back to t=0.
+                    tw.elapsed -= tw.duration
                     if tw.yoyo:
                         tw._forward = not tw._forward
                     still_alive.append(tw)

@@ -29,6 +29,10 @@ class UISystem(System):
         # reports in (design resolution or window size). Used for world-space
         # UI ray picking.
         self.viewport_size = (1280, 720)
+        # Design resolution + design->surface mapping flag, mirroring
+        # RenderSystem so hit rects match rendered widget positions.
+        self.design_size = None
+        self.ui_map_design_to_surface = False
 
         # Initialize font for size calculations if needed
         if not pygame.font.get_init():
@@ -76,11 +80,16 @@ class UISystem(System):
         # plus world-space UI entities handled via ray picking below)
         if self.world:
             cached_ui = set(self.world.get_entities_with(UIComponent))
-            ui_entities = [entity for entity in entities if entity in cached_ui]
+            ui_entities = [
+                entity for entity in entities
+                if entity in cached_ui and entity.is_visible()
+            ]
         else:
             ui_entities = []
             for e in entities:
-                if any(isinstance(c, UIComponent) for c in e.components.values()):
+                if e.is_visible() and any(
+                    isinstance(c, UIComponent) for c in e.components.values()
+                ):
                     ui_entities.append(e)
 
         # World-space UI ray picking (3D scenes, mode="world")
@@ -228,8 +237,9 @@ class UISystem(System):
                     max_row_w = max(max_row_w, w)
                     
                 elif grid:
-                    col = i % grid.columns
-                    row = i // grid.columns
+                    cols = max(1, int(grid.columns or 1))
+                    col = i % cols
+                    row = i // cols
                     
                     if col == 0 and i > 0:
                         current_x = start_x
@@ -409,7 +419,8 @@ class UISystem(System):
         nearest hit entity (stored under the ``"__nearest__"`` key)."""
         candidates = [
             e for e in ui_entities
-            if self._is_world_ui(e)
+            if e.is_visible()
+            and self._is_world_ui(e)
             and any(e.get_component(t) is not None for t in self._INTERACTIVE_UI_TYPES)
         ]
         if not candidates:
@@ -443,7 +454,21 @@ class UISystem(System):
             return None
         w = width * transform.scale_x
         h = height * transform.scale_y
-        return pygame.Rect(transform.x, transform.y, w, h)
+        x, y = transform.x, transform.y
+        # When the renderer maps design-resolution UI onto a differently-sized
+        # surface (3D mode), hit rects must be scaled the same way or clicks
+        # land offset from the visible widget.
+        if self.ui_map_design_to_surface and self.design_size:
+            dw, dh = self.design_size
+            vw, vh = self.viewport_size
+            if dw > 0 and dh > 0 and (vw, vh) != (dw, dh):
+                sx = vw / dw
+                sy = vh / dh
+                return pygame.Rect(
+                    int(x * sx), int(y * sy),
+                    max(1, int(w * sx)), max(1, int(h * sy)),
+                )
+        return pygame.Rect(x, y, w, h)
 
     def _handle_button(self, entity, btn, transform, mouse_pos, mouse_pressed, handled_click,
                        hovered_override=None):

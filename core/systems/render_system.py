@@ -1,6 +1,7 @@
 from __future__ import annotations
 from collections import OrderedDict
 import math
+import weakref
 import pygame
 from core.ecs import System, Entity
 from core.components.transform import Transform
@@ -39,18 +40,26 @@ class RenderSystem(System):
         self.interpolation_alpha = 1.0
         self._sorted_entities_cache = None
         self._sort_entity_count: int = -1
+        self._sort_entity_version: int = -1
         self._sort_layer_snapshot: list | None = None
         self._sort_layer_version: int = -1
         self._ui_entity_cache: set | None = None
         self._ui_cache_entity_count: int = -1
+        self._ui_cache_entity_version: int = -1
+        self._ui_cache_component_version: int = -1
         self._cached_surface_size = self._surface_size()
         self._font_cache: dict[tuple, pygame.font.Font] = {}
         self._text_surface_cache: OrderedDict[tuple, pygame.Surface] = OrderedDict()
         self._text_surface_cache_max: int = 256
         self._sprite_scale_cache: OrderedDict[tuple, pygame.Surface] = OrderedDict()
         self._sprite_scale_cache_max: int = 512
+        self._flip_cache: OrderedDict[tuple, pygame.Surface] = OrderedDict()
+        self._flip_cache_max: int = 256
         self.smooth_present = True
         self.gpu_renderer = None
+        # Set True whenever this system draws onto its surface during a frame;
+        # the runtime uses it to skip the costly 3D overlay texture upload.
+        self.overlay_dirty = False
 
     def set_gpu_renderer(self, gpu_renderer) -> None:
         """Attach (or detach) an SDL2 GPURenderer backend."""
@@ -84,7 +93,9 @@ class RenderSystem(System):
 
     def _get_scaled_surface(self, src: pygame.Surface, width: int, height: int) -> pygame.Surface:
         """Return an LRU-cached scaled copy of *src*."""
-        key = (id(src), int(width), int(height))
+        # Key by weakref rather than id(): a recycled id() must never alias a
+        # different surface's scaled copy.
+        key = (weakref.ref(src), int(width), int(height))
         cached = self._sprite_scale_cache.get(key)
         if cached is not None:
             self._sprite_scale_cache.move_to_end(key)
@@ -94,6 +105,19 @@ class RenderSystem(System):
         if len(self._sprite_scale_cache) > self._sprite_scale_cache_max:
             self._sprite_scale_cache.popitem(last=False)
         return scaled
+
+    def _get_flipped_surface(self, src: pygame.Surface, flip_x: bool, flip_y: bool) -> pygame.Surface:
+        """LRU-cached horizontal/vertical flip (unlike rotate, flags repeat)."""
+        key = (weakref.ref(src), bool(flip_x), bool(flip_y))
+        cached = self._flip_cache.get(key)
+        if cached is not None:
+            self._flip_cache.move_to_end(key)
+            return cached
+        flipped = pygame.transform.flip(src, flip_x, flip_y)
+        self._flip_cache[key] = flipped
+        if len(self._flip_cache) > self._flip_cache_max:
+            self._flip_cache.popitem(last=False)
+        return flipped
 
     def invalidate_sort_cache(self):
         """Invalidate cached layer-sorted entities (called when layers or entity layers change)."""
@@ -107,9 +131,11 @@ class RenderSystem(System):
         current_count = len(entities)
         current_layers = getattr(self.world, "layers", None) if self.world else None
         current_layer_version = getattr(self.world, "_layer_version", 0) if self.world else 0
+        current_entity_version = getattr(self.world, "_entity_version", 0) if self.world else 0
         if (
             self._sorted_entities_cache is not None
             and current_count == self._sort_entity_count
+            and current_entity_version == self._sort_entity_version
             and current_layer_version == self._sort_layer_version
             and current_layers == self._sort_layer_snapshot
         ):
@@ -120,12 +146,14 @@ class RenderSystem(System):
         else:
             self._sorted_entities_cache = list(entities)
         self._sort_entity_count = current_count
+        self._sort_entity_version = current_entity_version
         self._sort_layer_snapshot = list(current_layers) if current_layers is not None else None
         self._sort_layer_version = current_layer_version
         return self._sorted_entities_cache
 
     def update(self, dt: float, entities: list[Entity]):
         self.interpolation_alpha = max(0.0, min(1.0, float(self.interpolation_alpha)))
+        self.overlay_dirty = False
         self._cached_surface_size = self._surface_size()
         for camera_view in self.get_camera_views(entities, dt):
             self._render_camera_view(camera_view, entities)
@@ -142,7 +170,14 @@ class RenderSystem(System):
     def _get_ui_entities(self, entities: list[Entity]) -> list[Entity]:
         if self.world:
             current_count = len(entities)
-            if self._ui_entity_cache is not None and current_count == self._ui_cache_entity_count:
+            current_entity_version = getattr(self.world, "_entity_version", 0)
+            current_component_version = getattr(self.world, "_physics_cache_version", 0)
+            if (
+                self._ui_entity_cache is not None
+                and current_count == self._ui_cache_entity_count
+                and current_entity_version == self._ui_cache_entity_version
+                and current_component_version == self._ui_cache_component_version
+            ):
                 ui_entity_set = self._ui_entity_cache
             else:
                 ui_entity_set = set()
@@ -153,6 +188,8 @@ class RenderSystem(System):
                         ui_entity_set.update(cached)
                 self._ui_entity_cache = ui_entity_set
                 self._ui_cache_entity_count = current_count
+                self._ui_cache_entity_version = current_entity_version
+                self._ui_cache_component_version = current_component_version
             if not ui_entity_set:
                 return []
             sorted_all = self._get_sorted_entities(entities)
@@ -190,12 +227,14 @@ class RenderSystem(System):
         # Render UI components in screen space (overlay)
         # Using Transform as screen coordinates (pixels)
         # When viewport_rect is provided, UI is mapped into that rect (editor WYSIWYG)
+        # Returns True when UI entities were drawn (callers use this to know the
+        # surface changed after any GPU readback).
         if not pygame.font.get_init():
             pygame.font.init()
 
         sorted_entities = self._get_ui_entities(entities)
         if not sorted_entities:
-            return
+            return False
 
         # Compute mapping factors
         design_w, design_h = self._get_design_size()
@@ -229,6 +268,7 @@ class RenderSystem(System):
             rotation = transform_values[2]
             scale_x = transform_values[3]
             scale_y = transform_values[4]
+            self.overlay_dirty = True
 
             # Rotated entities are rasterized to a temp surface first so all
             # widgets rotate together about the entity's center.
@@ -367,6 +407,7 @@ class RenderSystem(System):
 
         if viewport_rect:
             self.surface.set_clip(clip_backup)
+        return True
 
     def _get_design_size(self):
         if self.design_size:
@@ -657,7 +698,7 @@ class RenderSystem(System):
             flip_x = transform_values[3] < 0
             flip_y = transform_values[4] < 0
             if flip_x or flip_y:
-                image = pygame.transform.flip(image, flip_x, flip_y)
+                image = self._get_flipped_surface(image, flip_x, flip_y)
             relative_rotation = transform_values[2] - cam_rotation
             if relative_rotation != 0:
                 image = pygame.transform.rotate(image, -relative_rotation)
@@ -667,6 +708,7 @@ class RenderSystem(System):
         # P11-5: Batch all sprite blits in a single call
         if _blit_sequence:
             self.surface.blits(_blit_sequence, doreturn=False)
+            self.overlay_dirty = True
         self._render_particles_layer(camera_view, entities, ParticleEmitterComponent.LAYER_FRONT)
         self.surface.set_clip(clip_backup)
 
@@ -1008,10 +1050,19 @@ class RenderSystem(System):
                         color = (150, 150, 150)
                     font_size = max(8, int(24 * min_scale))
                     text_surf = self._get_text_surface(None, font_size, text_str, color)
+                    text_x = int(round(x + 5 * sx))
+                    text_y = int(round(y + (h - text_surf.get_height()) * 0.5))
                     gpu.draw_sprite(
                         text_surf,
-                        pygame.Rect(int(round(x + 5 * sx)), int(round(y + (h - text_surf.get_height()) * 0.5)), text_surf.get_width(), text_surf.get_height()),
+                        pygame.Rect(text_x, text_y, text_surf.get_width(), text_surf.get_height()),
                     )
+                    if inp.is_focused and inp.cursor_visible:
+                        caret_x = text_x + text_surf.get_width() + max(1, int(round(sx)))
+                        caret_w = max(1, int(round(2 * min_scale)))
+                        gpu.fill_rect(
+                            pygame.Rect(caret_x, int(round(y + 4 * sy)), caret_w, max(1, int(round(h - 8 * sy)))),
+                            inp.text_color,
+                        )
 
                 slider = comps.get(SliderComponent)
                 if slider:
@@ -1322,6 +1373,7 @@ class RenderSystem(System):
             alive = state["alive"]
             if alive <= 0:
                 continue
+            self.overlay_dirty = True
 
             # Local refs for hot loop
             s_x = state["x"]; s_y = state["y"]

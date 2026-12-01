@@ -103,6 +103,8 @@ class SteeringSystem(System):
         flocking_radii: list[float] = []
         agent_max_radii: list[float] = []
         for entity in agents:
+            if not entity.is_logic_processing():
+                continue
             agent = entity.get_component(SteeringAgentComponent)
             if not agent:
                 continue

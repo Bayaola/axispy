@@ -183,9 +183,11 @@ class TestRun:
         result = env.run(
             threading.Event(), "Ubuntu", "echo hello", str(tmp_path / "r.log")
         )
-        assert captured["argv"][:7] == [
-            "wsl.exe", "-d", "Ubuntu", "-u", "root", "--", "bash",
+        # Builds run as the WSL default (unprivileged) user, not root.
+        assert captured["argv"][:5] == [
+            "wsl.exe", "-d", "Ubuntu", "--", "bash",
         ]
+        assert "-u" not in captured["argv"]
         assert captured["argv"][-1] == "echo hello"
         assert result["returncode"] == 0
 
@@ -227,7 +229,9 @@ class TestBuild:
         )
 
         argv = captured["argv"]
-        assert argv[:7] == ["wsl.exe", "-d", "Ubuntu", "-u", "root", "--", "bash"]
+        # Builds run as the WSL default (unprivileged) user, not root.
+        assert argv[:5] == ["wsl.exe", "-d", "Ubuntu", "--", "bash"]
+        assert "-u" not in argv
         script = argv[-1]
         assert "safe.directory" in script
         assert "buildozer android release" in script

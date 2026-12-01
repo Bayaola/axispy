@@ -17,7 +17,7 @@ from core.logger import get_logger
 
 _logger = get_logger("ai.chat")
 
-_SYSTEM_PROMPT = """You are an AI assistant integrated into the AxisPy 2D game engine editor.
+_SYSTEM_PROMPT = """You are an AI assistant integrated into the AxisPy 2D/3D game engine editor.
 Your role is to help users script their games, understand the engine API, debug issues, and suggest best practices.
 
 Rules:

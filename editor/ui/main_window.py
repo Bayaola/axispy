@@ -73,6 +73,10 @@ class MainWindow(QMainWindow):
         self._last_launch_handle = None
         self.plugin_manager = PluginManager()
         self.plugin_manager.load_all_plugins()
+        if self.plugin_manager.load_errors:
+            # Defer until the event loop is up so the dialog isn't modal
+            # during __init__.
+            QTimer.singleShot(500, self._report_plugin_load_errors)
         self._logger = get_logger("editor")
         self._ai_scene_bridge = _AISceneBridge(self)
 
@@ -545,9 +549,51 @@ class MainWindow(QMainWindow):
             
             self.load_last_opened_scene()
 
+    def _report_plugin_load_errors(self):
+        """Show a non-blocking summary of plugins that failed to load."""
+        errors = getattr(getattr(self, "plugin_manager", None), "load_errors", None)
+        if not errors:
+            return
+        lines = "\n".join(f"• {name}: {reason}" for name, reason in sorted(errors.items()))
+        QMessageBox.warning(
+            self,
+            "Plugin Load Errors",
+            f"{len(errors)} plugin(s) could not be loaded:\n\n{lines}\n\n"
+            "Check the plugin's plugin.json manifest and module for errors.",
+        )
+
+    def _confirm_discard_scene_changes(self) -> bool:
+        """Prompt before discarding scene changes. Returns True to proceed."""
+        um = getattr(self, "undo_manager", None)
+        has_changes = bool(um and (um.undo_stack or um.redo_stack))
+        if not has_changes:
+            return True
+        ret = QMessageBox.question(
+            self,
+            "Unsaved Changes",
+            "The current scene has unsaved changes. Save before continuing?",
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if ret == QMessageBox.StandardButton.Cancel:
+            return False
+        if ret == QMessageBox.StandardButton.Save:
+            return bool(self.save_scene())
+        return True
+
+    def _reset_undo_stack(self):
+        um = getattr(self, "undo_manager", None)
+        if um is not None:
+            um.undo_stack.clear()
+            um.redo_stack.clear()
+
     def new_scene(self):
         if not self.project_path:
             QMessageBox.warning(self, "Warning", "Please create or open a project first.")
+            return
+        if not self._confirm_discard_scene_changes():
             return
 
         project_mode = str(getattr(self, "project_config", {}).get("mode", "")).lower()
@@ -561,6 +607,7 @@ class MainWindow(QMainWindow):
         self.scene = Scene("New Scene", dimension=dimension)
         self.scene.ensure_main_camera()
         self.current_scene_path = None
+        self._reset_undo_stack()
         
         # Re-link viewport
         self.viewport.bind_scene(self.scene)
@@ -580,6 +627,8 @@ class MainWindow(QMainWindow):
             self.save_scene()
         elif current_index == 1: # Script tab
             self.script_editor.save_file()
+        elif current_index == 2: # Animation Editor tab
+            self.animation_editor.save_current()
 
     def save_scene(self):
         if not self.project_path:
@@ -613,6 +662,11 @@ class MainWindow(QMainWindow):
              
         file_path, _ = QFileDialog.getOpenFileName(self, "Open Scene", self.project_path, "Scene Files (*.scn)")
         if file_path:
+            if file_path == self.current_scene_path:
+                self._load_scene_from_path(file_path, show_error=True)
+                return
+            if not self._confirm_discard_scene_changes():
+                return
             self._load_scene_from_path(file_path, show_error=True)
 
     def create_empty_entity(self):
@@ -975,6 +1029,7 @@ class MainWindow(QMainWindow):
                 
                 self.load_project_settings()
                 self._persist_last_opened_scene(file_path)
+                self._reset_undo_stack()
                 print(f"Scene loaded from {file_path}")
             return True
         except Exception as e:
@@ -1301,6 +1356,8 @@ class MainWindow(QMainWindow):
                 pid=handle.process.pid
             )
             self.statusBar().showMessage(f"Runtime launched (PID {handle.process.pid})", 4000)
+            # Poll periodically: script crashes can happen long after the
+            # first 500 ms, so keep checking until the process exits.
             QTimer.singleShot(500, self._check_runtime_process_health)
         except Exception as error:
             self._logger.error("Runtime launch failed", scene_name=scene_name, error=str(error))
@@ -1345,6 +1402,8 @@ class MainWindow(QMainWindow):
             return
         process = handle.process
         if process.poll() is None:
+            # Still running — check again later for delayed script crashes.
+            QTimer.singleShot(1000, self._check_runtime_process_health)
             return
         
         # Check if process exited with an error
@@ -1361,12 +1420,26 @@ class MainWindow(QMainWindow):
         # Process exited with error
         handle.close_logs()
         error_details = ""
-        try:
-            if os.path.exists(handle.report_stderr_path):
-                with open(handle.report_stderr_path, "r", encoding="utf-8") as file:
+        stderr_path = getattr(handle, "report_stderr_path", "") or ""
+        if not getattr(handle, "use_pipe", False) and stderr_path and os.path.exists(stderr_path):
+            try:
+                with open(stderr_path, "r", encoding="utf-8") as file:
                     error_details = file.read(1000).strip()
-        except Exception:
-            error_details = ""
+            except Exception:
+                error_details = ""
+        elif getattr(handle, "use_pipe", False):
+            # Pipe mode writes no report file; stderr was streamed to the
+            # console dock, so recover the tail from its entry buffer.
+            try:
+                entries = getattr(self.console_dock, "_log_entries", [])
+                tail = "".join(
+                    e.get("text", "")
+                    for e in entries[-60:]
+                    if "[PLAYER ERROR]" in e.get("text", "")
+                )
+                error_details = tail[-2000:].strip()
+            except Exception:
+                error_details = ""
         self._logger.error(
             "Runtime exited with error",
             return_code=process.returncode,

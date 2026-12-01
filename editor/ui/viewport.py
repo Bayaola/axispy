@@ -1,5 +1,6 @@
 import pygame
 import math
+import time
 import numpy as np
 from types import SimpleNamespace
 from PyQt6.QtWidgets import QWidget, QPushButton, QVBoxLayout, QHBoxLayout, QLabel
@@ -12,6 +13,7 @@ from core.systems import (
     Animation3DSystem, Particle3DSystem,
 )
 from core.systems.physics_system import PhysicsSystem
+from core.systems.physics3d_system import Physics3DSystem
 from core.systems.script_system import ScriptSystem
 from core.systems.audio_system import AudioSystem
 from core.systems.network_system import NetworkSystem
@@ -246,6 +248,10 @@ class PygameViewport(QWidget):
         self._pie_input_provider = _ViewportInputProvider(self)
         self._pie_input_pending_step: bool = False
         self._dirty: bool = True
+        # True when CPU-side overlays (gizmo, selection, icons, UI) were drawn
+        # onto self.surface after the 3D FBO readback — paintEvent must then
+        # use the surface pixels, not the stale last_frame_rgb buffer.
+        self._cpu_overlay_drawn: bool = False
 
         # Tilemap edit state
         self.tilemap_edit_mode = False
@@ -634,6 +640,7 @@ class PygameViewport(QWidget):
         self.render_system.ui_map_design_to_surface = (
             getattr(scene, "dimension", "2d") == "3d"
         )
+        self.ui_system.ui_map_design_to_surface = self.render_system.ui_map_design_to_surface
         self.apply_scene_view_state(getattr(scene, "editor_view_state", {}))
         self.mark_dirty()
 
@@ -998,13 +1005,24 @@ class PygameViewport(QWidget):
             InputMap.load_from_config(self.project_config)
         # Attach runtime systems for simulation (matching RuntimePlayer parity)
         self._sim_physics_system = PhysicsSystem()
+        self._sim_physics3d_system = None
+        if getattr(self.scene, "dimension", "2d") == "3d":
+            gravity_cfg = self.project_config.get("physics3d", {})
+            gravity = None
+            if isinstance(gravity_cfg, dict):
+                g = gravity_cfg.get("gravity")
+                if isinstance(g, (list, tuple)) and len(g) >= 3:
+                    gravity = Vector3(float(g[0]), float(g[1]), float(g[2]))
+            self._sim_physics3d_system = (
+                Physics3DSystem(gravity=gravity) if gravity is not None else Physics3DSystem()
+            )
         self._sim_script_system = ScriptSystem()
         self._sim_audio_system = AudioSystem()
         self._sim_network_system = NetworkSystem()
         self._sim_steering_system = SteeringSystem()
         self._sim_timer_system = TimerSystem()
         self._sim_event_dispatch = EventDispatchSystem()
-        for sys_inst in (
+        sim_systems = [
             self._sim_physics_system,
             self._sim_script_system,
             self._sim_audio_system,
@@ -1012,7 +1030,10 @@ class PygameViewport(QWidget):
             self._sim_steering_system,
             self._sim_timer_system,
             self._sim_event_dispatch,
-        ):
+        ]
+        if self._sim_physics3d_system is not None:
+            sim_systems.insert(1, self._sim_physics3d_system)
+        for sys_inst in sim_systems:
             self.scene.world.add_system(sys_inst)
         # Configure PIE input bridging
         self._pie_pressed_keys.clear()
@@ -1036,6 +1057,7 @@ class PygameViewport(QWidget):
         self.lighting_system.editor_camera_y = None
         self.lighting_system.editor_camera_zoom = None
         self._sim_accumulator = 0.0
+        self._last_sim_frame_time = time.monotonic()
         self.simulating = True
         self.mark_dirty()
         self.setFocus()
@@ -1064,6 +1086,7 @@ class PygameViewport(QWidget):
         # Remove runtime systems
         for sys_inst in (
             self._sim_physics_system,
+            self._sim_physics3d_system,
             self._sim_script_system,
             self._sim_audio_system,
             self._sim_network_system,
@@ -1074,6 +1097,7 @@ class PygameViewport(QWidget):
             if sys_inst is not None:
                 self.scene.world.remove_system(sys_inst)
         self._sim_physics_system = None
+        self._sim_physics3d_system = None
         self._sim_script_system = None
         self._sim_audio_system = None
         self._sim_network_system = None
@@ -1113,7 +1137,10 @@ class PygameViewport(QWidget):
         # P11-10: Simulation mode — run full game loop with synced input
         if self.simulating and self.scene:
             self.surface.fill(self.bg_color)
-            dt = 1.0 / 60.0
+            now = time.monotonic()
+            dt = now - getattr(self, "_last_sim_frame_time", now)
+            self._last_sim_frame_time = now
+            dt = min(max(dt, 0.0), 0.25)
             self._sim_accumulator += dt
             Input.update(accumulate=self._pie_input_pending_step)
             InputMap.update(
@@ -1133,6 +1160,7 @@ class PygameViewport(QWidget):
 
             alpha = self._sim_accumulator / self._sim_fixed_dt
             self.render_system.design_size = self.game_resolution if hasattr(self, 'game_resolution') and self.game_resolution else None
+            self.ui_system.design_size = self.render_system.design_size
             self.scene.world.render(dt, alpha)
             self.update()
             return
@@ -1143,6 +1171,7 @@ class PygameViewport(QWidget):
         if not force and not self._dirty:
             return
         self._dirty = False
+        self._cpu_overlay_drawn = False
 
         # Clear with background color
         self.surface.fill(self.bg_color)
@@ -1150,6 +1179,7 @@ class PygameViewport(QWidget):
         # Update scene (with UI rendering deferred)
         self.render_system.skip_ui_render = True
         self.render_system.design_size = self.game_resolution if hasattr(self, 'game_resolution') and self.game_resolution else None
+        self.ui_system.design_size = self.render_system.design_size
         # Sync lighting system with editor camera
         self.lighting_system.editor_camera_x = self.camera_x
         self.lighting_system.editor_camera_y = self.camera_y
@@ -1168,7 +1198,8 @@ class PygameViewport(QWidget):
         if is_3d:
             if self.scene:
                 rect = pygame.Rect(0, 0, self.surface.get_width(), self.surface.get_height())
-                self.render_system.render_ui(self.scene.world.entities, viewport_rect=rect)
+                if self.render_system.render_ui(self.scene.world.entities, viewport_rect=rect):
+                    self._cpu_overlay_drawn = True
         elif hasattr(self, 'game_resolution') and self.game_resolution:
             tl_x, tl_y = self._world_to_screen(0.0, 0.0)
             br_x, br_y = self._world_to_screen(float(self.game_resolution[0]), float(self.game_resolution[1]))
@@ -1187,6 +1218,7 @@ class PygameViewport(QWidget):
         primary_capture_polygon = self._get_primary_camera_capture_polygon()
         if primary_capture_polygon:
             pygame.draw.polygon(self.surface, (255, 210, 80), primary_capture_polygon, 2)
+            self._cpu_overlay_drawn = True
 
         # Draw selection bounding box
         for entity in self.selected_entities:
@@ -1230,6 +1262,7 @@ class PygameViewport(QWidget):
                 rect = pygame.Rect(0, 0, int(final_w), int(final_h))
                 rect.center = (int(screen_x), int(screen_y))
                 pygame.draw.rect(self.surface, color, rect, 2)
+                self._cpu_overlay_drawn = True
 
         # Screen-space UI in 3D scenes gets a 2D selection rect matching its
         # exact widget bounds (the 3D wireframe skips overlay UI).
@@ -1261,9 +1294,11 @@ class PygameViewport(QWidget):
                 rect = pygame.Rect(0, 0, int(fw), int(fh))
                 rect.center = (int(cx), int(cy))
                 pygame.draw.rect(self.surface, (0, 255, 0), rect, 2)
+                self._cpu_overlay_drawn = True
 
         if self.physics_debug_mode:
             self._draw_physics_debug()
+            self._cpu_overlay_drawn = True
 
         # Draw helper-entity icons (cameras, lights, sounds, ...)
         self._draw_entity_icons()
@@ -1275,8 +1310,11 @@ class PygameViewport(QWidget):
                 self.screen_gizmo.set_targets(screen_ui)
                 sx, sy = self._ui_viewport_scale()
                 self.screen_gizmo.render(self.surface, sx, sy)
+                self._cpu_overlay_drawn = True
             else:
                 self.gizmo3d.set_targets(self.selected_entities)
+                if self.gizmo3d.targets:
+                    self._cpu_overlay_drawn = True
                 view, proj, eye, w, h = self._get_editor_camera_3d_matrices()
                 self.gizmo3d.render(self.surface, view, proj, w, h, eye)
         else:
@@ -1286,6 +1324,7 @@ class PygameViewport(QWidget):
         # Tilemap overlays (grid + hover) in editor mode
         if self.tilemap_edit_mode:
             self._draw_tilemap_overlay()
+            self._cpu_overlay_drawn = True
         
         # Trigger PyQt repaint
         self.update()
@@ -1327,6 +1366,7 @@ class PygameViewport(QWidget):
 
             rect = icon.get_rect(center=(int(sx), int(sy)))
             self.surface.blit(icon, rect)
+            self._cpu_overlay_drawn = True
 
             if entity in selected:
                 pygame.draw.rect(
@@ -1571,12 +1611,21 @@ class PygameViewport(QWidget):
         super().resizeEvent(event)
 
     def paintEvent(self, event):
-        # Convert pygame surface to QImage
         w, h = self.surface.get_width(), self.surface.get_height()
-        # Use tostring to ensure consistent format
-        data = pygame.image.tostring(self.surface, 'RGB')
-        # QImage needs bytesPerLine for packed RGB data (width * 3)
-        image = QImage(data, w, h, w * 3, QImage.Format.Format_RGB888)
+        # Fast path: wrap the renderer's RGB readback buffer directly (no copy).
+        rgb = getattr(self.render3d_system, "last_frame_rgb", None) if self.render3d_system else None
+        # The RGB buffer only contains the FBO scene — it predates any CPU
+        # overlays (gizmo, selection, icons, UI) drawn onto the surface this
+        # frame, so it can't be used when overlays were drawn.
+        if (rgb is not None and rgb.shape[0] == h and rgb.shape[1] == w
+                and not getattr(self, "_cpu_overlay_drawn", False)):
+            self._frame_rgb_buf = rgb  # keep buffer alive for QImage
+            image = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888)
+        else:
+            # Use tostring to ensure consistent format
+            data = pygame.image.tostring(self.surface, 'RGB')
+            # QImage needs bytesPerLine for packed RGB data (width * 3)
+            image = QImage(data, w, h, w * 3, QImage.Format.Format_RGB888)
         
         # Draw onto the widget
         painter = QPainter(self)
@@ -3112,7 +3161,8 @@ class PygameViewport(QWidget):
             self.set_gizmo_mode(Gizmo.MODE_TRANSLATE)
         elif event.key() == Qt.Key.Key_R:
             self.set_gizmo_mode(Gizmo.MODE_ROTATE)
-        elif event.key() == Qt.Key.Key_S:
+        elif event.key() == Qt.Key.Key_S and not self._is_3d_scene():
+            # 'S' is fly-camera backward in 3D scenes; don't hijack it for scale.
             self.set_gizmo_mode(Gizmo.MODE_SCALE)
                 
         super().keyPressEvent(event)
@@ -3144,7 +3194,8 @@ class PygameViewport(QWidget):
             return False
         if entity.name != "Main Camera":
             return False
-        return entity.get_component(CameraComponent) is not None
+        return (entity.get_component(CameraComponent) is not None
+                or entity.get_component(Camera3D) is not None)
 
     def capture_start_states(self):
         self.transform_start_states = []
