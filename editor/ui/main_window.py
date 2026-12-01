@@ -44,6 +44,7 @@ class _AISceneBridge(QObject):
     """Thread-safe bridge for AI tool scene reloads, script reloads, and live scene mutations."""
     reload_requested = pyqtSignal(str)
     mutate_requested = pyqtSignal(str, dict, object)
+    runtime_requested = pyqtSignal(str, dict, object)
     script_modified = pyqtSignal(str)
 
     def __init__(self, main_window: "MainWindow"):
@@ -51,6 +52,7 @@ class _AISceneBridge(QObject):
         self._main_window = main_window
         self.reload_requested.connect(main_window._reload_scene_from_ai, Qt.ConnectionType.QueuedConnection)
         self.mutate_requested.connect(main_window._apply_ai_scene_mutation, Qt.ConnectionType.BlockingQueuedConnection)
+        self.runtime_requested.connect(main_window._handle_ai_runtime_request, Qt.ConnectionType.BlockingQueuedConnection)
         self.script_modified.connect(main_window._on_ai_script_modified, Qt.ConnectionType.QueuedConnection)
 
     def mutate(self, op: str, payload: dict) -> dict:
@@ -60,6 +62,14 @@ class _AISceneBridge(QObject):
         else:
             self.mutate_requested.emit(op, payload, result_box)
         return result_box.get("result", {"error": "Scene mutation failed."})
+
+    def runtime_request(self, action: str, payload: dict) -> dict:
+        result_box: dict = {}
+        if QThread.currentThread() == self.thread():
+            self._main_window._handle_ai_runtime_request(action, payload or {}, result_box)
+        else:
+            self.runtime_requested.emit(action, payload or {}, result_box)
+        return result_box.get("result", {"error": "Runtime request failed."})
 
 
 class MainWindow(QMainWindow):
@@ -980,6 +990,7 @@ class MainWindow(QMainWindow):
         )
         self.chat_manager.tool_executor.set_scene_reload_callback(self._ai_scene_bridge.reload_requested.emit)
         self.chat_manager.tool_executor.set_scene_mutator(self._ai_scene_bridge.mutate)
+        self.chat_manager.tool_executor.set_runtime_handler(self._ai_scene_bridge.runtime_request)
         self.chat_manager.tool_executor.set_script_modified_callback(self._ai_scene_bridge.script_modified.emit)
 
         # Configure AI asset generation (sprites, sfx, music) from the same ai config
@@ -1057,9 +1068,6 @@ class MainWindow(QMainWindow):
                 if not entity_name:
                     result_box["result"] = {"error": "Entity name is required."}
                     return
-                if world.get_entity_by_name(entity_name):
-                    result_box["result"] = {"error": f"Entity '{entity_name}' already exists."}
-                    return
 
                 parent = None
                 parent_name = payload.get("parent_name")
@@ -1068,6 +1076,52 @@ class MainWindow(QMainWindow):
                     if not parent:
                         result_box["result"] = {"error": f"Parent entity '{parent_name}' not found."}
                         return
+
+                prefab_path = payload.get("prefab_path")
+                if prefab_path:
+                    pfull = prefab_path if os.path.isabs(prefab_path) else os.path.join(
+                        self.project_path or "", prefab_path)
+                    try:
+                        if self.project_path:
+                            root = os.path.abspath(self.project_path)
+                            if os.path.commonpath([root, os.path.abspath(pfull)]) != root:
+                                raise ValueError("outside project")
+                    except ValueError:
+                        result_box["result"] = {"error": f"Invalid prefab path: {prefab_path}"}
+                        return
+                    try:
+                        with open(pfull, "r", encoding="utf-8") as f:
+                            prefab_json = f.read()
+                    except Exception as e:
+                        result_box["result"] = {"error": f"Failed to read prefab: {e}"}
+                        return
+                    entity = SceneSerializer.entity_from_json(prefab_json, world)
+                    if entity is None:
+                        result_box["result"] = {"error": f"Failed to instantiate prefab '{prefab_path}'."}
+                        return
+                    entity.name = self.hierarchy_dock.get_unique_name(entity_name, parent)
+                    pl = payload.get("layer")
+                    if pl and pl != "Default":
+                        entity.layer = pl
+                    for g in payload.get("groups") or []:
+                        entity.add_group(g)
+                    for t in payload.get("tags") or []:
+                        entity.add_tag(t)
+                    if parent is not None:
+                        parent.add_child(entity)
+                    self.hierarchy_dock.refresh()
+                    self.viewport.mark_dirty()
+                    result_box["result"] = {
+                        "success": True,
+                        "entity_name": entity.name,
+                        "id": entity.id,
+                        "message": f"Entity '{entity.name}' created from prefab '{prefab_path}'.",
+                    }
+                    return
+
+                if world.get_entity_by_name(entity_name):
+                    result_box["result"] = {"error": f"Entity '{entity_name}' already exists."}
+                    return
 
                 entity = world.create_entity(entity_name)
                 entity.layer = payload.get("layer", "Default") or "Default"
@@ -1149,6 +1203,181 @@ class MainWindow(QMainWindow):
                 result_box["result"] = {
                     "success": True,
                     "message": f"Component '{comp_name}' on '{entity_name}' modified.",
+                }
+                return
+
+            if op == "remove_component":
+                entity_name = payload.get("entity_name", "")
+                comp_name = payload.get("component_name", "")
+                entity = world.get_entity_by_name(entity_name)
+                if not entity:
+                    result_box["result"] = {"error": f"Entity '{entity_name}' not found."}
+                    return
+                if comp_name in ("Transform", "Transform3D"):
+                    result_box["result"] = {"error": "Transform components cannot be removed."}
+                    return
+                target_type = None
+                for comp in entity.all_components():
+                    if type(comp).__name__ == comp_name:
+                        target_type = type(comp)
+                        break
+                if target_type is None:
+                    result_box["result"] = {"error": f"Component '{comp_name}' not found on '{entity_name}'."}
+                    return
+                entity.remove_component(target_type)
+                self.hierarchy_dock.refresh()
+                if entity in self.inspector_dock.current_entities:
+                    self.inspector_dock.set_entities(list(self.inspector_dock.current_entities))
+                elif not self.inspector_dock.current_entities:
+                    self.inspector_dock.set_entities([entity])
+                self.viewport.mark_dirty()
+                result_box["result"] = {
+                    "success": True,
+                    "message": f"Component '{comp_name}' removed from '{entity_name}'.",
+                }
+                return
+
+            if op == "delete_entity":
+                entity_name = payload.get("entity_name", "")
+                entity = world.get_entity_by_name(entity_name)
+                if not entity:
+                    result_box["result"] = {"error": f"Entity '{entity_name}' not found."}
+                    return
+                world.destroy_entity(entity)
+                self.hierarchy_dock.refresh()
+                self.inspector_dock.set_entity(None)
+                self.viewport.mark_dirty()
+                result_box["result"] = {
+                    "success": True,
+                    "message": f"Entity '{entity_name}' deleted.",
+                }
+                return
+
+            if op == "update_entity":
+                entity_name = payload.get("entity_name", "")
+                entity = world.get_entity_by_name(entity_name)
+                if not entity:
+                    result_box["result"] = {"error": f"Entity '{entity_name}' not found."}
+                    return
+
+                new_name = payload.get("new_name")
+                if new_name is not None and new_name != entity.name:
+                    existing = world.get_entity_by_name(new_name)
+                    if existing is not None and existing is not entity:
+                        result_box["result"] = {"error": f"Entity '{new_name}' already exists."}
+                        return
+                    world.rename_entity(entity, new_name)
+
+                layer = payload.get("layer")
+                if layer is not None:
+                    entity.set_layer(layer)
+
+                groups = payload.get("groups")
+                if groups is not None:
+                    for g in list(entity.groups):
+                        entity.remove_group(g)
+                    for g in groups:
+                        entity.add_group(g)
+
+                tags = payload.get("tags")
+                if tags is not None:
+                    entity.tags = set(tags)
+
+                visible = payload.get("visible")
+                if visible is not None:
+                    if visible:
+                        entity.show()
+                    else:
+                        entity.hide()
+
+                process_physics = payload.get("process_physics")
+                if process_physics is not None:
+                    entity.process_physics(bool(process_physics))
+
+                parent_name = payload.get("parent_name")
+                if parent_name is not None:
+                    if parent_name == "":
+                        new_parent = None
+                    else:
+                        new_parent = world.get_entity_by_name(parent_name)
+                        if new_parent is None:
+                            result_box["result"] = {"error": f"Parent entity '{parent_name}' not found."}
+                            return
+                    # Cycle check: new parent must not be the entity or its descendant
+                    cursor = new_parent
+                    cyclic = False
+                    while cursor is not None:
+                        if cursor is entity:
+                            cyclic = True
+                            break
+                        cursor = cursor.parent
+                    if cyclic:
+                        result_box["result"] = {"error": "Cannot parent an entity under itself or its descendant."}
+                        return
+                    if entity.parent is not new_parent:
+                        if entity.parent is not None:
+                            entity.parent.remove_child(entity)
+                        if new_parent is not None:
+                            new_parent.add_child(entity)
+
+                self.hierarchy_dock.refresh()
+                if entity in self.inspector_dock.current_entities:
+                    self.inspector_dock.set_entities(list(self.inspector_dock.current_entities))
+                elif not self.inspector_dock.current_entities:
+                    self.inspector_dock.set_entities([entity])
+                self.viewport.mark_dirty()
+                result_box["result"] = {
+                    "success": True,
+                    "message": f"Entity '{entity.name}' updated.",
+                }
+                return
+
+            if op == "duplicate_entity":
+                entity_name = payload.get("entity_name", "")
+                entity = world.get_entity_by_name(entity_name)
+                if not entity:
+                    result_box["result"] = {"error": f"Entity '{entity_name}' not found."}
+                    return
+                data = SceneSerializer.entity_to_json(entity)
+                new_entity = SceneSerializer.entity_from_json(data, world)
+                if new_entity is None:
+                    result_box["result"] = {"error": f"Failed to duplicate entity '{entity_name}'."}
+                    return
+
+                parent_name = payload.get("parent_name")
+                if parent_name:
+                    parent = world.get_entity_by_name(parent_name)
+                    if not parent:
+                        world.destroy_entity(new_entity)
+                        result_box["result"] = {"error": f"Parent entity '{parent_name}' not found."}
+                        return
+                else:
+                    parent = entity.parent
+                base_name = payload.get("new_name") or entity.name
+                unique_name = self.hierarchy_dock.get_unique_name(base_name, parent)
+                if new_entity.name != unique_name:
+                    world.rename_entity(new_entity, unique_name)
+                if parent is not None:
+                    parent.add_child(new_entity)
+
+                self.hierarchy_dock.refresh()
+                self.viewport.mark_dirty()
+                result_box["result"] = {
+                    "success": True,
+                    "entity_name": new_entity.name,
+                    "id": new_entity.id,
+                    "message": f"Entity '{entity_name}' duplicated as '{new_entity.name}'.",
+                }
+                return
+
+            if op == "get_entity_prefab":
+                entity_name = payload.get("entity_name", "")
+                entity = world.get_entity_by_name(entity_name)
+                if not entity:
+                    result_box["result"] = {"error": f"Entity '{entity_name}' not found."}
+                    return
+                result_box["result"] = {
+                    "prefab_json": SceneSerializer.entity_to_json(entity),
                 }
                 return
 
@@ -1330,7 +1559,7 @@ class MainWindow(QMainWindow):
             self.viewport.gizmo.set_targets([])
         self.viewport.mark_dirty()
 
-    def _launch_runtime(self, scene_data: str, scene_name: str):
+    def _launch_runtime(self, scene_data: str, scene_name: str, from_ai: bool = False):
         base_path = self.project_path if self.project_path else os.getcwd()
         engine_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         temp_scene_path = os.path.join(base_path, "temp_scene.scn")
@@ -1348,6 +1577,7 @@ class MainWindow(QMainWindow):
         )
         try:
             handle = RuntimeCommandBuilder.launch(profile, scene_data, use_pipe=True)
+            handle.suppress_error_dialog = from_ai
             self._last_launch_handle = handle
             self.console_dock.set_player_process(handle.process)
             self._logger.info(
@@ -1367,10 +1597,10 @@ class MainWindow(QMainWindow):
             self._logger.error("Runtime launch failed", scene_name=scene_name, error=str(error))
             QMessageBox.critical(self, "Runtime Launch Failed", str(error))
 
-    def run_current_scene(self):
+    def run_current_scene(self, from_ai: bool = False):
         self.scene.editor_view_state = self.viewport.get_scene_view_state()
         scene_data = SceneSerializer.to_json(self.scene)
-        self._launch_runtime(scene_data, self.scene.name)
+        self._launch_runtime(scene_data, self.scene.name, from_ai=from_ai)
 
     def run_game(self):
         if not self.project_path:
@@ -1453,5 +1683,86 @@ class MainWindow(QMainWindow):
         message = f"Runtime exited with error code {process.returncode}."
         if error_details:
             message = f"{message}\n\n{error_details}"
-        QMessageBox.critical(self, "Runtime Error", message)
+        if not getattr(handle, "suppress_error_dialog", False):
+            QMessageBox.critical(self, "Runtime Error", message)
         self._last_launch_handle = None
+
+    # ------------------------------------------------------------------
+    # AI runtime control (run/verify loop)
+    # ------------------------------------------------------------------
+
+    def _handle_ai_runtime_request(self, action: str, payload: dict, result_box: dict):
+        """Handle AI tool requests for running the game and reading console output."""
+        try:
+            if action == "run_current_scene":
+                if not self.scene or not self.scene.world:
+                    result_box["result"] = {"error": "No scene loaded."}
+                    return
+                self.run_current_scene(from_ai=True)
+                result_box["result"] = {
+                    "success": True,
+                    "message": f"Launched '{self.scene.name}' in the runtime player.",
+                }
+                return
+
+            if action == "run_game":
+                if not self.project_path:
+                    result_box["result"] = {"error": "No project loaded."}
+                    return
+                config = self._read_project_config()
+                entry_scene_value = str(config.get("entry_scene", "")).strip()
+                if not entry_scene_value:
+                    result_box["result"] = {
+                        "error": "No entry_scene set in project.config. Set it with "
+                                 "update_project_config, e.g. {'entry_scene': 'scenes/main.scn'}."
+                    }
+                    return
+                entry_scene_path = self._resolve_scene_path(entry_scene_value)
+                if not entry_scene_path or not os.path.exists(entry_scene_path):
+                    result_box["result"] = {"error": f"Entry scene not found: {entry_scene_value}"}
+                    return
+                try:
+                    with open(entry_scene_path, "r", encoding="utf-8") as f:
+                        scene_data = f.read()
+                except Exception as e:
+                    result_box["result"] = {"error": f"Failed to read entry scene: {e}"}
+                    return
+                self._launch_runtime(scene_data, os.path.basename(entry_scene_path), from_ai=True)
+                result_box["result"] = {
+                    "success": True,
+                    "message": f"Game launched with entry scene '{entry_scene_value}'.",
+                }
+                return
+
+            if action == "stop_game":
+                handle = self._last_launch_handle
+                proc = getattr(handle, "process", None) if handle else None
+                if proc is None or proc.poll() is not None:
+                    result_box["result"] = {"success": True, "message": "No game is running."}
+                    return
+                proc.terminate()
+                # Escalate to kill if the process is still alive after 3s
+                # (e.g. a game ignoring SIGTERM / stuck in a tight loop).
+                QTimer.singleShot(3000, lambda p=proc: p.poll() is None and p.kill())
+                result_box["result"] = {"success": True, "message": "Termination signal sent to the game process."}
+                return
+
+            if action == "console_snapshot":
+                max_lines = int(payload.get("max_lines", 500) or 500)
+                output = self.console_dock.get_recent_output(max_lines=max_lines)
+                status = self.console_dock.get_player_status()
+                result_box["result"] = {
+                    "output": output,
+                    "player_running": status["running"],
+                    "returncode": status["returncode"],
+                }
+                return
+
+            if action == "clear_console":
+                self.console_dock.clear()
+                result_box["result"] = {"success": True, "message": "Console cleared."}
+                return
+
+            result_box["result"] = {"error": f"Unknown runtime action: {action}"}
+        except Exception as e:
+            result_box["result"] = {"error": f"Runtime request failed: {e}"}

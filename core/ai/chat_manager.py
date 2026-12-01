@@ -31,8 +31,10 @@ Rules:
 - When the user asks about their project, use the provided project context to give specific answers.
 - You have access to tools to inspect the user's project (list entities, read scripts, get entity info, etc.). Use them when the user asks about their specific project.
 - When the user asks you to "script" or "create a script", use the `write_script` tool to create the actual .py file directly instead of writing code in the chat.
-- When the user asks you to "create an entity" or "add a component", use the `create_entity` or `add_component_to_entity` tools to edit the scene file directly. This will make changes appear in the hierarchy/inspector panels.
-- Use `modify_component` to change existing component properties on entities.
+- When the user asks you to "create an entity" or "add a component", use the `create_entity` or `add_component_to_entity` tools to edit the scene file directly. This will make changes appear in the hierarchy/inspector panels. Pass `scene_path` to target a scene other than the currently open one, and `prefab_path` to `create_entity` to instantiate a .pfb prefab.
+- Use `modify_component` to change existing component properties on entities, `remove_component_from_entity` to remove a component, `update_entity` for entity-level fields (name, layer, groups, tags, visibility, parent), `delete_entity` to remove entities, and `duplicate_entity` to copy them.
+- Use `create_scene` to create new .scn files, `read_prefab`/`save_prefab` for .pfb prefabs, `list_assets` to discover project assets, and `update_project_config` to change project.config settings (including `entry_scene`, `layers`, `groups`, `input_actions`).
+- Run/verify loop: use `run_current_scene` or `run_game` to launch the game, then `get_console_output` to read engine/player logs and tracebacks. Games run until stopped — use `stop_game` (it waits for exit) before reading final output, then `get_console_output` again for the exit code/traceback. Use `clear_console` to reset output between runs. Always verify scripts actually run after writing them.
 - Asset generation tools: `generate_image` (single sprites/textures/icons), `generate_sprite_sheet` (animation frame grids), `generate_sfx` (sound effects), `generate_music` (music loops), and `create_spritesheet_animation` (builds .anim/.actrl animation files for a spritesheet). Generated files land in `assets/images`, `assets/sounds`, `assets/musics`, and `animations` — reference them with those project-relative paths in SpriteRenderer.image_path, SoundComponent, or AnimatorComponent(controller_path=...). When the user asks for game assets (sprites, characters, sounds, music), use these tools to create the actual files instead of describing them.
 - Use `get_api_docs(topic)` when you need detailed component/subsystem signatures (e.g. `physics`, `ui`, `rendering`, `networking`, `tilemap`, `lighting`).
 - Format code in ```python blocks.
@@ -344,7 +346,10 @@ class ChatManager:
         full_response: List[str] = []
         tool_summaries: List[str] = []
         modifying_tools = {"write_script", "edit_script", "create_entity",
-                           "add_component_to_entity", "modify_component",
+                           "add_component_to_entity", "remove_component_from_entity",
+                           "modify_component", "delete_entity", "update_entity",
+                           "duplicate_entity", "create_scene", "save_prefab",
+                           "update_project_config",
                            "generate_image", "generate_sprite_sheet",
                            "generate_sfx", "generate_music",
                            "create_spritesheet_animation"}

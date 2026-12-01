@@ -1147,7 +1147,10 @@ class ChatDock(QDockWidget):
 
         # Track that this prompt had file-modifying actions
         modifying_tools = {"edit_script", "write_script", "create_entity",
-                           "add_component_to_entity", "modify_component",
+                           "add_component_to_entity", "remove_component_from_entity",
+                           "modify_component", "delete_entity", "update_entity",
+                           "duplicate_entity", "create_scene", "save_prefab",
+                           "update_project_config",
                            "generate_image", "generate_sprite_sheet",
                            "generate_sfx", "generate_music",
                            "create_spritesheet_animation"}

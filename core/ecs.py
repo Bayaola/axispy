@@ -694,6 +694,23 @@ class World:
         """Returns all entities with the given name."""
         return list(self._entity_name_index.get(name, []))
 
+    def rename_entity(self, entity: Entity, new_name: str):
+        """Rename an entity and keep the name index consistent."""
+        if entity.name == new_name:
+            return
+        old_list = self._entity_name_index.get(entity.name)
+        if old_list is not None:
+            try:
+                old_list.remove(entity)
+            except ValueError:
+                pass
+            if not old_list:
+                del self._entity_name_index[entity.name]
+        entity.name = new_name
+        self._entity_name_index.setdefault(new_name, [])
+        if entity not in self._entity_name_index[new_name]:
+            self._entity_name_index[new_name].append(entity)
+
     def update(self, dt: float):
         self.simulate(dt)
         self.render(dt, 1.0)

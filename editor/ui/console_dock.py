@@ -49,6 +49,7 @@ class ConsoleDock(QDockWidget):
         
         # Process monitoring
         self._player_process = None
+        self._last_player_exit_code = None
         self._player_output_queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self._player_reader_threads: list[threading.Thread] = []
         self._player_timer = QTimer()
@@ -313,6 +314,7 @@ class ConsoleDock(QDockWidget):
         self._player_reader_threads = []
 
         self._player_process = process
+        self._last_player_exit_code = None
         if not process:
             return
 
@@ -347,8 +349,39 @@ class ConsoleDock(QDockWidget):
             else:
                 self._add_log_entry('player', 'PLAYER', f"\n[PLAYER ERROR] Process exited with error (code {return_code})\n")
 
+            self._last_player_exit_code = return_code
             self._player_process = None
             self._player_timer.stop()
+
+    def get_recent_output(self, max_lines: int = 500, max_chars: int = 100000) -> str:
+        """Return the tail of the console log as plain text. Main thread only."""
+        try:
+            max_lines = max(1, int(max_lines or 500))
+        except (TypeError, ValueError):
+            max_lines = 500
+        text = "".join(e.get("text", "") for e in self._log_entries)
+        lines = text.splitlines(keepends=True)
+        if len(lines) > max_lines:
+            lines = lines[-max_lines:]
+        out = "".join(lines)
+        if len(out) > max_chars:
+            out = out[-max_chars:]
+        return out
+
+    def get_player_status(self) -> Dict:
+        """Return {"running": bool, "returncode": int|None} for the player process."""
+        proc = self._player_process
+        if proc is not None:
+            rc = proc.poll()
+            if rc is None:
+                return {"running": True, "returncode": None}
+            return {"running": False, "returncode": rc}
+        return {"running": False, "returncode": self._last_player_exit_code}
+
+    def clear(self):
+        """Clear the console display and stored log entries."""
+        self._log_entries.clear()
+        self.console_output.clear()
 
 
 class _ConsoleStream:
