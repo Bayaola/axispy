@@ -600,7 +600,7 @@ ENGINE_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_api_docs",
-            "description": "Get detailed AxisPy Engine API documentation for a specific topic (physics, physics3d, rendering, rendering3d, audio, ui, steering, tilemap, lighting, coroutines_tweens, state_machine, networking, save_load, math3d, patterns).",
+            "description": "Get detailed AxisPy Engine API documentation for a specific topic (physics, physics3d, rendering, rendering3d, lod, audio, ui, steering, tilemap, lighting, coroutines_tweens, state_machine, networking, save_load, math3d, patterns).",
             "parameters": {
                 "type": "object",
                 "properties": {

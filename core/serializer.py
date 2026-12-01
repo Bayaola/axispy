@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import math
 from typing import Callable
 from core.ecs import Entity, World
 from core.animation import AnimationController, AnimationClip
@@ -47,6 +48,8 @@ from core.components import (
     TilemapComponent,
     TileLayer,
     Tileset,
+    LODGroupComponent,
+    LODLevel,
     TimerComponent,
     SteeringAgentComponent,
     SeekBehavior, FleeBehavior, ArriveBehavior, WanderBehavior,
@@ -152,6 +155,7 @@ class SceneSerializer:
         cls.register_component_codec(GridBoxContainerComponent, cls._gridbox_to_data, cls._gridbox_from_data)
         cls.register_component_codec(UICanvasComponent, cls._ui_canvas_to_data, cls._ui_canvas_from_data)
         cls.register_component_codec(TilemapComponent, cls._tilemap_to_data, cls._tilemap_from_data)
+        cls.register_component_codec(LODGroupComponent, cls._lod_group_to_data, cls._lod_group_from_data)
         cls.register_component_codec(TimerComponent, cls._timer_to_data, cls._timer_from_data)
 
         cls.register_component_codec(SteeringAgentComponent, cls._steering_agent_to_data, cls._steering_agent_from_data)
@@ -473,6 +477,7 @@ class SceneSerializer:
             "viewport_width": component.viewport_width,
             "viewport_height": component.viewport_height,
             "clear_color": list(component.clear_color),
+            "max_render_distance": component.max_render_distance,
         }
 
     @staticmethod
@@ -490,6 +495,7 @@ class SceneSerializer:
             viewport_width=data.get("viewport_width", 1.0),
             viewport_height=data.get("viewport_height", 1.0),
             clear_color=tuple(data.get("clear_color", (33, 33, 45, 255))),
+            max_render_distance=data.get("max_render_distance", 0.0),
         )
 
     @staticmethod
@@ -870,7 +876,8 @@ class SceneSerializer:
             "viewport_width": component.viewport_width,
             "viewport_height": component.viewport_height,
             "follow_target_id": component.follow_target_id,
-            "follow_rotation": component.follow_rotation
+            "follow_rotation": component.follow_rotation,
+            "max_render_distance": component.max_render_distance,
         }
 
     @staticmethod
@@ -885,7 +892,8 @@ class SceneSerializer:
             viewport_width=data.get("viewport_width", 1.0),
             viewport_height=data.get("viewport_height", 1.0),
             follow_target_id=data.get("follow_target_id", ""),
-            follow_rotation=data.get("follow_rotation", True)
+            follow_rotation=data.get("follow_rotation", True),
+            max_render_distance=data.get("max_render_distance", 0.0),
         )
 
     @staticmethod
@@ -1345,6 +1353,9 @@ class SceneSerializer:
                 "height": int(layer.height),
                 "tiles": tiles,
                 "visible": bool(getattr(layer, "visible", True)),
+                "min_zoom": float(getattr(layer, "min_zoom", 0.0) or 0.0),
+                "max_zoom": ("inf" if math.isinf(float(getattr(layer, "max_zoom", math.inf)))
+                             else float(getattr(layer, "max_zoom", math.inf))),
                 "offset_x": int(getattr(layer, "offset_x", 0)),
                 "offset_y": int(getattr(layer, "offset_y", 0))
             })
@@ -1399,12 +1410,19 @@ class SceneSerializer:
                 if not isinstance(tiles, list):
                     tiles = []
                 tiles = [int(v) if v is not None else 0 for v in tiles]
+                mz = layer_data.get("max_zoom", "inf")
+                try:
+                    max_zoom = math.inf if mz in (None, "inf", "Infinity") else float(mz)
+                except (TypeError, ValueError):
+                    max_zoom = math.inf
                 layer = TileLayer(
                     name=name,
                     width=width,
                     height=height,
                     tiles=tiles,
                     visible=bool(layer_data.get("visible", True)),
+                    min_zoom=float(layer_data.get("min_zoom", 0.0) or 0.0),
+                    max_zoom=max_zoom,
                     offset_x=int(layer_data.get("offset_x", 0)),
                     offset_y=int(layer_data.get("offset_y", 0))
                 )
@@ -1421,6 +1439,32 @@ class SceneSerializer:
         )
         component.ensure_layer_sizes()
         return component
+
+    @staticmethod
+    def _lod_group_to_data(component: LODGroupComponent) -> dict:
+        return {
+            "enabled": bool(getattr(component, "enabled", True)),
+            "mode": str(getattr(component, "mode", "distance") or "distance"),
+            "hysteresis": float(getattr(component, "hysteresis", 0.05)),
+            "levels": [level.to_dict() for level in (getattr(component, "levels", None) or [])],
+        }
+
+    @staticmethod
+    def _lod_group_from_data(data: dict) -> LODGroupComponent:
+        if not isinstance(data, dict):
+            data = {}
+        levels = []
+        for item in data.get("levels", []) or []:
+            try:
+                levels.append(LODLevel.from_dict(item))
+            except Exception:
+                continue
+        return LODGroupComponent(
+            enabled=bool(data.get("enabled", True)),
+            mode=str(data.get("mode", "distance") or "distance"),
+            hysteresis=float(data.get("hysteresis", 0.05)),
+            levels=levels,
+        )
 
     @staticmethod
     def _websocket_to_data(component: WebSocketComponent) -> dict:

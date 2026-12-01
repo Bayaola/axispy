@@ -8,6 +8,7 @@ from core.components import (
     AnimatorComponent, ParticleEmitterComponent, TilemapComponent,
     DirectionalLight3D, PointLight3D, SpotLight3D,
     Animator3D, SkinnedMeshRenderer, ParticleEmitter3D,
+    LODGroupComponent,
 )
 from core.components.ui import (
     TextRenderer, ButtonComponent, TextInputComponent, SliderComponent,
@@ -615,6 +616,8 @@ class InspectorDock(QDockWidget):
                 self.add_skinned_mesh_ui(components)
             elif comp_type == ParticleEmitter3D:
                 self.add_particle_emitter3d_ui(components)
+            elif comp_type == LODGroupComponent:
+                self.add_lod_group_ui(components)
 
         # Add Component Button
         self.add_btn = QPushButton("Add Component")
@@ -949,6 +952,7 @@ class InspectorDock(QDockWidget):
                   callback=self.add_new_script_component)
         add_entry(menu, "fa5s.volume-up", "#b482dc", "Sound Component", SoundComponent)
         add_entry(menu, "fa5s.stopwatch", "#b4dc78", "Timer", TimerComponent)
+        add_entry(menu, "fa5s.layer-group", "#dcb450", "LOD Group", LODGroupComponent)
 
         # --- 2D components ---
         menu_2d = menu.addMenu(self._component_icon("fa5s.square", "#58c98f"), "2D")
@@ -1942,6 +1946,7 @@ class {class_name}(ScriptComponent):
         priority_spin = create_spin("priority", -1000, 1000, 1, is_int=True)
         zoom_spin = create_spin("zoom", 0.01, 20.0, 0.05)
         rotation_spin = create_spin("rotation", -360.0, 360.0, 1.0)
+        max_render_distance_spin = create_spin("max_render_distance", 0.0, 1000000.0, 10.0)
         viewport_x_spin = create_spin("viewport_x", 0.0, 1.0, 0.05)
         viewport_y_spin = create_spin("viewport_y", 0.0, 1.0, 0.05)
         viewport_w_spin = create_spin("viewport_width", 0.0, 1.0, 0.05)
@@ -1953,6 +1958,7 @@ class {class_name}(ScriptComponent):
         form.addRow("Priority", priority_spin)
         form.addRow("Zoom", zoom_spin)
         form.addRow("Rotation", rotation_spin)
+        form.addRow("Max Render Distance", max_render_distance_spin)
         form.addRow("Viewport X", viewport_x_spin)
         form.addRow("Viewport Y", viewport_y_spin)
         form.addRow("Viewport W", viewport_w_spin)
@@ -3945,6 +3951,7 @@ class {class_name}:
             FloatField("ortho_size", "Ortho Size", 0.01, 10000.0, 0.5, decimals=2),
             FloatField("near", "Near Clip", 0.001, 1000.0, 0.05, decimals=3),
             FloatField("far", "Far Clip", 0.1, 100000.0, 10.0, decimals=1),
+            FloatField("max_render_distance", "Max Render Distance", 0.0, 1000000.0, 10.0, decimals=1),
             IntField("priority", "Priority", -100, 100, 1),
             ColorField("clear_color", "Clear Color", alpha=True),
         ))
@@ -4101,3 +4108,13 @@ class {class_name}:
             TextField("texture_path", "Texture Path", placeholder="Optional particle sprite"),
             FloatField("emitter_lifetime", "Emitter Lifetime", -1.0, 600.0, 0.1, decimals=2),
         ))
+
+    def add_lod_group_ui(self, components):
+        self._build_schema_ui("LOD Group", LODGroupComponent, components, (
+            BoolField("enabled", "Enabled"),
+            ComboField("mode", "Mode", ["distance", "screen_size"]),
+            FloatField("hysteresis", "Hysteresis", 0.0, 1.0, 0.01, decimals=2),
+        ))
+        from editor.ui.lod_levels_editor import LODLevelsEditor
+        levels_editor = LODLevelsEditor(components, owner_widget=self)
+        self._add_component_section("LOD Levels", LODGroupComponent, len(components), levels_editor)

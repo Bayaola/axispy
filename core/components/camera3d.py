@@ -26,6 +26,7 @@ class Camera3D(Component):
         viewport_width: float = 1.0,
         viewport_height: float = 1.0,
         clear_color: tuple[int, int, int, int] = (33, 33, 45, 255),
+        max_render_distance: float = 0.0,
     ):
         self.entity = None
         self.active = bool(active)
@@ -52,6 +53,9 @@ class Camera3D(Component):
                 int(clear_color[2]),
                 int(clear_color[3]),
             )
+        # World-unit radius beyond which meshes/particles/UI are skipped.
+        # 0.0 means unlimited (default); camera.far still applies independently.
+        self.max_render_distance = max(0.0, float(max_render_distance))
 
     def get_view_matrix(self) -> Matrix4:
         tr = self.entity.get_component(Transform3D) if self.entity is not None else None

@@ -81,7 +81,7 @@ class TestSceneSerializerRoundtrip:
         parent.add_group("Players")
         parent.add_tag("controllable")
         parent.add_component(Transform(120.5, -45.25, rotation=90.0, scale_x=2.0, scale_y=0.5))
-        parent.add_component(CameraComponent(active=True, zoom=1.75, priority=5, follow_target_id="hero_id", follow_rotation=False))
+        parent.add_component(CameraComponent(active=True, zoom=1.75, priority=5, follow_target_id="hero_id", follow_rotation=False, max_render_distance=250.0))
         parent.add_component(SpriteRenderer(color=(20, 40, 60), width=64, height=48, image_path="assets/images/hero.png"))
         parent.add_component(Rigidbody2D(velocity_x=10.0, velocity_y=-20.0, mass=3.5, gravity_scale=0.5, freeze_rotation=True))
         parent.add_component(BoxCollider2D(width=32, height=64, offset_x=2, offset_y=-4, is_trigger=True))
@@ -123,6 +123,7 @@ class TestSceneSerializerRoundtrip:
         cam = loaded_parent.get_component(CameraComponent)
         assert cam.zoom == pytest.approx(1.75)
         assert cam.follow_rotation is False
+        assert cam.max_render_distance == pytest.approx(250.0)
 
         spr = loaded_parent.get_component(SpriteRenderer)
         assert spr.color == (20, 40, 60)

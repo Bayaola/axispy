@@ -17,7 +17,8 @@ class CameraComponent(Component):
         viewport_height: float = 1.0,
         priority: int = 0,
         follow_target_id: str = "",
-        follow_rotation: bool = True
+        follow_rotation: bool = True,
+        max_render_distance: float = 0.0
     ):
         self.entity = None
         self.active = bool(active)
@@ -30,6 +31,9 @@ class CameraComponent(Component):
         self.priority = int(priority)
         self.follow_target_id = str(follow_target_id or "")
         self.follow_rotation = bool(follow_rotation)
+        # World-unit radius beyond which sprites/particles/lights are skipped.
+        # 0.0 means unlimited (default).
+        self.max_render_distance = max(0.0, float(max_render_distance))
         # Shake state
         self._shake_intensity: float = 0.0
         self._shake_duration: float = 0.0

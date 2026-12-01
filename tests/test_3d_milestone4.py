@@ -770,3 +770,66 @@ class TestComplexGltfModels:
         finally:
             r3d_sys.release()
 
+
+class Test3DCullingBounds:
+    def test_particle_emitter_bounds(self):
+        from core.systems.render3d_system import _particle_emitter_bounds
+        emitter = ParticleEmitter3D(one_shot=True)
+        emitter._particles = [
+            {"pos": Vector3(0.0, 0.0, 0.0), "vel": Vector3(0, 0, 0),
+             "age": 0.0, "lifetime": 1.0, "size0": 2.0, "size1": 4.0},
+            {"pos": Vector3(10.0, 0.0, 0.0), "vel": Vector3(0, 0, 0),
+             "age": 0.0, "lifetime": 1.0, "size0": 4.0, "size1": 4.0},
+        ]
+        bounds = _particle_emitter_bounds(emitter)
+        assert bounds is not None
+        center, radius = bounds
+        assert center.x == pytest.approx(5.0)
+        assert center.y == pytest.approx(0.0)
+        assert center.z == pytest.approx(0.0)
+        assert radius == pytest.approx(5.0 + 4.0 + 1e-3)
+
+    def test_particle_emitter_bounds_empty(self):
+        from core.systems.render3d_system import _particle_emitter_bounds
+        emitter = ParticleEmitter3D(one_shot=True)
+        assert _particle_emitter_bounds(emitter) is None
+
+    def test_ui_quad_bounds(self):
+        from core.math3d import Matrix4
+        from core.systems.render3d_system import _ui_quad_bounds
+        center, radius = _ui_quad_bounds(Matrix4.translation(1.0, 2.0, 3.0))
+        assert center.x == pytest.approx(1.0)
+        assert center.y == pytest.approx(2.0)
+        assert center.z == pytest.approx(3.0)
+        assert radius == pytest.approx(0.5 * (2.0 ** 0.5) + 1e-4, abs=1e-4)
+
+    def test_frustum_culls_offscreen_particle_emitter(self):
+        """An emitter bound far outside the camera frustum must be rejected."""
+        from core.math3d import Matrix4
+        from core.systems.render3d_system import _ClipFrustum, _particle_emitter_bounds
+        from core.components.camera3d import Camera3D
+        cam = Camera3D(fov=60.0, near=0.1, far=100.0)
+        proj = cam.get_projection_matrix(1.0)
+        view = Matrix4.look_at(Vector3(0.0, 0.0, 5.0), Vector3(0.0, 0.0, 0.0), Vector3.up())
+        frustum = _ClipFrustum((proj._m @ view._m))
+        emitter = ParticleEmitter3D(one_shot=True)
+        emitter._particles = [
+            {"pos": Vector3(0.0, 0.0, 0.0), "vel": Vector3(0, 0, 0),
+             "age": 0.0, "lifetime": 1.0, "size0": 1.0, "size1": 1.0},
+        ]
+        center, radius = _particle_emitter_bounds(emitter)
+        assert frustum.contains(center, radius)
+        far_center, far_radius = Vector3(0.0, 0.0, -500.0), 1.0
+        assert not frustum.contains(far_center, far_radius)
+
+    def test_within_render_distance(self):
+        from core.systems.render3d_system import _within_render_distance
+        center = Vector3(0.0, 0.0, 0.0)
+        # Camera 5 units away on +Z; radius 1 -> nearest surface 4 units out.
+        assert _within_render_distance(center, 1.0, (0.0, 0.0, 5.0), 10.0)
+        assert not _within_render_distance(center, 1.0, (0.0, 0.0, 5.0), 2.0)
+        # 0 means unlimited.
+        assert _within_render_distance(center, 1.0, (0.0, 0.0, 5.0), 0.0)
+        # Vector3 camera position also works.
+        assert _within_render_distance(center, 1.0, Vector3(0.0, 0.0, 5.0), 10.0)
+

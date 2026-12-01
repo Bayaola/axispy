@@ -159,13 +159,14 @@ class LightingSystem(System):
         return rotated_surf
 
     def _resolve_camera(self, entities: list[Entity]):
-        """Return (cam_x, cam_y, cam_zoom, cam_rotation) from editor override or render system."""
+        """Return (cam_x, cam_y, cam_zoom, cam_rotation, max_render_distance)."""
         # Editor camera override
         if self.editor_camera_x is not None:
             return (
                 self.editor_camera_x,
                 self.editor_camera_y or 0.0,
                 self.editor_camera_zoom or 1.0,
+                0.0,
                 0.0,
             )
         # Runtime: query the render system's primary camera view
@@ -174,8 +175,10 @@ class LightingSystem(System):
                 if hasattr(sys, "get_primary_camera_view"):
                     view = sys.get_primary_camera_view(entities)
                     if view:
-                        return view["x"], view["y"], view["zoom"], view["rotation"]
-        return 0.0, 0.0, 1.0, 0.0
+                        cam = view.get("camera")
+                        max_dist = float(getattr(cam, "max_render_distance", 0.0) or 0.0) if cam is not None else 0.0
+                        return view["x"], view["y"], view["zoom"], view["rotation"], max_dist
+        return 0.0, 0.0, 1.0, 0.0, 0.0
 
     def has_active_lights(self, world=None) -> bool:
         """Return True when lighting is enabled and at least one light exists."""
@@ -196,7 +199,7 @@ class LightingSystem(System):
         light_map = self._ensure_light_map()
         light_map.fill(self.ambient_color)
 
-        cam_x, cam_y, cam_zoom, cam_rotation = self._resolve_camera(entities)
+        cam_x, cam_y, cam_zoom, cam_rotation, max_render_distance = self._resolve_camera(entities)
 
         vp_w, vp_h = self.surface.get_size()
         vp_cx = vp_w * 0.5
@@ -216,6 +219,19 @@ class LightingSystem(System):
                         transform = ent.get_component(Transform)
                         if light and transform and ent.is_visible():
                             light_entities.append((ent, transform, light))
+
+        # Opt-in render distance: drop lights whose reach cannot intersect it.
+        if max_render_distance > 0.0 and light_entities:
+            kept = []
+            for ent, transform, light in light_entities:
+                lx = transform.x + (light.offset_x if isinstance(light, SpotLight2D) else 0.0)
+                ly = transform.y + (light.offset_y if isinstance(light, SpotLight2D) else 0.0)
+                dx = lx - cam_x
+                dy = ly - cam_y
+                reach = max_render_distance + max(0.0, float(getattr(light, "radius", 0.0)))
+                if dx * dx + dy * dy <= reach * reach:
+                    kept.append((ent, transform, light))
+            light_entities = kept
 
         # Pre-collect occluder data in screen space with AABB bounds.
         # Each entry: (screen_poly, receive_light, receive_shadow, min_x, min_y, max_x, max_y)

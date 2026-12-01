@@ -103,6 +103,227 @@ def _build_particle_vertices(emitter: ParticleEmitter3D) -> np.ndarray | None:
     return out
 
 
+def _particle_emitter_bounds(emitter: ParticleEmitter3D) -> tuple[Vector3, float] | None:
+    """Conservative world-space bounding sphere for a particle emitter.
+
+    Particles are already simulated in world space, so the bound is computed
+    from their live positions once per frame and reused for every camera view.
+    """
+    particles = getattr(emitter, "_particles", None)
+    if not particles:
+        return None
+    min_x = min_y = min_z = float("inf")
+    max_x = max_y = max_z = float("-inf")
+    max_size = 0.0
+    for p in particles:
+        pos = p.get("pos")
+        if pos is None:
+            continue
+        x, y, z = pos.x, pos.y, pos.z
+        if x < min_x: min_x = x
+        if x > max_x: max_x = x
+        if y < min_y: min_y = y
+        if y > max_y: max_y = y
+        if z < min_z: min_z = z
+        if z > max_z: max_z = z
+        life = max(float(p.get("lifetime", 1.0)), 1e-5)
+        t = min(1.0, max(0.0, float(p.get("age", 0.0)) / life))
+        size = float(p.get("size0", 1.0)) + (float(p.get("size1", 1.0)) - float(p.get("size0", 1.0))) * t
+        if size > max_size:
+            max_size = size
+    if min_x == float("inf"):
+        return None
+    center = Vector3((min_x + max_x) * 0.5, (min_y + max_y) * 0.5, (min_z + max_z) * 0.5)
+    radius = 0.5 * math.sqrt((max_x - min_x) ** 2 + (max_y - min_y) ** 2 + (max_z - min_z) ** 2)
+    radius += max_size + 1e-3
+    return center, radius
+
+
+def _ui_quad_bounds(model: Matrix4) -> tuple[Vector3, float]:
+    """World-space bounding sphere for a unit UI quad transformed by *model*."""
+    pts = [
+        model.transform_point(Vector3(cx, cy, 0.0))
+        for cx in (-0.5, 0.5)
+        for cy in (-0.5, 0.5)
+    ]
+    cx = sum(p.x for p in pts) * 0.25
+    cy = sum(p.y for p in pts) * 0.25
+    cz = sum(p.z for p in pts) * 0.25
+    radius = max(
+        math.sqrt((p.x - cx) ** 2 + (p.y - cy) ** 2 + (p.z - cz) ** 2)
+        for p in pts
+    ) + 1e-4
+    return Vector3(cx, cy, cz), radius
+
+
+def _within_render_distance(center: Vector3, radius: float, cam_pos, max_dist: float) -> bool:
+    """Return True when *center* is within *max_dist* of the camera.
+
+    ``max_dist <= 0`` means unlimited. *cam_pos* may be a ``Vector3`` or an
+    ``(x, y, z)`` tuple. The bounding-sphere radius is added to the limit so
+    large objects are only culled once their nearest surface is out of range.
+    """
+    if max_dist <= 0.0:
+        return True
+    if hasattr(cam_pos, "x"):
+        px, py, pz = cam_pos.x, cam_pos.y, cam_pos.z
+    else:
+        px, py, pz = cam_pos[0], cam_pos[1], cam_pos[2]
+    dx = center.x - px
+    dy = center.y - py
+    dz = center.z - pz
+    dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    return dist - radius <= max_dist
+
+
+_LOD_TYPE = None
+
+
+def _get_lod_type():
+    global _LOD_TYPE
+    if _LOD_TYPE is None:
+        from core.components.lod import LODGroupComponent
+        _LOD_TYPE = LODGroupComponent
+    return _LOD_TYPE
+
+
+def _lod_level_for(entity, distance: float):
+    """Return the entity's active LODLevel for a camera distance, or None.
+
+    Only ``"distance"`` mode is resolved here (used by the shadow pass, which
+    has no viewport). ``"screen_size"`` mode returns None so shadow casters
+    conservatively keep their base settings.
+    """
+    lod = entity.get_component(_get_lod_type())
+    if lod is None or getattr(lod, "mode", "distance") != "distance":
+        return None
+    try:
+        return lod.select(float(distance))
+    except Exception:
+        return None
+
+
+def _lod_level_for_view(entity, center, radius: float, cam_pos, view_info):
+    """LOD selection for a camera view, honoring the group's ``mode``.
+
+    ``"distance"`` uses world units; ``"screen_size"`` uses the approximate
+    on-screen radius in pixels so thresholds can be authored in px.
+    """
+    lod = entity.get_component(_get_lod_type())
+    if lod is None:
+        return None, None
+    mode = getattr(lod, "mode", "distance")
+    dist = _lod_distance(center, cam_pos)
+    if mode == "screen_size":
+        metric = _screen_size_metric(center, radius, cam_pos, view_info)
+    else:
+        metric = dist
+    try:
+        return lod.select(metric), lod
+    except Exception:
+        return None, lod
+
+
+def _screen_size_metric(center, radius: float, cam_pos, view_info) -> float:
+    """Approximate on-screen radius in pixels for a bounding sphere."""
+    cam = view_info.get("camera") if isinstance(view_info, dict) else None
+    vh = float(view_info.get("viewport", (0, 0, 1, 1))[3]) if isinstance(view_info, dict) else 1.0
+    fov = getattr(cam, "fov", None) if cam is not None else None
+    ortho = bool(getattr(cam, "orthographic", False) or getattr(cam, "is_orthographic", False)) if cam is not None else True
+    dist = _lod_distance(center, cam_pos)
+    if ortho or not fov or dist <= 1e-4:
+        # Orthographic/unknown projection: fall back to distance so thresholds
+        # still produce stable (if approximate) behavior.
+        return dist
+    tan_half = math.tan(math.radians(float(fov)) * 0.5)
+    if tan_half <= 1e-6:
+        return dist
+    return (radius / dist) * (vh / (2.0 * tan_half))
+
+
+def _lod_distance(center, cam_pos) -> float:
+    return math.sqrt(
+        (center.x - cam_pos[0]) ** 2
+        + (center.y - cam_pos[1]) ** 2
+        + (center.z - cam_pos[2]) ** 2
+    )
+
+
+def _lod_texture_override(level):
+    """Load a LOD level's texture_path override, or None."""
+    if level is None or not getattr(level, "texture_path", None):
+        return None
+    try:
+        from core.resources import ResourceManager
+        return ResourceManager.load_image(str(level.texture_path))
+    except Exception:
+        return None
+
+
+def _mesh_lod_params(mesh, level):
+    """Resolve effective draw params for a MeshRenderer + LODLevel."""
+    if level is None:
+        return None
+    tex = _lod_texture_override(level) or mesh.get_texture_surface()
+    return {
+        "mesh_path": level.mesh_path or mesh.mesh_path,
+        "texture_surface": tex,
+        "color": level.color if level.color is not None else mesh.color,
+        "double_sided": level.double_sided if level.double_sided is not None else mesh.double_sided,
+        "receive_shadows": level.receive_shadows if level.receive_shadows is not None else mesh.receive_shadows,
+        "cast_shadows": level.cast_shadows if level.cast_shadows is not None else mesh.cast_shadows,
+        "mesh_override": bool(level.mesh_path and level.mesh_path != mesh.mesh_path),
+        "impostor": bool(getattr(level, "impostor", False)),
+    }
+
+
+def _skinned_lod_params(skin, prim, level):
+    """Resolve effective draw params for a SkinnedMeshRenderer prim + LODLevel."""
+    tex = _lod_texture_override(level) or skin.get_texture_surface()
+    return {
+        "texture_surface": tex,
+        "color": level.color if level is not None and level.color is not None else skin.color,
+        "double_sided": (level.double_sided if level is not None and level.double_sided is not None
+                         else bool(skin.double_sided or prim.double_sided)),
+        "receive_shadows": (level.receive_shadows if level is not None and level.receive_shadows is not None
+                            else skin.receive_shadows),
+        "cast_shadows": (level.cast_shadows if level is not None and level.cast_shadows is not None
+                         else skin.cast_shadows),
+        "impostor": bool(getattr(level, "impostor", False)) if level is not None else False,
+    }
+
+
+def _norm_billboard_color(color) -> tuple:
+    """Normalize a 0-255 or 0-1 color tuple to 0-1 floats for billboards."""
+    if color is None:
+        return (1.0, 1.0, 1.0, 1.0)
+    vals = list(color)[:3]
+    if len(vals) < 3:
+        vals = [1.0, 1.0, 1.0]
+    out = [float(v) for v in vals]
+    if any(v > 1.0 for v in out):
+        out = [v / 255.0 for v in out]
+    alpha = 1.0
+    if len(color) >= 4:
+        a = float(color[3])
+        alpha = a / 255.0 if a > 1.0 else a
+    return (out[0], out[1], out[2], max(0.0, min(1.0, alpha)))
+
+
+def _build_billboard_vertices(center, size: float, color=(1.0, 1.0, 1.0, 1.0)) -> np.ndarray:
+    """Single camera-facing billboard in the (6, 12) particle vertex layout."""
+    out = np.zeros((6, 12), dtype=np.float32)
+    out[:, 0] = float(center.x)
+    out[:, 1] = float(center.y)
+    out[:, 2] = float(center.z)
+    corners = _PARTICLE_CORNER_UV
+    out[:, 3:5] = corners[:, 0:2]
+    out[:, 5:7] = corners[:, 2:4]
+    out[:, 7] = float(size)
+    out[:, 8:12] = color
+    return out
+
+
 def _build_ui_quad_wireframe(model: Matrix4, color=(0.35, 1.0, 0.45)) -> list:
     """Flat rectangle wireframe matching a world-space UI quad exactly.
 
@@ -482,9 +703,15 @@ class Render3DSystem(System):
         # Anchor the directional shadow frustum to the primary camera so
         # shadows persist when the viewpoint moves away from the world origin.
         shadow_anchor = None
+        shadow_max_render_distance = 0.0
         shadow_map_size = int(getattr(renderer, "shadow_size", 0) or 0)
         if views:
             primary = views[0]
+            primary_cam = primary.get("camera")
+            if primary_cam is not None:
+                shadow_max_render_distance = max(
+                    0.0, float(getattr(primary_cam, "max_render_distance", 0.0) or 0.0)
+                )
             vm = primary["view"]._m
             cam_fwd = Vector3(-float(vm[2, 0]), -float(vm[2, 1]), -float(vm[2, 2]))
             cp = primary["camera_pos"]
@@ -516,7 +743,7 @@ class Render3DSystem(System):
             tr = entity.get_component(Transform3D)
             wm = _draw_matrix(entity, tr)
             local_bounds = renderer.get_mesh_bounds(mesh.primitive, mesh.mesh_path)
-            mesh_draws.append((mesh, tr, wm, self._world_bounds(wm, local_bounds)))
+            mesh_draws.append((mesh, tr, wm, self._world_bounds(wm, local_bounds), entity))
 
         skinned_draws = []
         for entity in skinned_entities:
@@ -557,37 +784,77 @@ class Render3DSystem(System):
                 local_bounds = renderer.get_skinned_mesh_bounds(skin.mesh_path, prim.key)
                 skinned_draws.append(
                     (skin, tr, node_wm, bones, prim, bone_key,
-                     self._world_bounds(node_wm, local_bounds, inflate=inflate))
+                     self._world_bounds(node_wm, local_bounds, inflate=inflate), entity)
                 )
+
+        # Per-frame bounds for emitters and world-space UI so each camera view
+        # can frustum-cull before rasterizing/uploading/drawing.
+        particle_draws = []
+        for emitter, _tr in particle_emitters:
+            bounds = _particle_emitter_bounds(emitter)
+            if bounds is not None:
+                particle_draws.append((emitter, bounds[0], bounds[1]))
+
+        ui3d_draws = []
+        for ui_entity in ui3d_entities:
+            quad = build_world_ui_quad(ui_entity)
+            if quad is None:
+                continue
+            ui3d_draws.append((ui_entity, quad[0], *_ui_quad_bounds(quad[0])))
 
         if use_shadows:
             # Culling against the light frustum skips casters that can't
             # contribute to the shadow map (outside shadow_distance or view).
             light_frustum = _ClipFrustum(dir_light["light_vp"]._m)
             renderer.begin_shadow_pass(dir_light["light_vp"])
-            for mesh, tr, wm, (center, radius) in mesh_draws:
+            shadow_cam = shadow_anchor[0] if shadow_anchor is not None else None
+            for mesh, tr, wm, (center, radius), entity in mesh_draws:
                 if not mesh.cast_shadows:
                     continue
                 if not light_frustum.contains(center, radius):
                     continue
+                if shadow_cam is not None:
+                    sdist = _lod_distance(center, shadow_cam)
+                    level = _lod_level_for(entity, sdist)
+                    if level is not None and (level.visible is False or getattr(level, "impostor", False)):
+                        continue
+                    eff = _mesh_lod_params(mesh, level)
+                    if eff is not None and eff["cast_shadows"] is False:
+                        continue
+                    if (shadow_max_render_distance > 0.0
+                            and not _within_render_distance(center, radius, shadow_cam, shadow_max_render_distance)):
+                        continue
                 renderer.draw_shadow_mesh(
                     model=wm,
                     primitive=mesh.primitive,
-                    mesh_path=mesh.mesh_path,
-                    double_sided=mesh.double_sided,
+                    mesh_path=mesh.mesh_path if eff is None else eff["mesh_path"],
+                    double_sided=mesh.double_sided if eff is None else eff["double_sided"],
                 )
 
-            for skin, tr, wm, bones, prim, bone_key, (center, radius) in skinned_draws:
+            for skin, tr, wm, bones, prim, bone_key, (center, radius), entity in skinned_draws:
                 if not skin.cast_shadows or prim.alpha_mode == "BLEND":
                     continue
                 if not light_frustum.contains(center, radius):
                     continue
+                if shadow_cam is not None:
+                    sdist = _lod_distance(center, shadow_cam)
+                    level = _lod_level_for(entity, sdist)
+                    if level is not None and (level.visible is False or getattr(level, "impostor", False)):
+                        continue
+                    eff = _skinned_lod_params(skin, prim, level)
+                    if eff["cast_shadows"] is False:
+                        continue
+                    if (shadow_max_render_distance > 0.0
+                            and not _within_render_distance(center, radius, shadow_cam, shadow_max_render_distance)):
+                        continue
+                else:
+                    eff = None
                 renderer.draw_skinned_shadow_mesh(
                     mesh_path=skin.mesh_path,
                     mesh_name=prim.key,
                     bone_matrices=bones,
                     model=wm,
-                    double_sided=bool(skin.double_sided or prim.double_sided),
+                    double_sided=bool(skin.double_sided or prim.double_sided) if eff is None else eff["double_sided"],
                     bone_cache_key=bone_key,
                 )
 
@@ -616,33 +883,67 @@ class Render3DSystem(System):
             # Conservative sphere-vs-frustum culling for this view.
             frustum = _ClipFrustum(proj_mat._m @ view_mat._m)
             cam_pos = view_info["camera_pos"]
+            view_cam = view_info.get("camera")
+            max_render_distance = (
+                max(0.0, float(getattr(view_cam, "max_render_distance", 0.0) or 0.0))
+                if view_cam is not None else 0.0
+            )
 
             # Split opaque and transparent meshes. Opaque draws first (depth
             # writes on), then transparent sorted back-to-front (depth writes
             # off) so alpha compositing is correct.
+            cam_right, cam_up = self._view_basis(view_info)
             opaque_meshes = []
             transparent_meshes = []
-            for mesh, tr, wm, (center, radius) in mesh_draws:
-                if not frustum.contains(center, radius):
+            for mesh, tr, wm, (center, radius), entity in mesh_draws:
+                level, _lod = _lod_level_for_view(entity, center, radius, cam_pos, view_info)
+                if level is not None and level.visible is False:
                     continue
-                entry = (mesh, tr, wm, center)
-                if _surface_has_alpha(mesh.get_texture_surface()):
+                eff = _mesh_lod_params(mesh, level)
+                cull_center, cull_radius = center, float(radius)
+                if eff is not None and eff["mesh_override"]:
+                    # Per-level bounds: the swapped-in LOD mesh gets its own
+                    # bounding sphere instead of the inflated base-mesh one.
+                    lb = renderer.get_mesh_bounds(mesh.primitive, eff["mesh_path"])
+                    if lb is not None:
+                        cull_center, cull_radius = self._world_bounds(wm, lb)
+                if not _within_render_distance(cull_center, cull_radius, cam_pos, max_render_distance):
+                    continue
+                if not frustum.contains(cull_center, cull_radius):
+                    continue
+                if eff is not None:
+                    eff["cull_center"] = cull_center
+                    eff["cull_radius"] = cull_radius
+                entry = (mesh, tr, wm, cull_center, eff)
+                tex = eff["texture_surface"] if eff is not None else mesh.get_texture_surface()
+                if (eff is not None and eff.get("impostor")) or _surface_has_alpha(tex):
                     transparent_meshes.append(entry)
                 else:
                     opaque_meshes.append(entry)
 
-            for mesh, tr, wm, _center in opaque_meshes:
+            for mesh, tr, wm, _center, eff in opaque_meshes:
+                if eff is not None and eff.get("impostor"):
+                    verts = _build_billboard_vertices(
+                        eff.get("cull_center", _center),
+                        max(eff.get("cull_radius", 1.0), 1e-3),
+                        _norm_billboard_color(eff["color"]),
+                    )
+                    renderer.draw_particles(
+                        verts, view_mat, proj_mat, cam_right, cam_up,
+                        texture_surface=eff["texture_surface"], additive=False,
+                    )
+                    continue
                 renderer.draw_mesh(
                     model=wm,
                     view=view_mat,
                     proj=proj_mat,
                     primitive=mesh.primitive,
-                    mesh_path=mesh.mesh_path,
-                    texture_surface=mesh.get_texture_surface(),
-                    color=mesh.color,
-                    double_sided=mesh.double_sided,
+                    mesh_path=mesh.mesh_path if eff is None else eff["mesh_path"],
+                    texture_surface=mesh.get_texture_surface() if eff is None else eff["texture_surface"],
+                    color=mesh.color if eff is None else eff["color"],
+                    double_sided=mesh.double_sided if eff is None else eff["double_sided"],
                     use_checker_fallback=mesh.use_checker_fallback,
-                    receive_shadows=mesh.receive_shadows,
+                    receive_shadows=mesh.receive_shadows if eff is None else eff["receive_shadows"],
                     transparent=False,
                 )
 
@@ -655,33 +956,63 @@ class Render3DSystem(System):
                         + (e[3].z - cam_pos[2]) ** 2
                     )
                 )
-                for mesh, tr, wm, _center in transparent_meshes:
+                for mesh, tr, wm, _center, eff in transparent_meshes:
+                    if eff is not None and eff.get("impostor"):
+                        verts = _build_billboard_vertices(
+                            eff.get("cull_center", _center),
+                            max(eff.get("cull_radius", 1.0), 1e-3),
+                            _norm_billboard_color(eff["color"]),
+                        )
+                        renderer.draw_particles(
+                            verts, view_mat, proj_mat, cam_right, cam_up,
+                            texture_surface=eff["texture_surface"], additive=False,
+                        )
+                        continue
                     renderer.draw_mesh(
                         model=wm,
                         view=view_mat,
                         proj=proj_mat,
                         primitive=mesh.primitive,
-                        mesh_path=mesh.mesh_path,
-                        texture_surface=mesh.get_texture_surface(),
-                        color=mesh.color,
-                        double_sided=mesh.double_sided,
+                        mesh_path=mesh.mesh_path if eff is None else eff["mesh_path"],
+                        texture_surface=mesh.get_texture_surface() if eff is None else eff["texture_surface"],
+                        color=mesh.color if eff is None else eff["color"],
+                        double_sided=mesh.double_sided if eff is None else eff["double_sided"],
                         use_checker_fallback=mesh.use_checker_fallback,
-                        receive_shadows=mesh.receive_shadows,
+                        receive_shadows=mesh.receive_shadows if eff is None else eff["receive_shadows"],
                         transparent=True,
                     )
 
             opaque_skins = []
             transparent_skins = []
-            for skin, tr, wm, bones, prim, bone_key, (center, radius) in skinned_draws:
+            for skin, tr, wm, bones, prim, bone_key, (center, radius), entity in skinned_draws:
+                level, _lod = _lod_level_for_view(entity, center, radius, cam_pos, view_info)
+                if level is not None and level.visible is False:
+                    continue
+                if not _within_render_distance(center, radius, cam_pos, max_render_distance):
+                    continue
                 if not frustum.contains(center, radius):
                     continue
-                entry = (skin, tr, wm, bones, prim, bone_key, center)
-                if prim.alpha_mode == "BLEND" or _surface_has_alpha(skin.get_texture_surface()):
+                eff = _skinned_lod_params(skin, prim, level)
+                eff["cull_center"] = center
+                eff["cull_radius"] = float(radius)
+                entry = (skin, tr, wm, bones, prim, bone_key, center, eff)
+                if eff.get("impostor") or prim.alpha_mode == "BLEND" or _surface_has_alpha(eff["texture_surface"]):
                     transparent_skins.append(entry)
                 else:
                     opaque_skins.append(entry)
 
-            for skin, tr, wm, bones, prim, bone_key, _center in opaque_skins:
+            for skin, tr, wm, bones, prim, bone_key, _center, eff in opaque_skins:
+                if eff.get("impostor"):
+                    verts = _build_billboard_vertices(
+                        eff.get("cull_center", _center),
+                        max(eff.get("cull_radius", 1.0), 1e-3),
+                        _norm_billboard_color(eff["color"]),
+                    )
+                    renderer.draw_particles(
+                        verts, view_mat, proj_mat, cam_right, cam_up,
+                        texture_surface=eff["texture_surface"], additive=False,
+                    )
+                    continue
                 renderer.draw_skinned_mesh(
                     model=wm,
                     view=view_mat,
@@ -689,11 +1020,11 @@ class Render3DSystem(System):
                     mesh_path=skin.mesh_path,
                     mesh_name=prim.key,
                     bone_matrices=bones,
-                    texture_surface=skin.get_texture_surface(),
-                    color=skin.color,
-                    double_sided=skin.double_sided,
+                    texture_surface=eff["texture_surface"],
+                    color=eff["color"],
+                    double_sided=eff["double_sided"],
                     use_checker_fallback=skin.use_checker_fallback,
-                    receive_shadows=skin.receive_shadows,
+                    receive_shadows=eff["receive_shadows"],
                     transparent=False,
                     bone_cache_key=bone_key,
                 )
@@ -706,7 +1037,18 @@ class Render3DSystem(System):
                         + (e[6].z - cam_pos[2]) ** 2
                     )
                 )
-                for skin, tr, wm, bones, prim, bone_key, _center in transparent_skins:
+                for skin, tr, wm, bones, prim, bone_key, _center, eff in transparent_skins:
+                    if eff.get("impostor"):
+                        verts = _build_billboard_vertices(
+                            eff.get("cull_center", _center),
+                            max(eff.get("cull_radius", 1.0), 1e-3),
+                            _norm_billboard_color(eff["color"]),
+                        )
+                        renderer.draw_particles(
+                            verts, view_mat, proj_mat, cam_right, cam_up,
+                            texture_surface=eff["texture_surface"], additive=False,
+                        )
+                        continue
                     renderer.draw_skinned_mesh(
                         model=wm,
                         view=view_mat,
@@ -714,18 +1056,22 @@ class Render3DSystem(System):
                         mesh_path=skin.mesh_path,
                         mesh_name=prim.key,
                         bone_matrices=bones,
-                        texture_surface=skin.get_texture_surface(),
-                        color=skin.color,
-                        double_sided=skin.double_sided,
+                        texture_surface=eff["texture_surface"],
+                        color=eff["color"],
+                        double_sided=eff["double_sided"],
                         use_checker_fallback=skin.use_checker_fallback,
-                        receive_shadows=skin.receive_shadows,
+                        receive_shadows=eff["receive_shadows"],
                         transparent=True,
                         bone_cache_key=bone_key,
                     )
 
             # Camera-facing billboard particles (world-space simulation)
             cam_right, cam_up = self._view_basis(view_info)
-            for emitter, tr in particle_emitters:
+            for emitter, p_center, p_radius in particle_draws:
+                if not _within_render_distance(p_center, p_radius, cam_pos, max_render_distance):
+                    continue
+                if not frustum.contains(p_center, p_radius):
+                    continue
                 verts = _build_particle_vertices(emitter)
                 if verts is None:
                     continue
@@ -744,16 +1090,16 @@ class Render3DSystem(System):
                 )
 
             # World-space UI quads (unlit, depth-tested, alpha-blended)
-            for ui_entity in ui3d_entities:
+            for ui_entity, ui_model, ui_center, ui_radius in ui3d_draws:
+                if not _within_render_distance(ui_center, ui_radius, cam_pos, max_render_distance):
+                    continue
+                if not frustum.contains(ui_center, ui_radius):
+                    continue
                 surf = render_ui_entity_surface(ui_entity)
                 if surf is None:
                     continue
-                quad = build_world_ui_quad(ui_entity)
-                if quad is None:
-                    continue
-                model, _wu, _hu = quad
                 renderer.draw_ui_quad(
-                    model, view_mat, proj_mat,
+                    ui_model, view_mat, proj_mat,
                     texture_surface=surf,
                     cache_key=ui_entity,
                 )

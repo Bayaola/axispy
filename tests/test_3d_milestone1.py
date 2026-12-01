@@ -106,7 +106,7 @@ class TestSerializer3D:
         scene = Scene("Test3D")
         cam_ent = scene.world.create_entity("Cam")
         cam_ent.add_component(Transform3D(x=0.0, y=2.0, z=5.0, rotation_x=-15.0))
-        cam_ent.add_component(Camera3D(fov=75.0, near=0.2, far=500.0, clear_color=(10, 20, 30, 255)))
+        cam_ent.add_component(Camera3D(fov=75.0, near=0.2, far=500.0, clear_color=(10, 20, 30, 255), max_render_distance=320.0))
 
         cube_ent = scene.world.create_entity("Cube")
         cube_ent.add_component(Transform3D(x=1.0, y=2.0, z=-3.0, rotation_y=45.0, scale_x=2.0))
@@ -120,6 +120,7 @@ class TestSerializer3D:
         assert loaded_cam.get_component(Transform3D).z == pytest.approx(5.0)
         assert loaded_cam.get_component(Camera3D).fov == pytest.approx(75.0)
         assert loaded_cam.get_component(Camera3D).clear_color == (10, 20, 30, 255)
+        assert loaded_cam.get_component(Camera3D).max_render_distance == pytest.approx(320.0)
 
         loaded_cube = loaded.world.get_entity_by_name("Cube")
         assert loaded_cube is not None

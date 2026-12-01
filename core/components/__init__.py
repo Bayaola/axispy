@@ -39,6 +39,7 @@ from core.components.light3d import DirectionalLight3D, PointLight3D, SpotLight3
 from core.components.animator3d import Animator3D
 from core.components.skinned_mesh import SkinnedMeshRenderer
 from core.components.particle_emitter3d import ParticleEmitter3D
+from core.components.lod import LODGroupComponent, LODLevel
 
 __all__ = [
     "Transform", "Transform3D", "CameraComponent", "Camera3D", "MeshRenderer", "Rigidbody2D",
@@ -61,4 +62,5 @@ __all__ = [
     "PointLight2D", "SpotLight2D", "LightOccluder2D",
     "DirectionalLight3D", "PointLight3D", "SpotLight3D",
     "Animator3D", "SkinnedMeshRenderer", "ParticleEmitter3D",
+    "LODGroupComponent", "LODLevel",
 ]
