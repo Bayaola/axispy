@@ -351,12 +351,9 @@ class PygameViewport(QWidget):
         tris = None
         try:
             if skin is not None:
-                gmesh = skin.get_mesh()
-                if gmesh is not None and gmesh.vertices is not None and gmesh.vertex_count >= 3:
-                    verts = np.asarray(gmesh.vertices, dtype=np.float64)
-                    tris = verts[:, 0:3].reshape(-1, 3, 3)
-                    if tris.shape[0] == 0:
-                        tris = None
+                asset = skin.get_asset()
+                if asset is not None:
+                    tris = asset.get_pick_triangles(skin.mesh_name)
             else:
                 from core.gpu_3d_renderer import get_mesh_pick_triangles
                 tris = get_mesh_pick_triangles(

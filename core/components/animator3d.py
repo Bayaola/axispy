@@ -38,6 +38,8 @@ class Animator3D(Component):
         self._clip = None
         self._asset_path: str | None = None
         self._bone_matrices: list = []
+        self._skin_palettes: list[list] = []
+        self._world_matrices: list = []
 
     # -- Asset / clip resolution -------------------------------------------
 
@@ -96,6 +98,8 @@ class Animator3D(Component):
         clip = self.get_clip()
         if clip is None:
             self._bone_matrices = []
+            self._skin_palettes = []
+            self._world_matrices = []
             return
 
         if self.is_playing:
@@ -115,11 +119,25 @@ class Animator3D(Component):
         asset = self._ensure_asset()
         if asset is None:
             self._bone_matrices = []
+            self._skin_palettes = []
+            self._world_matrices = []
             return
-        from core.mesh3d import compute_skin_palettes
-        palettes = compute_skin_palettes(asset, clip, self.time)
-        # Use the first skin's palette (multi-skin meshes share the animator)
+        from core.math3d import Matrix4
+        from core.mesh3d import compute_skin_palettes_from_worlds, compute_world_matrices
+        worlds = compute_world_matrices(asset, clip, self.time)
+        palettes = compute_skin_palettes_from_worlds(asset, worlds)
+        self._world_matrices = [Matrix4(w) for w in worlds]
+        self._skin_palettes = palettes
         self._bone_matrices = palettes[0] if palettes else []
+
+    def get_bone_palette(self, skin_index: int = 0) -> list:
+        if 0 <= skin_index < len(self._skin_palettes):
+            return self._skin_palettes[skin_index]
+        return self._bone_matrices
+
+    @property
+    def world_matrices(self) -> list:
+        return self._world_matrices
 
     @property
     def bone_matrices(self) -> list:
@@ -131,3 +149,5 @@ class Animator3D(Component):
 
     def on_destroy(self) -> None:
         self._bone_matrices = []
+        self._skin_palettes = []
+        self._world_matrices = []

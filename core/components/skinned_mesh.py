@@ -1,7 +1,9 @@
 """Skinned 3D mesh renderer component for glTF skeletal meshes."""
 from __future__ import annotations
 
+import pygame
 from core.ecs import Component
+from core.resources import ResourceManager
 
 
 class SkinnedMeshRenderer(Component):
@@ -31,6 +33,28 @@ class SkinnedMeshRenderer(Component):
         self.use_checker_fallback = bool(use_checker_fallback)
         self._asset = None
         self._loaded_path: str | None = None
+        self._surface: pygame.Surface | None = None
+        self._loaded_texture_path: str | None = None
+        if self.texture_path:
+            self.load_texture(self.texture_path)
+
+    def load_texture(self, path: str | None) -> pygame.Surface | None:
+        """Load an override texture; takes precedence over the glTF material."""
+        self.texture_path = path
+        if not path:
+            self._surface = None
+            self._loaded_texture_path = None
+            return None
+        img = ResourceManager.load_image(path)
+        if img is not None:
+            self._surface = img
+            self._loaded_texture_path = path
+        return img
+
+    def get_texture_surface(self) -> pygame.Surface | None:
+        if self.texture_path and self._loaded_texture_path != self.texture_path:
+            self.load_texture(self.texture_path)
+        return self._surface
 
     def get_asset(self):
         """Return the cached GltfAsset for mesh_path (or None)."""

@@ -20,6 +20,23 @@ from core.math3d import Matrix4, Vector3
 from core.ui_raster import build_world_ui_quad, measure_ui_entity, render_ui_entity_surface
 
 _r3d_sys_logger = get_logger("render3d_system")
+_IDENTITY_PALETTE = [Matrix4.identity()]
+
+
+def _surface_has_alpha(surface) -> bool:
+    """Cheaply detect whether a pygame surface may contain transparent pixels.
+
+    A surface with the ``SRCALPHA`` flag is treated as potentially transparent;
+    surfaces without it (e.g. converted 24-bit textures) are opaque. This avoids
+    a per-pixel scan while still correctly classifying the common PNG-with-alpha
+    case.
+    """
+    if surface is None:
+        return False
+    try:
+        return bool(surface.get_flags() & pygame.SRCALPHA)
+    except Exception:
+        return False
 
 
 def _build_grid_lines(half_extent: int = 10, step: float = 1.0) -> np.ndarray:
@@ -224,13 +241,37 @@ class Render3DSystem(System):
             _r3d_sys_logger.warning("Failed to create standalone 3D renderer", error=str(exc))
             return None
 
-    @staticmethod
-    def _world_bounds(world_matrix: Matrix4) -> tuple[Vector3, float]:
-        """Conservative world-space bounding sphere (center, radius) for culling."""
+    def _world_bounds(
+        self,
+        world_matrix: Matrix4,
+        local_bounds: tuple[float, float, float, float] | None = None,
+        inflate: float = 1.0,
+    ) -> tuple[Vector3, float]:
+        """World-space bounding sphere (center, radius) for frustum culling.
+
+        When *local_bounds* (cx, cy, cz, r in mesh local space) is supplied, the
+        center is transformed by the world matrix and the radius is scaled by
+        the largest world-space column-norm of the upper 3x3 (a conservative
+        upper bound for non-uniform scale). *inflate* expands the radius (used
+        for skinned meshes whose vertices can move outside the bind-pose sphere
+        during animation). Falls back to a unit-sphere heuristic when no local
+        bounds are available.
+        """
         m = world_matrix._m
-        center = Vector3(float(m[0, 3]), float(m[1, 3]), float(m[2, 3]))
-        scale = world_matrix.to_scale()
-        radius = max(abs(scale.x), abs(scale.y), abs(scale.z), 0.0) * 1.5 + 0.1
+        if local_bounds is not None:
+            lx, ly, lz, lr = local_bounds
+            wx = float(m[0, 0] * lx + m[0, 1] * ly + m[0, 2] * lz + m[0, 3])
+            wy = float(m[1, 0] * lx + m[1, 1] * ly + m[1, 2] * lz + m[1, 3])
+            wz = float(m[2, 0] * lx + m[2, 1] * ly + m[2, 2] * lz + m[2, 3])
+            center = Vector3(wx, wy, wz)
+            sx = float(np.sqrt(m[0, 0] ** 2 + m[1, 0] ** 2 + m[2, 0] ** 2))
+            sy = float(np.sqrt(m[0, 1] ** 2 + m[1, 1] ** 2 + m[2, 1] ** 2))
+            sz = float(np.sqrt(m[0, 2] ** 2 + m[1, 2] ** 2 + m[2, 2] ** 2))
+            radius = lr * max(sx, sy, sz, 0.0) * inflate
+        else:
+            center = Vector3(float(m[0, 3]), float(m[1, 3]), float(m[2, 3]))
+            scale = world_matrix.to_scale()
+            radius = max(abs(scale.x), abs(scale.y), abs(scale.z), 0.0) * 1.5 + 0.1
         return center, radius
 
     def _resolve_target_size(self) -> tuple[int, int]:
@@ -470,19 +511,50 @@ class Render3DSystem(System):
                 continue
             tr = entity.get_component(Transform3D)
             wm = _draw_matrix(entity, tr)
-            mesh_draws.append((mesh, tr, wm, self._world_bounds(wm)))
+            local_bounds = renderer.get_mesh_bounds(mesh.primitive, mesh.mesh_path)
+            mesh_draws.append((mesh, tr, wm, self._world_bounds(wm, local_bounds)))
 
         skinned_draws = []
         for entity in skinned_entities:
             skin = entity.get_component(SkinnedMeshRenderer)
             if not skin.visible:
                 continue
-            bones = self._get_bone_matrices(entity, skin)
-            if bones is None:
+            asset = skin.get_asset()
+            if asset is None:
                 continue
             tr = entity.get_component(Transform3D)
             wm = _draw_matrix(entity, tr)
-            skinned_draws.append((skin, tr, wm, bones, self._world_bounds(wm)))
+            instances = asset.iter_render_instances(skin.mesh_name)
+            if not instances:
+                continue
+            animator = entity.get_component(Animator3D)
+            if animator is not None and asset.clips and not animator.world_matrices and not animator.bone_matrices:
+                animator.update(0.0)
+            anim_worlds = animator.world_matrices if animator is not None else None
+            bind_worlds = asset.bind_world_mats
+            for node_idx, skin_idx, prim in instances:
+                if skin_idx is not None:
+                    bones = self._get_bone_matrices(entity, skin, skin_index=skin_idx)
+                    if bones is None:
+                        continue
+                    node_wm = wm
+                    bone_key = self._bone_cache_key(skin.entity, skin_idx)
+                    inflate = 1.5
+                else:
+                    bones = _IDENTITY_PALETTE
+                    bone_key = ("identity",)
+                    inflate = 1.0
+                    if node_idx is not None and anim_worlds and node_idx < len(anim_worlds):
+                        node_wm = wm * anim_worlds[node_idx]
+                    elif node_idx is not None and node_idx < len(bind_worlds):
+                        node_wm = wm * Matrix4(bind_worlds[node_idx])
+                    else:
+                        node_wm = wm
+                local_bounds = renderer.get_skinned_mesh_bounds(skin.mesh_path, prim.key)
+                skinned_draws.append(
+                    (skin, tr, node_wm, bones, prim, bone_key,
+                     self._world_bounds(node_wm, local_bounds, inflate=inflate))
+                )
 
         if use_shadows:
             renderer.begin_shadow_pass(dir_light["light_vp"])
@@ -496,14 +568,15 @@ class Render3DSystem(System):
                     double_sided=mesh.double_sided,
                 )
 
-            for skin, tr, wm, bones, _bounds in skinned_draws:
-                if skin.cast_shadows:
+            for skin, tr, wm, bones, prim, bone_key, _bounds in skinned_draws:
+                if skin.cast_shadows and prim.alpha_mode != "BLEND":
                     renderer.draw_skinned_shadow_mesh(
                         mesh_path=skin.mesh_path,
-                        mesh_name=skin.mesh_name,
+                        mesh_name=prim.key,
                         bone_matrices=bones,
                         model=wm,
-                        double_sided=skin.double_sided,
+                        double_sided=bool(skin.double_sided or prim.double_sided),
+                        bone_cache_key=bone_key,
                     )
 
         primary_clear = views[0]["clear_color"] if views else self.clear_color
@@ -524,12 +597,29 @@ class Render3DSystem(System):
                 use_shadows=use_shadows,
             )
 
+            # View/projection and fixed texture units are constant for the whole
+            # view; set them once instead of on every draw call.
+            renderer.set_view_projection(view_mat, proj_mat)
+
             # Conservative sphere-vs-frustum culling for this view.
             frustum = _ClipFrustum(proj_mat._m @ view_mat._m)
+            cam_pos = view_info["camera_pos"]
 
+            # Split opaque and transparent meshes. Opaque draws first (depth
+            # writes on), then transparent sorted back-to-front (depth writes
+            # off) so alpha compositing is correct.
+            opaque_meshes = []
+            transparent_meshes = []
             for mesh, tr, wm, (center, radius) in mesh_draws:
                 if not frustum.contains(center, radius):
                     continue
+                entry = (mesh, tr, wm, center)
+                if _surface_has_alpha(mesh.get_texture_surface()):
+                    transparent_meshes.append(entry)
+                else:
+                    opaque_meshes.append(entry)
+
+            for mesh, tr, wm, _center in opaque_meshes:
                 renderer.draw_mesh(
                     model=wm,
                     view=view_mat,
@@ -541,24 +631,85 @@ class Render3DSystem(System):
                     double_sided=mesh.double_sided,
                     use_checker_fallback=mesh.use_checker_fallback,
                     receive_shadows=mesh.receive_shadows,
+                    transparent=False,
                 )
 
-            for skin, tr, wm, bones, (center, radius) in skinned_draws:
+            if transparent_meshes:
+                # Back-to-front by distance from camera.
+                transparent_meshes.sort(
+                    key=lambda e: -(
+                        (e[3].x - cam_pos[0]) ** 2
+                        + (e[3].y - cam_pos[1]) ** 2
+                        + (e[3].z - cam_pos[2]) ** 2
+                    )
+                )
+                for mesh, tr, wm, _center in transparent_meshes:
+                    renderer.draw_mesh(
+                        model=wm,
+                        view=view_mat,
+                        proj=proj_mat,
+                        primitive=mesh.primitive,
+                        mesh_path=mesh.mesh_path,
+                        texture_surface=mesh.get_texture_surface(),
+                        color=mesh.color,
+                        double_sided=mesh.double_sided,
+                        use_checker_fallback=mesh.use_checker_fallback,
+                        receive_shadows=mesh.receive_shadows,
+                        transparent=True,
+                    )
+
+            opaque_skins = []
+            transparent_skins = []
+            for skin, tr, wm, bones, prim, bone_key, (center, radius) in skinned_draws:
                 if not frustum.contains(center, radius):
                     continue
+                entry = (skin, tr, wm, bones, prim, bone_key, center)
+                if prim.alpha_mode == "BLEND" or _surface_has_alpha(skin.get_texture_surface()):
+                    transparent_skins.append(entry)
+                else:
+                    opaque_skins.append(entry)
+
+            for skin, tr, wm, bones, prim, bone_key, _center in opaque_skins:
                 renderer.draw_skinned_mesh(
                     model=wm,
                     view=view_mat,
                     proj=proj_mat,
                     mesh_path=skin.mesh_path,
-                    mesh_name=skin.mesh_name,
+                    mesh_name=prim.key,
                     bone_matrices=bones,
-                    texture_surface=None,
+                    texture_surface=skin.get_texture_surface(),
                     color=skin.color,
                     double_sided=skin.double_sided,
                     use_checker_fallback=skin.use_checker_fallback,
                     receive_shadows=skin.receive_shadows,
+                    transparent=False,
+                    bone_cache_key=bone_key,
                 )
+
+            if transparent_skins:
+                transparent_skins.sort(
+                    key=lambda e: -(
+                        (e[6].x - cam_pos[0]) ** 2
+                        + (e[6].y - cam_pos[1]) ** 2
+                        + (e[6].z - cam_pos[2]) ** 2
+                    )
+                )
+                for skin, tr, wm, bones, prim, bone_key, _center in transparent_skins:
+                    renderer.draw_skinned_mesh(
+                        model=wm,
+                        view=view_mat,
+                        proj=proj_mat,
+                        mesh_path=skin.mesh_path,
+                        mesh_name=prim.key,
+                        bone_matrices=bones,
+                        texture_surface=skin.get_texture_surface(),
+                        color=skin.color,
+                        double_sided=skin.double_sided,
+                        use_checker_fallback=skin.use_checker_fallback,
+                        receive_shadows=skin.receive_shadows,
+                        transparent=True,
+                        bone_cache_key=bone_key,
+                    )
 
             # Camera-facing billboard particles (world-space simulation)
             cam_right, cam_up = self._view_basis(view_info)
@@ -628,7 +779,9 @@ class Render3DSystem(System):
         if self.use_fbo and self.target_surface is not None:
             self.last_frame_rgb = renderer.read_fbo_to_surface(self.target_surface)
 
-    def _get_bone_matrices(self, entity: Entity, skin: SkinnedMeshRenderer):
+    def _get_bone_matrices(
+        self, entity: Entity, skin: SkinnedMeshRenderer, skin_index: int = 0
+    ):
         """Return the bone palette for a skinned entity (animated or bind pose)."""
         asset = skin.get_asset()
         if asset is None:
@@ -646,18 +799,32 @@ class Render3DSystem(System):
         if animator is not None:
             if not animator.bone_matrices:
                 animator.update(0.0)  # ensure palette exists if sim system hasn't run
-            bones = animator.bone_matrices
+            bones = animator.get_bone_palette(skin_index)
             if bones:
                 return bones
-        cached = getattr(skin, "_bind_bones", None)
-        if cached is not None:
-            return cached
-        from core.mesh3d import bind_pose_palettes
-        palettes = bind_pose_palettes(asset)
-        bones = palettes[0] if palettes else None
-        if bones is not None:
-            skin._bind_bones = bones
-        return bones
+        cached_palettes = getattr(skin, "_bind_palettes", None)
+        if cached_palettes is None:
+            from core.mesh3d import bind_pose_palettes
+            cached_palettes = bind_pose_palettes(asset)
+            skin._bind_palettes = cached_palettes
+        if 0 <= skin_index < len(cached_palettes):
+            return cached_palettes[skin_index]
+        return cached_palettes[0] if cached_palettes else None
+
+    def _bone_cache_key(self, entity: Entity, skin_index: int = 0):
+        """Return a stable bone-palette cache key, or None for animated meshes.
+
+        Static/bind-pose skinned meshes reuse the same palette every frame, so
+        the packed bytes are cached once. Animated meshes (Animator3D playing)
+        change bones every frame and get ``None`` to avoid poisoning the cache
+        with one-shot keys.
+        """
+        if entity is None:
+            return None
+        animator = entity.get_component(Animator3D)
+        if animator is not None and animator.is_playing:
+            return None
+        return ("bind", entity.id, skin_index)
 
     @staticmethod
     def _view_basis(view_info: dict) -> tuple[tuple[float, float, float], tuple[float, float, float]]:

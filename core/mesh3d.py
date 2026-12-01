@@ -10,6 +10,7 @@ import base64
 import io
 import os
 from collections import OrderedDict
+from urllib.parse import unquote
 
 import numpy as np
 
@@ -33,24 +34,53 @@ _CTYPES = {
 }
 _TTYPES = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
 
-MAX_SKIN_BONES = 48
+MAX_SKIN_BONES = 256
 VERTEX_STRIDE = 16
 
 _asset_cache: "OrderedDict[str, GltfAsset]" = OrderedDict()
 _ASSET_CACHE_LIMIT = 32
 
 
+def _linear_to_srgb(c: float) -> float:
+    c = max(0.0, min(1.0, float(c)))
+    if c <= 0.0031308:
+        return 12.92 * c
+    return min(1.0, 1.055 * (c ** (1.0 / 2.4)) - 0.055)
+
+
 class GltfMeshData:
-    """Decoded mesh: interleaved skinned vertex array + optional base color texture."""
+    """Decoded mesh primitive: interleaved skinned vertex array + material info."""
 
-    __slots__ = ("name", "vertices", "vertex_count", "triangle_count", "texture")
+    __slots__ = (
+        "name", "key", "vertices", "vertex_count", "triangle_count",
+        "texture", "base_color_factor", "double_sided",
+        "alpha_mode", "alpha_cutoff", "unlit",
+    )
 
-    def __init__(self, name: str, vertices: np.ndarray, texture=None):
+    def __init__(
+        self,
+        name: str,
+        vertices: np.ndarray,
+        texture=None,
+        *,
+        key: str | None = None,
+        base_color_factor: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0),
+        double_sided: bool = False,
+        alpha_mode: str = "OPAQUE",
+        alpha_cutoff: float = 0.5,
+        unlit: bool = False,
+    ):
         self.name = name
+        self.key = key if key is not None else name
         self.vertices = vertices
         self.vertex_count = int(vertices.shape[0]) if vertices is not None else 0
         self.triangle_count = self.vertex_count // 3
         self.texture = texture
+        self.base_color_factor = tuple(float(v) for v in base_color_factor[:4])
+        self.double_sided = bool(double_sided)
+        self.alpha_mode = str(alpha_mode or "OPAQUE").upper()
+        self.alpha_cutoff = float(alpha_cutoff if alpha_cutoff is not None else 0.5)
+        self.unlit = bool(unlit)
 
 
 class GltfSkin:
@@ -79,34 +109,133 @@ class GltfAsset:
     """Fully decoded glTF asset: meshes, skins, node hierarchy, animations."""
 
     __slots__ = (
-        "path", "meshes", "skins", "clips", "node_parents", "node_order",
+        "path", "meshes", "mesh_primitives", "mesh_nodes", "skins", "clips",
+        "node_names", "node_parents", "node_order",
         "node_pos", "node_rot", "node_scale", "node_local_mats",
+        "bind_world_mats",
     )
 
     def __init__(self, path: str):
         self.path = path
         self.meshes: "OrderedDict[str, GltfMeshData]" = OrderedDict()
+        self.mesh_primitives: list[list[GltfMeshData]] = []
+        self.mesh_nodes: list[tuple[int, int, int | None]] = []
         self.skins: list[GltfSkin] = []
         self.clips: list[GltfClip] = []
+        self.node_names: list[str] = []
         self.node_parents: list[int] = []
         self.node_order: list[int] = []
         self.node_pos: list[np.ndarray] = []
         self.node_rot: list[np.ndarray] = []
         self.node_scale: list[np.ndarray] = []
         self.node_local_mats: list[np.ndarray] = []
+        self.bind_world_mats: list[np.ndarray] = []
 
     @property
     def is_skinned(self) -> bool:
-        return bool(self.skins) and any(
-            m.vertex_count > 0 for m in self.meshes.values()
-        )
+        if not self.skins or not any(m.vertex_count > 0 for m in self.meshes.values()):
+            return False
+        if self.mesh_nodes:
+            return any(skin_idx is not None for _, _, skin_idx in self.mesh_nodes)
+        return True
 
     def find_mesh(self, mesh_name: str | None = None) -> GltfMeshData | None:
         if mesh_name:
             mesh = self.meshes.get(mesh_name)
             if mesh is not None:
                 return mesh
+            # Fall back to matching original name or primitive 0 of a multi-primitive mesh.
+            for mdata in self.meshes.values():
+                if mdata.name == mesh_name or mdata.name.startswith(f"{mesh_name}__prim"):
+                    return mdata
         return next(iter(self.meshes.values()), None)
+
+    def find_mesh_primitives(self, mesh_name: str | None = None) -> list[GltfMeshData]:
+        """Return all primitive chunks belonging to a glTF mesh.
+
+        Multi-material glTF meshes are split into one GltfMeshData per primitive
+        (named "<name>" for prim 0 and "<name>__prim<index>" for the rest).
+        This returns them in primitive order. When *mesh_name* is None the first
+        mesh's primitives are returned.
+        """
+        if mesh_name:
+            exact = self.meshes.get(mesh_name)
+            if exact is not None and "__prim" not in exact.name:
+                # Base name: collect prim 0 (exact) + subsequent primitives.
+                result = [exact]
+                i = 1
+                while True:
+                    sub = self.meshes.get(f"{mesh_name}__prim{i}")
+                    if sub is None:
+                        break
+                    result.append(sub)
+                    i += 1
+                return result
+            if exact is not None:
+                return [exact]
+            # Match by base name across disambiguated meshes
+            matched = [
+                m for m in self.meshes.values()
+                if m.name == mesh_name or m.name.startswith(f"{mesh_name}__prim")
+            ]
+            return matched
+        first = next(iter(self.meshes.values()), None)
+        if first is None:
+            return []
+        return self.find_mesh_primitives(first.name.split("__prim")[0])
+
+    def iter_render_instances(
+        self, mesh_name: str | None = None
+    ) -> list[tuple[int | None, int | None, GltfMeshData]]:
+        """Return ``(node_index, skin_index, GltfMeshData)`` items to render.
+
+        When *mesh_name* is None, all mesh-bearing nodes in the active scene are
+        returned (or all meshes when the glTF defines no mesh nodes). When
+        *mesh_name* is given, only matching meshes/nodes are returned.
+        """
+        if self.mesh_nodes:
+            items: list[tuple[int | None, int | None, GltfMeshData]] = []
+            for node_idx, mesh_idx, skin_idx in self.mesh_nodes:
+                if mesh_idx < 0 or mesh_idx >= len(self.mesh_primitives):
+                    continue
+                prims = self.mesh_primitives[mesh_idx]
+                node_nm = self.node_names[node_idx] if node_idx < len(self.node_names) else ""
+                for prim in prims:
+                    if mesh_name:
+                        base = prim.name.split("__prim")[0]
+                        if (
+                            prim.key != mesh_name
+                            and prim.name != mesh_name
+                            and base != mesh_name
+                            and node_nm != mesh_name
+                        ):
+                            continue
+                    items.append((node_idx, skin_idx, prim))
+            if items or mesh_name is None:
+                return items
+
+        # Fallback when glTF has no mesh-bearing nodes (e.g. minimal synthetic GLBs)
+        skin_idx = 0 if self.is_skinned else None
+        prims = self.find_mesh_primitives(mesh_name) if mesh_name else list(self.meshes.values())
+        return [(None, skin_idx, prim) for prim in prims]
+
+    def get_pick_triangles(self, mesh_name: str | None = None) -> np.ndarray | None:
+        """Return asset-local (T, 3, 3) float64 pick triangles across active mesh nodes."""
+        chunks: list[np.ndarray] = []
+        worlds = self.bind_world_mats
+        for node_idx, skin_idx, prim in self.iter_render_instances(mesh_name):
+            if prim.vertices is None or prim.vertex_count < 3:
+                continue
+            pts = prim.vertices[:, 0:3].astype(np.float64)
+            if skin_idx is None and node_idx is not None and node_idx < len(worlds):
+                m = worlds[node_idx]
+                pts = pts @ m[:3, :3].T + m[:3, 3]
+            tris = pts.reshape(-1, 3, 3)
+            if tris.shape[0] > 0:
+                chunks.append(tris)
+        if not chunks:
+            return None
+        return np.concatenate(chunks, axis=0) if len(chunks) > 1 else chunks[0]
 
     def find_clip(self, name: str | None = None, index: int = 0) -> GltfClip | None:
         if not self.clips:
@@ -119,6 +248,17 @@ class GltfAsset:
         if 0 <= index < len(self.clips):
             return self.clips[index]
         return self.clips[0]
+
+
+def _resolve_uri_path(base_dir: str, uri: str) -> str:
+    """Resolve a glTF URI relative to base_dir, handling URL-encoded characters."""
+    rel = uri.replace("/", os.sep)
+    path = rel if os.path.isabs(rel) else os.path.join(base_dir, rel)
+    if os.path.isfile(path):
+        return path
+    decoded = unquote(uri).replace("/", os.sep)
+    alt = decoded if os.path.isabs(decoded) else os.path.join(base_dir, decoded)
+    return alt if os.path.isfile(alt) else path
 
 
 def _buffer_bytes(gltf, buffer_index: int, base_dir: str) -> bytes:
@@ -148,7 +288,7 @@ def _buffer_bytes(gltf, buffer_index: int, base_dir: str) -> bytes:
             except Exception:
                 data = b""
         else:
-            path = uri if os.path.isabs(uri) else os.path.join(base_dir, uri.replace("/", os.sep))
+            path = _resolve_uri_path(base_dir, uri)
             try:
                 with open(path, "rb") as fh:
                     data = fh.read()
@@ -189,11 +329,18 @@ def _accessor_array(gltf, accessor_index, base_dir: str) -> np.ndarray | None:
     itemsize = dtype.itemsize * comp_count
 
     if stride and stride != itemsize:
-        out = np.empty((count, comp_count), dtype=np.float64)
-        for i in range(count):
-            off = start + i * stride
-            out[i] = np.frombuffer(raw, dtype=dtype, count=comp_count, offset=off)
+        needed = start + (count - 1) * stride + itemsize
+        if needed > len(raw):
+            return None
+        view = np.lib.stride_tricks.as_strided(
+            np.frombuffer(raw, dtype=dtype, offset=start),
+            shape=(count, comp_count),
+            strides=(stride, dtype.itemsize),
+        )
+        out = view.astype(np.float64)
     else:
+        if start + count * itemsize > len(raw):
+            return None
         arr = np.frombuffer(raw, dtype=dtype, count=count * comp_count, offset=start)
         out = arr.reshape(count, comp_count).astype(np.float64)
 
@@ -208,6 +355,16 @@ def _accessor_array(gltf, accessor_index, base_dir: str) -> np.ndarray | None:
 
 def _image_surface(gltf, image_index: int, base_dir: str):
     """Decode a glTF image (embedded bufferView or URI) to a pygame.Surface."""
+    img_cache = getattr(gltf, "_axispy_img_cache", None)
+    if img_cache is None:
+        img_cache = {}
+        try:
+            gltf._axispy_img_cache = img_cache
+        except Exception:
+            pass
+    if image_index in img_cache:
+        return img_cache[image_index]
+
     try:
         import pygame
     except Exception:
@@ -224,13 +381,15 @@ def _image_surface(gltf, image_index: int, base_dir: str):
                 _, _, payload = uri.partition(",")
                 data = base64.b64decode(payload)
             except Exception:
+                img_cache[image_index] = None
                 return None
         else:
-            path = uri if os.path.isabs(uri) else os.path.join(base_dir, uri.replace("/", os.sep))
+            path = _resolve_uri_path(base_dir, uri)
             try:
                 with open(path, "rb") as fh:
                     data = fh.read()
             except OSError:
+                img_cache[image_index] = None
                 return None
     else:
         bv_index = getattr(img, "bufferView", None)
@@ -243,6 +402,7 @@ def _image_surface(gltf, image_index: int, base_dir: str):
                 length = int(getattr(bv, "byteLength", 0) or len(raw))
                 data = raw[off:off + length]
     if not data:
+        img_cache[image_index] = None
         return None
     try:
         surface = pygame.image.load(io.BytesIO(data))
@@ -250,36 +410,83 @@ def _image_surface(gltf, image_index: int, base_dir: str):
             surface = surface.convert_alpha()
         except Exception:
             pass
+        img_cache[image_index] = surface
         return surface
     except Exception:
+        img_cache[image_index] = None
         return None
+
+
+def _extract_material(gltf, material_index, base_dir: str) -> tuple:
+    """Return (surface, tex_coord, base_color_srgb_rgba, double_sided, alpha_mode, alpha_cutoff, unlit)."""
+    materials = getattr(gltf, "materials", None) or []
+    if material_index is None or material_index < 0 or material_index >= len(materials):
+        return (None, 0, (1.0, 1.0, 1.0, 1.0), False, "OPAQUE", 0.5, False)
+    mat = materials[material_index]
+    ext = getattr(mat, "extensions", None) or {}
+    if isinstance(ext, dict):
+        sg = ext.get("KHR_materials_pbrSpecularGlossiness")
+        unlit = "KHR_materials_unlit" in ext
+    else:
+        sg = getattr(ext, "KHR_materials_pbrSpecularGlossiness", None)
+        unlit = getattr(ext, "KHR_materials_unlit", None) is not None
+
+    pbr = getattr(mat, "pbrMetallicRoughness", None)
+    bct = getattr(pbr, "baseColorTexture", None) if pbr is not None else None
+    tex_index = getattr(bct, "index", None) if bct is not None else getattr(mat, "baseColorTexture", None)
+    tex_coord = getattr(bct, "texCoord", None) if bct is not None else 0
+    if isinstance(tex_index, dict):
+        tex_coord = tex_index.get("texCoord", 0)
+        tex_index = tex_index.get("index")
+    if tex_index is None and sg is not None:
+        diffuse = sg.get("diffuseTexture") if isinstance(sg, dict) else getattr(sg, "diffuseTexture", None)
+        if isinstance(diffuse, dict):
+            tex_index = diffuse.get("index")
+            tex_coord = diffuse.get("texCoord", 0)
+        elif diffuse is not None:
+            tex_index = getattr(diffuse, "index", None)
+            tex_coord = getattr(diffuse, "texCoord", 0)
+    tex_coord = int(tex_coord or 0)
+
+    raw_factor = getattr(pbr, "baseColorFactor", None) if pbr is not None else None
+    if raw_factor is None and sg is not None:
+        raw_factor = sg.get("diffuseFactor") if isinstance(sg, dict) else getattr(sg, "diffuseFactor", None)
+    if raw_factor is not None and len(raw_factor) >= 4:
+        bcf = (
+            _linear_to_srgb(raw_factor[0]),
+            _linear_to_srgb(raw_factor[1]),
+            _linear_to_srgb(raw_factor[2]),
+            max(0.0, min(1.0, float(raw_factor[3]))),
+        )
+    else:
+        bcf = (1.0, 1.0, 1.0, 1.0)
+
+    double_sided = bool(getattr(mat, "doubleSided", False))
+    alpha_mode = str(getattr(mat, "alphaMode", None) or "OPAQUE").upper()
+    alpha_cutoff = float(getattr(mat, "alphaCutoff", None) if getattr(mat, "alphaCutoff", None) is not None else 0.5)
+
+    surface = None
+    if tex_index is not None:
+        textures = getattr(gltf, "textures", None) or []
+        if 0 <= tex_index < len(textures):
+            source = getattr(textures[tex_index], "source", None)
+            if source is not None:
+                surface = _image_surface(gltf, int(source), base_dir)
+    return (surface, tex_coord, bcf, double_sided, alpha_mode, alpha_cutoff, unlit)
 
 
 def _material_texture(gltf, material_index, base_dir: str):
     """Resolve a material's baseColorTexture to a pygame.Surface (or None)."""
-    materials = getattr(gltf, "materials", None) or []
-    if material_index is None or material_index < 0 or material_index >= len(materials):
-        return None
-    mat = materials[material_index]
-    pbr = getattr(mat, "pbrMetallicRoughness", None)
-    bct = getattr(pbr, "baseColorTexture", None) if pbr is not None else None
-    tex_index = getattr(bct, "index", None) if bct is not None else getattr(mat, "baseColorTexture", None)
-    if isinstance(tex_index, dict):
-        tex_index = tex_index.get("index")
-    if tex_index is None:
-        return None
-    textures = getattr(gltf, "textures", None) or []
-    if tex_index < 0 or tex_index >= len(textures):
-        return None
-    tex = textures[tex_index]
-    source = getattr(tex, "source", None)
-    if source is None:
-        return None
-    return _image_surface(gltf, int(source), base_dir)
+    return _extract_material(gltf, material_index, base_dir)[0]
 
 
-def _primitive_vertices(gltf, prim, base_dir: str) -> np.ndarray | None:
+def _primitive_vertices(gltf, prim, base_dir: str, tex_coord_index: int = 0) -> np.ndarray | None:
     """Decode one mesh primitive into the interleaved skinned vertex layout."""
+    mode = getattr(prim, "mode", None)
+    mode = 4 if mode is None else int(mode)
+    if mode not in (4, 5, 6):
+        return None
+
     attrs = getattr(prim, "attributes", None)
     if attrs is None or getattr(attrs, "POSITION", None) is None:
         return None
@@ -289,15 +496,20 @@ def _primitive_vertices(gltf, prim, base_dir: str) -> np.ndarray | None:
         return None
     vertex_count = pos.shape[0]
 
-    norm = _accessor_array(gltf, getattr(attrs, "NORMAL", None), base_dir)
-    if norm is None or norm.shape[0] != vertex_count:
-        norm = np.zeros((vertex_count, 3), dtype=np.float64)
+    raw_norm = _accessor_array(gltf, getattr(attrs, "NORMAL", None), base_dir)
+    has_normals = raw_norm is not None and raw_norm.shape[0] == vertex_count
+    norm = raw_norm if has_normals else None
 
-    uv = _accessor_array(gltf, getattr(attrs, "TEXCOORD_0", None), base_dir)
+    uv_attr = getattr(attrs, f"TEXCOORD_{tex_coord_index}", None) if tex_coord_index > 0 else None
+    if uv_attr is None:
+        uv_attr = getattr(attrs, "TEXCOORD_0", None)
+    uv = _accessor_array(gltf, uv_attr, base_dir)
     if uv is None or uv.shape[0] != vertex_count:
         uv = np.zeros((vertex_count, 2), dtype=np.float64)
-    elif uv.shape[1] >= 2:
-        uv = uv[:, :2]
+    else:
+        uv = uv[:, :2].copy()
+        # glTF UV (0,0) is top-left; Renderer3D uploads textures flipped for OpenGL bottom-left.
+        uv[:, 1] = 1.0 - uv[:, 1]
 
     joints = _accessor_array(gltf, getattr(attrs, "JOINTS_0", None), base_dir)
     if joints is None or joints.shape[0] != vertex_count:
@@ -310,7 +522,7 @@ def _primitive_vertices(gltf, prim, base_dir: str) -> np.ndarray | None:
         weights = np.zeros((vertex_count, 4), dtype=np.float64)
         weights[:, 0] = 1.0
     else:
-        weights = weights[:, :4]
+        weights = weights[:, :4].copy()
         # glTF requires weights sum to 1; normalize defensively
         sums = weights.sum(axis=1, keepdims=True)
         nonzero = sums[:, 0] > 1e-8
@@ -325,7 +537,41 @@ def _primitive_vertices(gltf, prim, base_dir: str) -> np.ndarray | None:
     else:
         idx = np.arange(vertex_count, dtype=np.int64)
 
-    tri = idx.reshape(-1, 3)
+    if idx.size < 3:
+        return None
+    if mode == 5:  # TRIANGLE_STRIP
+        n_tris = idx.size - 2
+        tri = np.empty((n_tris, 3), dtype=np.int64)
+        even = np.arange(0, n_tris, 2)
+        odd = np.arange(1, n_tris, 2)
+        tri[even, 0] = idx[even]
+        tri[even, 1] = idx[even + 1]
+        tri[even, 2] = idx[even + 2]
+        tri[odd, 0] = idx[odd + 1]
+        tri[odd, 1] = idx[odd]
+        tri[odd, 2] = idx[odd + 2]
+    elif mode == 6:  # TRIANGLE_FAN
+        n_tris = idx.size - 2
+        tri = np.empty((n_tris, 3), dtype=np.int64)
+        tri[:, 0] = idx[0]
+        tri[:, 1] = idx[1:-1]
+        tri[:, 2] = idx[2:]
+    else:  # TRIANGLES
+        usable = (idx.size // 3) * 3
+        if usable < 3:
+            return None
+        tri = idx[:usable].reshape(-1, 3)
+
+    if not has_normals:
+        p0 = pos[tri[:, 0]]
+        p1 = pos[tri[:, 1]]
+        p2 = pos[tri[:, 2]]
+        fn = np.cross(p1 - p0, p2 - p0)
+        lens = np.linalg.norm(fn, axis=1, keepdims=True)
+        valid_n = lens[:, 0] > 1e-9
+        fn[valid_n] /= lens[valid_n]
+        fn[~valid_n] = (0.0, 1.0, 0.0)
+
     out = np.zeros((tri.shape[0] * 3, VERTEX_STRIDE), dtype=np.float32)
     for corner in range(3):
         vi = tri[:, corner]
@@ -333,7 +579,7 @@ def _primitive_vertices(gltf, prim, base_dir: str) -> np.ndarray | None:
         # corners of each triangle must be consecutive rows (stride 3).
         rows = slice(corner, None, 3)
         out[rows, 0:3] = pos[vi]
-        out[rows, 3:6] = norm[vi]
+        out[rows, 3:6] = norm[vi] if has_normals else fn
         out[rows, 6:8] = uv[vi]
         out[rows, 8:12] = joints[vi]
         out[rows, 12:16] = weights[vi]
@@ -449,27 +695,47 @@ def _load_asset(path: str) -> GltfAsset | None:
     asset = GltfAsset(resolved)
 
     # -- Meshes -------------------------------------------------------------
+    # Each glTF primitive becomes its own GltfMeshData so multi-material meshes
+    # render with the correct texture and material per primitive. Primitive 0
+    # keeps the base mesh name (for find_mesh backward-compat); later primitives
+    # are named "<name>__prim<index>". Duplicate mesh names are disambiguated in
+    # asset.meshes while asset.mesh_primitives[mesh_index] preserves exact order.
     for mesh_index, mesh in enumerate(getattr(gltf, "meshes", None) or []):
         name = getattr(mesh, "name", None) or f"mesh_{mesh_index}"
-        chunks = []
-        texture = None
-        for prim in getattr(mesh, "primitives", None) or []:
-            verts = _primitive_vertices(gltf, prim, base_dir)
-            if verts is not None and verts.shape[0] > 0:
-                chunks.append(verts)
-            if texture is None:
-                mat_index = getattr(prim, "material", None)
-                if mat_index is not None:
-                    texture = _material_texture(gltf, int(mat_index), base_dir)
-        if not chunks:
-            continue
-        vertices = np.concatenate(chunks, axis=0) if len(chunks) > 1 else chunks[0]
-        asset.meshes[name] = GltfMeshData(name, vertices, texture=texture)
+        primitives = getattr(mesh, "primitives", None) or []
+        prim_list: list[GltfMeshData] = []
+        for prim_index, prim in enumerate(primitives):
+            mat_index = getattr(prim, "material", None)
+            (
+                texture, tex_coord, bcf, double_sided, alpha_mode, alpha_cutoff, unlit
+            ) = _extract_material(gltf, int(mat_index) if mat_index is not None else None, base_dir)
+            verts = _primitive_vertices(gltf, prim, base_dir, tex_coord_index=tex_coord)
+            if verts is None or verts.shape[0] == 0:
+                continue
+            prim_name = name if prim_index == 0 else f"{name}__prim{prim_index}"
+            mesh_key = prim_name
+            if mesh_key in asset.meshes:
+                mesh_key = f"{prim_name}__m{mesh_index}"
+            mdata = GltfMeshData(
+                prim_name,
+                verts,
+                texture=texture,
+                key=mesh_key,
+                base_color_factor=bcf,
+                double_sided=double_sided,
+                alpha_mode=alpha_mode,
+                alpha_cutoff=alpha_cutoff,
+                unlit=unlit,
+            )
+            asset.meshes[mesh_key] = mdata
+            prim_list.append(mdata)
+        asset.mesh_primitives.append(prim_list)
 
     # -- Node hierarchy -----------------------------------------------------
     nodes = getattr(gltf, "nodes", None) or []
     node_count = len(nodes)
     parents = [-1] * node_count
+    asset.node_names = [str(getattr(n, "name", None) or f"node_{i}") for i, n in enumerate(nodes)]
     for idx, node in enumerate(nodes):
         for child in getattr(node, "children", None) or []:
             if 0 <= int(child) < node_count:
@@ -495,6 +761,7 @@ def _load_asset(path: str) -> GltfAsset | None:
         order_set.add(idx)
         for child in reversed(getattr(nodes[idx], "children", None) or []):
             stack.append(int(child))
+    scene_nodes = list(order)
     # Include orphan nodes not reachable from the scene
     for idx in range(node_count):
         if idx not in order_set:
@@ -506,7 +773,31 @@ def _load_asset(path: str) -> GltfAsset | None:
         asset.node_pos.append(pos)
         asset.node_rot.append(rot)
         asset.node_scale.append(scl)
-        asset.node_local_mats.append(_trs_to_matrix(pos, rot, scl))
+        matrix = getattr(node, "matrix", None)
+        if matrix:
+            asset.node_local_mats.append(_col_major_mat4(matrix))
+        else:
+            asset.node_local_mats.append(_trs_to_matrix(pos, rot, scl))
+
+    for idx in scene_nodes:
+        node = nodes[idx]
+        mesh_idx = getattr(node, "mesh", None)
+        if mesh_idx is not None:
+            skin_idx = getattr(node, "skin", None)
+            asset.mesh_nodes.append(
+                (idx, int(mesh_idx), int(skin_idx) if skin_idx is not None else None)
+            )
+    if not asset.mesh_nodes:
+        for idx in order:
+            if idx in order_set:
+                continue
+            node = nodes[idx]
+            mesh_idx = getattr(node, "mesh", None)
+            if mesh_idx is not None:
+                skin_idx = getattr(node, "skin", None)
+                asset.mesh_nodes.append(
+                    (idx, int(mesh_idx), int(skin_idx) if skin_idx is not None else None)
+                )
 
     # -- Skins --------------------------------------------------------------
     for skin_index, skin in enumerate(getattr(gltf, "skins", None) or []):
@@ -551,6 +842,8 @@ def _load_asset(path: str) -> GltfAsset | None:
             tracks.setdefault(int(node_index), {})[path] = (times.astype(np.float64), values)
         name = getattr(anim, "name", None) or f"clip_{anim_index}"
         asset.clips.append(GltfClip(name, duration, tracks))
+
+    asset.bind_world_mats = compute_world_matrices(asset, None, 0.0)
 
     _asset_cache[resolved] = asset
     while len(_asset_cache) > _ASSET_CACHE_LIMIT:
@@ -613,11 +906,10 @@ def compute_world_matrices(asset: GltfAsset, clip: GltfClip | None, time: float)
     return [w if w is not None else np.eye(4, dtype=np.float64) for w in worlds]
 
 
-def compute_skin_palettes(
-    asset: GltfAsset, clip: GltfClip | None, time: float
+def compute_skin_palettes_from_worlds(
+    asset: GltfAsset, worlds: list[np.ndarray]
 ) -> list[list[Matrix4]]:
-    """Return per-skin bone palettes: boneMatrix = jointWorld * inverseBind."""
-    worlds = compute_world_matrices(asset, clip, time)
+    """Return per-skin bone palettes from precomputed node world matrices."""
     palettes: list[list[Matrix4]] = []
     for skin in asset.skins:
         bones: list[Matrix4] = []
@@ -632,6 +924,14 @@ def compute_skin_palettes(
             bones.append(Matrix4(m))
         palettes.append(bones)
     return palettes
+
+
+def compute_skin_palettes(
+    asset: GltfAsset, clip: GltfClip | None, time: float
+) -> list[list[Matrix4]]:
+    """Return per-skin bone palettes: boneMatrix = jointWorld * inverseBind."""
+    worlds = compute_world_matrices(asset, clip, time)
+    return compute_skin_palettes_from_worlds(asset, worlds)
 
 
 def bind_pose_palettes(asset: GltfAsset) -> list[list[Matrix4]]:
