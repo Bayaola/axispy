@@ -682,7 +682,11 @@ class RenderSystem(System):
             transform = entity.get_component(Transform)
         if not transform:
             return None
-        if self.world and hasattr(self.world, "get_interpolated_transform"):
+        if (
+            self.interpolation_alpha < 0.999
+            and self.world
+            and hasattr(self.world, "get_interpolated_transform")
+        ):
             interpolated = self.world.get_interpolated_transform(entity, self.interpolation_alpha)
             if interpolated is not None:
                 return interpolated

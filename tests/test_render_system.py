@@ -389,3 +389,43 @@ class TestViewportCulling:
         self._make_particle_emitter(world, 50.0)
         world.update(0.016)
         assert rs.overlay_dirty is True
+
+    def test_live_transform_edits_render_without_simulate(self, render_world):
+        world, rs = render_world
+        rs.use_camera_components = False
+        sprite = self._make_sprite(world, "Movable", 100.0, rgb=(0, 255, 0))
+        tr = sprite.get_component(Transform)
+        tr.y = 300.0
+
+        # Initial render at (100, 300) -> screen (500, 600) with default camera at (0, 0)
+        # Put camera at (400, 300) so (100, 300) maps to (100, 300) on 800x600 surface.
+        rs.camera_x = 400.0
+        rs.camera_y = 300.0
+        rs.surface.fill((0, 0, 0))
+        world.render(1.0 / 60.0, 1.0)
+        assert rs.surface.get_at((100, 300))[:3] == (0, 255, 0)
+
+        # Mutate Transform directly (as 2D Gizmo does in edit mode) without simulate()
+        tr.translate(150.0, 50.0)
+        tr.rotate(45.0)
+        tr.scale(1.5, -2.0)
+
+        values = rs._get_entity_transform_values(sprite, tr)
+        assert values == pytest.approx((250.0, 350.0, 45.0, 2.5, -1.0))
+
+        rs.surface.fill((0, 0, 0))
+        world.render(1.0 / 60.0, 1.0)
+        assert rs.surface.get_at((100, 300))[:3] == (0, 0, 0)
+        assert rs.surface.get_at((250, 350))[:3] == (0, 255, 0)
+
+    def test_substep_interpolation_still_used_below_one(self, render_world):
+        world, rs = render_world
+        sprite = self._make_sprite(world, "Interp", 0.0)
+        tr = sprite.get_component(Transform)
+        world.sync_interpolation_state()
+        tr.x = 100.0
+        world.simulate(1.0 / 60.0)
+
+        rs.interpolation_alpha = 0.5
+        values = rs._get_entity_transform_values(sprite, tr)
+        assert values[0] == pytest.approx(50.0)
