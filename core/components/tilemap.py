@@ -22,6 +22,9 @@ class TileLayer:
     height: int = 10
     tiles: List[int] = field(default_factory=list)  # row-major, 0 = empty, otherwise 1..N
     visible: bool = True
+    # Zoom-based LOD: layer only renders while camera zoom is within [min_zoom, max_zoom]
+    min_zoom: float = 0.0
+    max_zoom: float = float("inf")
     # For infinite expansion: track offset from origin (0,0)
     offset_x: int = 0  # Index of tile at world x=0 in the array
     offset_y: int = 0  # Index of tile at world y=0 in the array

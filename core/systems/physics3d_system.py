@@ -201,8 +201,10 @@ class Physics3DSystem(System):
                 ):
                     candidates.add(entity)
 
-        for entity in candidates:
-            if not entity.is_physics_processing():
+        # Iterate the caller's entity list (stable world order) rather than the
+        # unordered candidate set so solver/contact order is deterministic.
+        for entity in entities:
+            if entity not in candidates or not entity.is_physics_processing():
                 continue
             transform = entity.get_component(Transform3D)
             collider = (
@@ -310,8 +312,13 @@ class Physics3DSystem(System):
                     )
                 body.axes = _quat_to_axes(body.world_rot)
                 hx, hy, hz = body.half.x, body.half.y, body.half.z
-                body.aabb_min = Vector3(center.x - hx, center.y - hy, center.z - hz)
-                body.aabb_max = Vector3(center.x + hx, center.y + hy, center.z + hz)
+                ax, ay, az = body.axes
+                # World-space AABB of the rotated OBB: |R| * half
+                ex = abs(ax.x) * hx + abs(ay.x) * hy + abs(az.x) * hz
+                ey = abs(ax.y) * hx + abs(ay.y) * hy + abs(az.y) * hz
+                ez = abs(ax.z) * hx + abs(ay.z) * hy + abs(az.z) * hz
+                body.aabb_min = Vector3(center.x - ex, center.y - ey, center.z - ez)
+                body.aabb_max = Vector3(center.x + ex, center.y + ey, center.z + ez)
 
             body.category_mask = self._effective_category_mask(body)
             body.collision_mask = self._effective_collision_mask(body)
@@ -432,6 +439,13 @@ class Physics3DSystem(System):
                     ang = ang * max(0.0, 1.0 - rb.angular_damping * dt)
                 if rb.freeze_rotation:
                     ang = Vector3.zero()
+                else:
+                    # Torque accumulates like force: alpha = torque / mass,
+                    # integrated over dt (scalar mass stands in for inertia).
+                    trq = rb.torque
+                    if trq.sqr_magnitude() > 1e-12:
+                        inv_m = 1.0 / rb.mass
+                        ang = ang + Vector3(trq.x * inv_m * dt, trq.y * inv_m * dt, trq.z * inv_m * dt)
 
             # Integrate rotation: q' = q + 0.5 * dt * (w_quat * q)
             new_rot = body.world_rot.copy()
@@ -657,22 +671,57 @@ class Physics3DSystem(System):
         return {"normal": normal, "penetration": rsum - dist, "point": point}
 
     def _capsule_box(self, cap: _Body3D, box: _Body3D):
-        """Capsule vs OBB via sphere sampling along the segment (approximation).
+        """Capsule vs OBB via exact closest-point-on-segment search.
+
+        The distance from a linearly-moving point to a convex OBB is convex in
+        the segment parameter, so a golden-section search over t in [0, 1]
+        finds the true minimum.  All math runs in the box's local frame where
+        the OBB is axis-aligned, then a single sphere-box probe produces the
+        contact normal/point (including the centre-inside-box case).
 
         Normal points capsule -> box.
         """
-        best = None
-        for t in (0.0, 0.25, 0.5, 0.75, 1.0):
-            p = cap.seg_a + (cap.seg_b - cap.seg_a) * t
-            probe = _Body3D()
-            probe.kind = _SPHERE
-            probe.center = p
-            probe.radius = cap.radius
-            probe.world_rot = Quaternion.identity()
-            contact = self._sphere_box(probe, box)
-            if contact is not None and (best is None or contact["penetration"] > best["penetration"]):
-                best = contact
-        return best
+        inv_rot = box.world_rot.inverse()
+        half = box.half
+        # Segment endpoints in box-local space; box becomes [-half, +half].
+        la = inv_rot * (cap.seg_a - box.center)
+        lb = inv_rot * (cap.seg_b - box.center)
+        ld = lb - la
+        hx, hy, hz = half.x, half.y, half.z
+
+        def dist2(t: float) -> float:
+            lx = la.x + ld.x * t - _clamp(la.x + ld.x * t, -hx, hx)
+            ly = la.y + ld.y * t - _clamp(la.y + ld.y * t, -hy, hy)
+            lz = la.z + ld.z * t - _clamp(la.z + ld.z * t, -hz, hz)
+            return lx * lx + ly * ly + lz * lz
+
+        # Golden-section search for the minimum distance point on the segment.
+        gr = 0.6180339887498949
+        t0, t1 = 0.0, 1.0
+        x1 = t1 - gr * (t1 - t0)
+        x2 = t0 + gr * (t1 - t0)
+        f1, f2 = dist2(x1), dist2(x2)
+        for _ in range(40):
+            if f1 > f2:
+                t0 = x1
+                x1, f1 = x2, f2
+                x2 = t0 + gr * (t1 - t0)
+                f2 = dist2(x2)
+            else:
+                t1 = x2
+                x2, f2 = x1, f1
+                x1 = t1 - gr * (t1 - t0)
+                f1 = dist2(x1)
+        t = (t0 + t1) * 0.5
+        if dist2(t) >= cap.radius * cap.radius:
+            return None
+
+        probe = _Body3D()
+        probe.kind = _SPHERE
+        probe.center = cap.seg_a + (cap.seg_b - cap.seg_a) * t
+        probe.radius = cap.radius
+        probe.world_rot = Quaternion.identity()
+        return self._sphere_box(probe, box)
 
     @staticmethod
     def _box_projection_radius(half: Vector3, axes, axis: Vector3) -> float:
@@ -735,6 +784,21 @@ class Physics3DSystem(System):
     # Resolution
     # ------------------------------------------------------------------
 
+    def _translate_shape(self, body: _Body3D, delta: Vector3):
+        """Shift a body's cached world-space shape by a pure translation.
+
+        Called after positional correction so subsequent narrowphase tests in
+        the same step see the moved geometry instead of the stale pre-move pose.
+        """
+        body.center = body.center + delta
+        if body.kind == _CAPSULE:
+            body.seg_a = body.seg_a + delta
+            body.seg_b = body.seg_b + delta
+            self._set_capsule_aabb(body)
+        else:
+            body.aabb_min = body.aabb_min + delta
+            body.aabb_max = body.aabb_max + delta
+
     def _resolve_contact(self, a: _Body3D, b: _Body3D, contact: dict):
         normal = contact["normal"]
         penetration = max(0.0, contact["penetration"])
@@ -748,10 +812,14 @@ class Physics3DSystem(System):
         corr_mag = (max(penetration - slop, 0.0) / inv_sum) * percent
         corr = normal * corr_mag
         if a.inv_mass > 0.0:
-            a.world_pos = a.world_pos - corr * a.inv_mass
+            delta = corr * -a.inv_mass
+            a.world_pos = a.world_pos + delta
+            self._translate_shape(a, delta)
             a.dirty = True
         if b.inv_mass > 0.0:
-            b.world_pos = b.world_pos + corr * b.inv_mass
+            delta = corr * b.inv_mass
+            b.world_pos = b.world_pos + delta
+            self._translate_shape(b, delta)
             b.dirty = True
 
         # Velocity impulse
@@ -826,7 +894,7 @@ class Physics3DSystem(System):
     def update(self, dt: float, entities: list[Entity]):
         if dt <= 0.0:
             return
-        bodies, body_map = self._get_bodies(entities)
+        bodies, _body_map = self._get_bodies(entities)
         if not bodies:
             self._active_contacts.clear()
             return
@@ -849,7 +917,9 @@ class Physics3DSystem(System):
                 continue
             pair = (a.entity.id, b.entity.id) if a.entity.id < b.entity.id else (b.entity.id, a.entity.id)
             current_contacts.add(pair)
-            contact_info[pair] = contact
+            # normal points from the first-listed body toward the second;
+            # keep the ordering so event normals can be oriented per entity.
+            contact_info[pair] = (contact, a.entity.id, b.entity.id)
             if a.is_trigger or b.is_trigger:
                 continue
             self._resolve_contact(a, b, contact)
@@ -866,17 +936,19 @@ class Physics3DSystem(System):
             eb = id_to_entity.get(pair[1])
             if not ea or not eb:
                 continue
-            contact = contact_info.get(pair)
-            if contact is None:
+            rec = contact_info.get(pair)
+            if rec is None:
                 continue
-            ba, bb = body_map.get(ea), body_map.get(eb)
-            if ba is None or bb is None:
-                continue
-            # normal stored relative to sorted pair order; rebuild per-entity info
-            c_ab = self._contact_for_entities(ba, bb)
-            c_ba = self._contact_for_entities(bb, ba)
-            self._notify_collision_enter(ea, eb, c_ab)
-            self._notify_collision_enter(eb, ea, c_ba)
+            contact, first_id, second_id = rec
+            # Reuse the pre-resolution contact; normal points first_id -> second_id.
+            for entity, other in ((ea, eb), (eb, ea)):
+                n = contact["normal"]
+                if entity.id != first_id:
+                    n = n * -1.0
+                self._notify_collision_enter(
+                    entity, other,
+                    CollisionInfo3D(n, contact["penetration"], contact["point"]),
+                )
 
         exited = self._active_contacts - current_contacts
         for pair in exited:
@@ -890,12 +962,6 @@ class Physics3DSystem(System):
             pair for pair in current_contacts
             if pair[0] in id_to_entity and pair[1] in id_to_entity
         }
-
-    def _contact_for_entities(self, a: _Body3D, b: _Body3D) -> CollisionInfo3D:
-        contact = self._generate_contact(a, b)
-        if contact is None:
-            return CollisionInfo3D(Vector3.zero(), 0.0)
-        return CollisionInfo3D(contact["normal"], contact["penetration"], contact["point"])
 
     # ------------------------------------------------------------------
     # Query API (mirrors PhysicsSystem conventions, 3D vectors)
@@ -924,7 +990,7 @@ class Physics3DSystem(System):
 
         bodies, _ = self._query_bodies()
         hits: list[dict] = []
-        for body in bodies:
+        for body in self._ray_broadphase(bodies, org, d, max_distance):
             if not (body.category_mask & category_mask):
                 continue
             hit = self._ray_vs_body(ray, body, max_distance)
@@ -933,6 +999,68 @@ class Physics3DSystem(System):
                 hits.append(hit)
         hits.sort(key=lambda h: h["distance"])
         return hits
+
+    def _ray_broadphase(self, bodies: list[_Body3D], origin: Vector3,
+                        direction: Vector3, max_distance: float):
+        """Yield only bodies whose AABB cells the ray traverses (3D DDA).
+
+        Falls back to the full list for tiny scenes where grid overhead
+        would dominate.
+        """
+        if len(bodies) <= 32 or max_distance == float("inf"):
+            return bodies
+        cell = self.cell_size
+        grid: dict[tuple[int, int, int], list[int]] = {}
+        for i, body in enumerate(bodies):
+            mn, mx = body.aabb_min, body.aabb_max
+            for cx in range(int(math.floor(mn.x / cell)), int(math.floor(mx.x / cell)) + 1):
+                for cy in range(int(math.floor(mn.y / cell)), int(math.floor(mx.y / cell)) + 1):
+                    for cz in range(int(math.floor(mn.z / cell)), int(math.floor(mx.z / cell)) + 1):
+                        grid.setdefault((cx, cy, cz), []).append(i)
+
+        ex = origin.x + direction.x * max_distance
+        ey = origin.y + direction.y * max_distance
+        ez = origin.z + direction.z * max_distance
+        cx = int(math.floor(origin.x / cell))
+        cy = int(math.floor(origin.y / cell))
+        cz = int(math.floor(origin.z / cell))
+        tcx = int(math.floor(ex / cell))
+        tcy = int(math.floor(ey / cell))
+        tcz = int(math.floor(ez / cell))
+
+        def _step(axis_o, axis_d, cell_idx):
+            if axis_d > 1e-12:
+                return 1, ((cell_idx + 1) * cell - axis_o) / axis_d
+            if axis_d < -1e-12:
+                return -1, (cell_idx * cell - axis_o) / axis_d
+            return 0, float("inf")
+
+        stepx, tmx = _step(origin.x, direction.x, cx)
+        stepy, tmy = _step(origin.y, direction.y, cy)
+        stepz, tmz = _step(origin.z, direction.z, cz)
+        tdx = cell / abs(direction.x) if abs(direction.x) > 1e-12 else float("inf")
+        tdy = cell / abs(direction.y) if abs(direction.y) > 1e-12 else float("inf")
+        tdz = cell / abs(direction.z) if abs(direction.z) > 1e-12 else float("inf")
+
+        seen: set[int] = set()
+        result: list[_Body3D] = []
+        for _ in range(200000):
+            for i in grid.get((cx, cy, cz), ()):
+                if i not in seen:
+                    seen.add(i)
+                    result.append(bodies[i])
+            if cx == tcx and cy == tcy and cz == tcz:
+                break
+            if tmx <= tmy and tmx <= tmz:
+                cx += stepx
+                tmx += tdx
+            elif tmy <= tmz:
+                cy += stepy
+                tmy += tdy
+            else:
+                cz += stepz
+                tmz += tdz
+        return result
 
     def raycast_first(self, origin, direction, max_distance: float = float("inf"),
                       category_mask: int = 0xFFFFFFFF):

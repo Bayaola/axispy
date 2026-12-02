@@ -15,6 +15,15 @@ class NetworkSystem(System):
     def __init__(self):
         super().__init__()
         self._state_sync_subscribed = False
+        self._state_sync_world = None
+
+    def on_added_to_world(self):
+        self._state_sync_subscribed = False
+        self._state_sync_world = None
+
+    def on_removed_from_world(self):
+        self._state_sync_subscribed = False
+        self._state_sync_world = None
 
     def _query(self, component_type, entities: list[Entity]) -> list[Entity]:
         if self.world:
@@ -52,10 +61,11 @@ class NetworkSystem(System):
             mp = entity.get_component(MultiplayerComponent)
             if mp and mp.is_active:
                 mp.poll()
-                # Subscribe to state sync events once
-                if not self._state_sync_subscribed and self.world:
+                # Subscribe to state sync events once per world
+                if (not self._state_sync_subscribed or self._state_sync_world is not self.world) and self.world:
                     self.world.events.subscribe("mp_state_sync", self._on_state_sync)
                     self._state_sync_subscribed = True
+                    self._state_sync_world = self.world
 
         # NetworkIdentity sync
         for entity in self._query(NetworkIdentityComponent, entities):

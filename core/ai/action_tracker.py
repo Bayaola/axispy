@@ -10,8 +10,9 @@ from typing import Dict, List, Optional
 class FileSnapshot:
     """Snapshot of a file before AI modification."""
     path: str           # Absolute path
-    content: Optional[str]  # Original content, or None if file didn't exist
+    content: Optional[str]  # Original text content, or None if file didn't exist / is binary
     existed: bool       # Whether the file existed before the action
+    binary_content: Optional[bytes] = None  # Original bytes for binary files (images, audio)
 
 
 @dataclass
@@ -69,6 +70,16 @@ class AIActionTracker:
                 self._current.snapshots[abs_path] = FileSnapshot(
                     path=abs_path, content=content, existed=True
                 )
+            except UnicodeDecodeError:
+                # Binary file (generated images/audio) — snapshot raw bytes
+                try:
+                    with open(abs_path, "rb") as f:
+                        self._current.snapshots[abs_path] = FileSnapshot(
+                            path=abs_path, content=None, existed=True,
+                            binary_content=f.read(),
+                        )
+                except Exception:
+                    pass
             except Exception:
                 pass
         else:
@@ -89,8 +100,12 @@ class AIActionTracker:
             try:
                 if snap.existed:
                     # Restore original content
-                    with open(abs_path, "w", encoding="utf-8") as f:
-                        f.write(snap.content)
+                    if snap.binary_content is not None:
+                        with open(abs_path, "wb") as f:
+                            f.write(snap.binary_content)
+                    else:
+                        with open(abs_path, "w", encoding="utf-8") as f:
+                            f.write(snap.content or "")
                     results[abs_path] = "restored"
                 else:
                     # File was created by AI — delete it

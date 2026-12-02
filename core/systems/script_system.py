@@ -10,9 +10,12 @@ class ScriptSystem(System):
     required_components = (ScriptComponent,)
     _logger = get_logger("script_system")
 
-    def __init__(self, hot_reload_interval: float = 0.5):
+    def __init__(self, hot_reload_interval: float = 0.5, hot_reload: bool | None = None):
         super().__init__()
         self.hot_reload_interval = max(0.0, float(hot_reload_interval))
+        # Default preserves legacy behaviour; runtime/headless callers pass
+        # hot_reload=False so shipped builds never stat script files per frame.
+        self.hot_reload = True if hot_reload is None else bool(hot_reload)
         self._reload_elapsed = 0.0
 
     def _normalize_script_path(self, script_path: str) -> str:
@@ -70,13 +73,15 @@ class ScriptSystem(System):
             target_entities = entities
 
         self._reload_elapsed += dt
-        check_hot_reload = self._reload_elapsed >= self.hot_reload_interval
+        check_hot_reload = self.hot_reload and self._reload_elapsed >= self.hot_reload_interval
         if check_hot_reload:
             self._reload_elapsed = 0.0
 
         stat_cache: dict[str, tuple[str, bool, float | None]] = {}
 
         for entity in target_entities:
+            if not entity.is_logic_processing():
+                continue
             script_comp = entity.get_component(ScriptComponent)
             if not script_comp:
                 continue

@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import math
 from typing import Callable
 from core.ecs import Entity, World
 from core.animation import AnimationController, AnimationClip
@@ -39,6 +40,7 @@ from core.components import (
     HBoxContainerComponent,
     VBoxContainerComponent,
     GridBoxContainerComponent,
+    UICanvasComponent,
     ParticleEmitterComponent,
     Animator3D,
     SkinnedMeshRenderer,
@@ -46,6 +48,8 @@ from core.components import (
     TilemapComponent,
     TileLayer,
     Tileset,
+    LODGroupComponent,
+    LODLevel,
     TimerComponent,
     SteeringAgentComponent,
     SeekBehavior, FleeBehavior, ArriveBehavior, WanderBehavior,
@@ -149,7 +153,9 @@ class SceneSerializer:
         cls.register_component_codec(HBoxContainerComponent, cls._hbox_to_data, cls._hbox_from_data)
         cls.register_component_codec(VBoxContainerComponent, cls._vbox_to_data, cls._vbox_from_data)
         cls.register_component_codec(GridBoxContainerComponent, cls._gridbox_to_data, cls._gridbox_from_data)
+        cls.register_component_codec(UICanvasComponent, cls._ui_canvas_to_data, cls._ui_canvas_from_data)
         cls.register_component_codec(TilemapComponent, cls._tilemap_to_data, cls._tilemap_from_data)
+        cls.register_component_codec(LODGroupComponent, cls._lod_group_to_data, cls._lod_group_from_data)
         cls.register_component_codec(TimerComponent, cls._timer_to_data, cls._timer_from_data)
 
         cls.register_component_codec(SteeringAgentComponent, cls._steering_agent_to_data, cls._steering_agent_from_data)
@@ -385,7 +391,11 @@ class SceneSerializer:
             codec = cls._component_codecs_by_name.get("Transform")
             if codec:
                 entity.add_component(codec["from_data"](components_data.get("Transform", {})))
-        elif ensure_transform:
+        elif (
+            ensure_transform
+            and "Transform3D" not in components_data
+            and entity.get_component(Transform3D) is None
+        ):
             entity.add_component(Transform())
 
         for comp_name, comp_data in components_data.items():
@@ -467,6 +477,7 @@ class SceneSerializer:
             "viewport_width": component.viewport_width,
             "viewport_height": component.viewport_height,
             "clear_color": list(component.clear_color),
+            "max_render_distance": component.max_render_distance,
         }
 
     @staticmethod
@@ -484,6 +495,7 @@ class SceneSerializer:
             viewport_width=data.get("viewport_width", 1.0),
             viewport_height=data.get("viewport_height", 1.0),
             clear_color=tuple(data.get("clear_color", (33, 33, 45, 255))),
+            max_render_distance=data.get("max_render_distance", 0.0),
         )
 
     @staticmethod
@@ -864,7 +876,8 @@ class SceneSerializer:
             "viewport_width": component.viewport_width,
             "viewport_height": component.viewport_height,
             "follow_target_id": component.follow_target_id,
-            "follow_rotation": component.follow_rotation
+            "follow_rotation": component.follow_rotation,
+            "max_render_distance": component.max_render_distance,
         }
 
     @staticmethod
@@ -879,7 +892,8 @@ class SceneSerializer:
             viewport_width=data.get("viewport_width", 1.0),
             viewport_height=data.get("viewport_height", 1.0),
             follow_target_id=data.get("follow_target_id", ""),
-            follow_rotation=data.get("follow_rotation", True)
+            follow_rotation=data.get("follow_rotation", True),
+            max_render_distance=data.get("max_render_distance", 0.0),
         )
 
     @staticmethod
@@ -1339,6 +1353,9 @@ class SceneSerializer:
                 "height": int(layer.height),
                 "tiles": tiles,
                 "visible": bool(getattr(layer, "visible", True)),
+                "min_zoom": float(getattr(layer, "min_zoom", 0.0) or 0.0),
+                "max_zoom": ("inf" if math.isinf(float(getattr(layer, "max_zoom", math.inf)))
+                             else float(getattr(layer, "max_zoom", math.inf))),
                 "offset_x": int(getattr(layer, "offset_x", 0)),
                 "offset_y": int(getattr(layer, "offset_y", 0))
             })
@@ -1393,12 +1410,19 @@ class SceneSerializer:
                 if not isinstance(tiles, list):
                     tiles = []
                 tiles = [int(v) if v is not None else 0 for v in tiles]
+                mz = layer_data.get("max_zoom", "inf")
+                try:
+                    max_zoom = math.inf if mz in (None, "inf", "Infinity") else float(mz)
+                except (TypeError, ValueError):
+                    max_zoom = math.inf
                 layer = TileLayer(
                     name=name,
                     width=width,
                     height=height,
                     tiles=tiles,
                     visible=bool(layer_data.get("visible", True)),
+                    min_zoom=float(layer_data.get("min_zoom", 0.0) or 0.0),
+                    max_zoom=max_zoom,
                     offset_x=int(layer_data.get("offset_x", 0)),
                     offset_y=int(layer_data.get("offset_y", 0))
                 )
@@ -1415,6 +1439,32 @@ class SceneSerializer:
         )
         component.ensure_layer_sizes()
         return component
+
+    @staticmethod
+    def _lod_group_to_data(component: LODGroupComponent) -> dict:
+        return {
+            "enabled": bool(getattr(component, "enabled", True)),
+            "mode": str(getattr(component, "mode", "distance") or "distance"),
+            "hysteresis": float(getattr(component, "hysteresis", 0.05)),
+            "levels": [level.to_dict() for level in (getattr(component, "levels", None) or [])],
+        }
+
+    @staticmethod
+    def _lod_group_from_data(data: dict) -> LODGroupComponent:
+        if not isinstance(data, dict):
+            data = {}
+        levels = []
+        for item in data.get("levels", []) or []:
+            try:
+                levels.append(LODLevel.from_dict(item))
+            except Exception:
+                continue
+        return LODGroupComponent(
+            enabled=bool(data.get("enabled", True)),
+            mode=str(data.get("mode", "distance") or "distance"),
+            hysteresis=float(data.get("hysteresis", 0.05)),
+            levels=levels,
+        )
 
     @staticmethod
     def _websocket_to_data(component: WebSocketComponent) -> dict:
@@ -1565,7 +1615,7 @@ class SceneSerializer:
         return {
             "duration": component.duration,
             "one_shot": component.one_shot,
-            "autostart": component._running,
+            "autostart": component.autostart,
         }
 
     @staticmethod
@@ -1598,35 +1648,39 @@ class SceneSerializer:
 
     @staticmethod
     def _seek_to_data(c: SeekBehavior) -> dict:
-        return {"target_x": c.target_x, "target_y": c.target_y, "weight": c.weight, "enabled": c.enabled}
+        return {"target_x": c.target_x, "target_y": c.target_y, "target_z": c.target_z,
+                "weight": c.weight, "enabled": c.enabled}
 
     @staticmethod
     def _seek_from_data(d: dict) -> SeekBehavior:
-        b = SeekBehavior(target_x=d.get("target_x", 0.0), target_y=d.get("target_y", 0.0), weight=d.get("weight", 1.0))
+        b = SeekBehavior(target_x=d.get("target_x", 0.0), target_y=d.get("target_y", 0.0),
+                         weight=d.get("weight", 1.0), target_z=d.get("target_z", 0.0))
         b.enabled = d.get("enabled", True)
         return b
 
     @staticmethod
     def _flee_to_data(c: FleeBehavior) -> dict:
-        return {"target_x": c.target_x, "target_y": c.target_y, "weight": c.weight,
-                "panic_distance": c.panic_distance, "enabled": c.enabled}
+        return {"target_x": c.target_x, "target_y": c.target_y, "target_z": c.target_z,
+                "weight": c.weight, "panic_distance": c.panic_distance, "enabled": c.enabled}
 
     @staticmethod
     def _flee_from_data(d: dict) -> FleeBehavior:
         b = FleeBehavior(target_x=d.get("target_x", 0.0), target_y=d.get("target_y", 0.0),
-                         weight=d.get("weight", 1.0), panic_distance=d.get("panic_distance", 200.0))
+                         weight=d.get("weight", 1.0), panic_distance=d.get("panic_distance", 200.0),
+                         target_z=d.get("target_z", 0.0))
         b.enabled = d.get("enabled", True)
         return b
 
     @staticmethod
     def _arrive_to_data(c: ArriveBehavior) -> dict:
-        return {"target_x": c.target_x, "target_y": c.target_y, "weight": c.weight,
-                "slow_radius": c.slow_radius, "enabled": c.enabled}
+        return {"target_x": c.target_x, "target_y": c.target_y, "target_z": c.target_z,
+                "weight": c.weight, "slow_radius": c.slow_radius, "enabled": c.enabled}
 
     @staticmethod
     def _arrive_from_data(d: dict) -> ArriveBehavior:
         b = ArriveBehavior(target_x=d.get("target_x", 0.0), target_y=d.get("target_y", 0.0),
-                           weight=d.get("weight", 1.0), slow_radius=d.get("slow_radius", 100.0))
+                           weight=d.get("weight", 1.0), slow_radius=d.get("slow_radius", 100.0),
+                           target_z=d.get("target_z", 0.0))
         b.enabled = d.get("enabled", True)
         return b
 
@@ -1671,6 +1725,18 @@ class SceneSerializer:
         b = AlignmentBehavior(weight=d.get("weight", 1.0), neighbor_radius=d.get("neighbor_radius", 100.0))
         b.enabled = d.get("enabled", True)
         return b
+
+    @staticmethod
+    def _ui_canvas_to_data(c: UICanvasComponent) -> dict:
+        return {"mode": c.mode, "pixels_per_unit": c.pixels_per_unit, "sort_order": c.sort_order}
+
+    @staticmethod
+    def _ui_canvas_from_data(d: dict) -> UICanvasComponent:
+        return UICanvasComponent(
+            mode=d.get("mode", "screen"),
+            pixels_per_unit=d.get("pixels_per_unit", 100.0),
+            sort_order=d.get("sort_order", 0),
+        )
 
     # --- Light codecs ---
 

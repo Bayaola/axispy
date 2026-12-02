@@ -267,10 +267,16 @@ class Transform3D(Component):
         return self._local_matrix
 
     def _get_parent_transform(self) -> "Transform3D | None":
+        # Walk up the hierarchy: organisational parents without a Transform3D
+        # must not break world-transform inheritance.
         ent = self.entity
-        if ent is None or ent.parent is None:
-            return None
-        return ent.parent.get_component(Transform3D)
+        parent = ent.parent if ent is not None else None
+        while parent is not None:
+            tr = parent.get_component(Transform3D)
+            if tr is not None:
+                return tr
+            parent = parent.parent
+        return None
 
     def _sync_world_matrix(self) -> int:
         parent_tr = self._get_parent_transform()
@@ -295,8 +301,10 @@ class Transform3D(Component):
 
     @property
     def world_matrix(self) -> Matrix4:
+        # Returns the cached matrix itself (not a copy): callers only read it,
+        # and copying a 4x4 numpy array per access was a measurable hot-path cost.
         self._sync_world_matrix()
-        return self._world_matrix.copy()
+        return self._world_matrix
 
     @property
     def world_position(self) -> Vector3:

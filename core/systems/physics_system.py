@@ -2,9 +2,10 @@ from collections import OrderedDict
 import math
 
 class CollisionInfo:
-    def __init__(self, normal, penetration):
+    def __init__(self, normal, penetration, point=None):
         self.normal = normal
         self.penetration = penetration
+        self.point = point
 
 from core.ecs import System, Entity
 from core.vector import Vector2
@@ -421,6 +422,7 @@ class PhysicsSystem(System):
 
         seen_pairs = set()
         current_collisions = set()
+        contact_records = {}
         id_to_entity = {entity.id: entity for entity in entities}
 
         for body in bodies:
@@ -448,6 +450,9 @@ class PhysicsSystem(System):
                     continue
 
                 current_collisions.add(pair_key)
+                # contact["normal"] points from `body` toward `other_body`;
+                # record the sign so event dispatch can orient it per entity.
+                contact_records[pair_key] = (contact, body.entity.id == pair_key[0])
                 self._resolve_collision(body, other_body, contact)
 
         entered_collisions = current_collisions - self._active_collisions
@@ -455,16 +460,18 @@ class PhysicsSystem(System):
             entity_a = id_to_entity.get(pair[0])
             entity_b = id_to_entity.get(pair[1])
             if entity_a and entity_b:
-                # We need to get the contact info for this pair to pass to enter callbacks
-                body_a = body_map.get(entity_a)
-                body_b = body_map.get(entity_b)
-                contact = None
-                if body_a and body_b:
-                    contact = self._check_collision(body_a, body_b)
-                
-                if contact:
-                    info_a = CollisionInfo(contact["normal"], contact["penetration"])
-                    info_b = CollisionInfo(contact["normal"] * -1.0, contact["penetration"])
+                # Reuse the pre-resolution contact recorded during the broadphase
+                # pass; re-querying after _resolve_collision can return stale or
+                # empty results once the bodies have been separated.
+                rec = contact_records.get(pair)
+                if rec is not None:
+                    contact, normal_is_ab = rec
+                    n = contact["normal"]
+                    if not normal_is_ab:
+                        n = n * -1.0
+                    point = contact.get("point")
+                    info_a = CollisionInfo(n, contact["penetration"], point)
+                    info_b = CollisionInfo(n * -1.0, contact["penetration"], point)
                 else:
                     info_a = CollisionInfo(Vector2(0, 0), 0.0)
                     info_b = CollisionInfo(Vector2(0, 0), 0.0)
@@ -593,7 +600,11 @@ class PhysicsSystem(System):
 
             bodies: list[_Body] = []
             body_map: dict[Entity, _Body] = {}
-            for entity in candidate_entities:
+            # Iterate the stable world entity order (not the candidate set) so
+            # solver/contact order is deterministic across runs.
+            for entity in entities:
+                if entity not in candidate_entities:
+                    continue
                 if not entity.is_physics_processing():
                     self._entity_cache.pop(entity, None)
                     continue
@@ -1227,20 +1238,22 @@ class PhysicsSystem(System):
         # Broadphase via spatial hash
         candidates = self.grid.query(q_min_x, q_min_y, q_max_x, q_max_y)
 
+        # Exact narrowphase: reuse the solver's shape tests via a query body.
+        qbody = _Body()
+        qbody.shape = "box"
+        qbody.center = center
+        qbody.half_w = hw
+        qbody.half_h = hh
+        qbody.category_mask = 0xFFFFFFFF
+        qbody.collision_mask = category_mask
+
         results: list[Entity] = []
         for entity in candidates:
             body = body_map.get(entity)
             if body is None:
                 continue
-            if not (body.category_mask & category_mask):
-                continue
-            # AABB overlap test (narrowphase for box query)
-            b_min_x, b_min_y, b_max_x, b_max_y = body.aabb
-            if b_max_x < q_min_x or b_min_x > q_max_x:
-                continue
-            if b_max_y < q_min_y or b_min_y > q_max_y:
-                continue
-            results.append(entity)
+            if self._check_collision(qbody, body) is not None:
+                results.append(entity)
         return results
 
     def overlap_circle(self, center: Vector2, radius: float,
@@ -1262,21 +1275,20 @@ class PhysicsSystem(System):
         bodies, body_map = self._get_bodies(self.world.entities if self.world else [])
         candidates = self.grid.query(q_min_x, q_min_y, q_max_x, q_max_y)
 
+        # Exact narrowphase via a query circle body through _check_collision.
+        qbody = _Body()
+        qbody.shape = "circle"
+        qbody.center = center
+        qbody.radius = r
+        qbody.category_mask = 0xFFFFFFFF
+        qbody.collision_mask = category_mask
+
         results: list[Entity] = []
-        r_sq = r * r
         for entity in candidates:
             body = body_map.get(entity)
             if body is None:
                 continue
-            if not (body.category_mask & category_mask):
-                continue
-            # Circle-vs-AABB overlap: find closest point on AABB to circle centre
-            b_min_x, b_min_y, b_max_x, b_max_y = body.aabb
-            closest_x = max(b_min_x, min(center.x, b_max_x))
-            closest_y = max(b_min_y, min(center.y, b_max_y))
-            dx = center.x - closest_x
-            dy = center.y - closest_y
-            if dx * dx + dy * dy <= r_sq:
+            if self._check_collision(qbody, body) is not None:
                 results.append(entity)
         return results
 
@@ -1308,10 +1320,19 @@ class PhysicsSystem(System):
         d = Vector2(direction.x / mag, direction.y / mag)
         end = Vector2(origin.x + d.x * max_distance, origin.y + d.y * max_distance)
 
-        bodies, _ = self._get_bodies(self.world.entities if self.world else [])
-        hits: list[dict] = []
+        bodies, body_map = self._get_bodies(self.world.entities if self.world else [])
 
-        for body in bodies:
+        if self.grid.cells:
+            candidates = self._ray_grid_entities(origin, d, max_distance)
+        else:
+            candidates = (body.entity for body in bodies)
+
+        hits: list[dict] = []
+        for entity in candidates:
+            body = body_map.get(entity)
+            if body is None:
+                continue
+
             # Mask filter
             cat = body.category_mask
             if not (cat & category_mask):
@@ -1339,6 +1360,52 @@ class PhysicsSystem(System):
         """Convenience: return only the closest hit, or None."""
         results = self.raycast(origin, direction, max_distance, category_mask)
         return results[0] if results else None
+
+    def _ray_grid_entities(self, origin: Vector2, d: Vector2, max_distance: float):
+        """Yield entities in grid cells traversed by the ray (Amanatides-Woo DDA)."""
+        cs = self.grid.cell_size
+        cx = int(math.floor(origin.x / cs))
+        cy = int(math.floor(origin.y / cs))
+        ex = origin.x + d.x * max_distance
+        ey = origin.y + d.y * max_distance
+        tcx = int(math.floor(ex / cs))
+        tcy = int(math.floor(ey / cs))
+
+        step_x = 1 if d.x > 1e-12 else (-1 if d.x < -1e-12 else 0)
+        step_y = 1 if d.y > 1e-12 else (-1 if d.y < -1e-12 else 0)
+
+        def _t_max(axis_origin, axis_dir, cell):
+            if axis_dir > 1e-12:
+                bound = (cell + 1) * cs
+                return (bound - axis_origin) / axis_dir
+            if axis_dir < -1e-12:
+                bound = cell * cs
+                return (bound - axis_origin) / axis_dir
+            return float("inf")
+
+        t_max_x = _t_max(origin.x, d.x, cx)
+        t_max_y = _t_max(origin.y, d.y, cy)
+        t_delta_x = cs / abs(d.x) if abs(d.x) > 1e-12 else float("inf")
+        t_delta_y = cs / abs(d.y) if abs(d.y) > 1e-12 else float("inf")
+
+        seen: set[Entity] = set()
+        cells = self.grid.cells
+        # Safety bound on traversed cells for degenerate/huge max_distance.
+        for _ in range(100000):
+            bucket = cells.get((cx, cy))
+            if bucket:
+                for entity in bucket:
+                    if entity not in seen:
+                        seen.add(entity)
+                        yield entity
+            if cx == tcx and cy == tcy:
+                break
+            if t_max_x < t_max_y:
+                cx += step_x
+                t_max_x += t_delta_x
+            else:
+                cy += step_y
+                t_max_y += t_delta_y
 
     # --- Ray vs shape helpers ---
 

@@ -17,8 +17,9 @@ class ObjectPool:
         pool.release("bullet", bullet)        # deactivate and return to pool
 
     Entities returned by ``acquire`` are shown (``entity.show()``) and have
-    physics re-enabled.  Entities passed to ``release`` are hidden and have
-    physics disabled so they cost almost nothing while pooled.
+    physics and gameplay logic re-enabled.  Entities passed to ``release``
+    are hidden and have physics, scripts, timers, steering and particles
+    disabled so they cost almost nothing while pooled.
     """
 
     def __init__(self, world: World,
@@ -82,8 +83,10 @@ class ObjectPool:
     def _deactivate(entity: Entity):
         entity.hide()
         entity.process_physics(False)
+        entity.process_logic(False)
 
     @staticmethod
     def _activate(entity: Entity):
         entity.show()
         entity.process_physics(True)
+        entity.process_logic(True)

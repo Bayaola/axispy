@@ -33,9 +33,9 @@ class GPURenderer:
         self._frame_texture = None
         self._frame_size: tuple[int, int] = (0, 0)
         self._frame_smooth: bool | None = None
-        self._texture_cache: OrderedDict[tuple[int, int, int], object] = OrderedDict()
-        self._texture_keys_by_surf_id: dict[int, set[tuple[int, int, int]]] = {}
-        self._tracked_surf_ids: set[int] = set()
+        self._texture_cache: OrderedDict[tuple, object] = OrderedDict()
+        self._texture_keys_by_ref: dict = {}
+        self._tracked_surf_refs: set = set()
 
     @staticmethod
     def is_available() -> bool:
@@ -99,9 +99,9 @@ class GPURenderer:
             self._frame_smooth = None
             self.clear_textures()
 
-    def _evict_surface_id(self, surf_id: int) -> None:
-        self._tracked_surf_ids.discard(surf_id)
-        keys = self._texture_keys_by_surf_id.pop(surf_id, None)
+    def _evict_surface_ref(self, surf_ref) -> None:
+        self._tracked_surf_refs.discard(surf_ref)
+        keys = self._texture_keys_by_ref.pop(surf_ref, None)
         if keys:
             for key in keys:
                 self._texture_cache.pop(key, None)
@@ -113,8 +113,10 @@ class GPURenderer:
         w, h = surface.get_size()
         if w <= 0 or h <= 0:
             return None
-        surf_id = id(surface)
-        key = (surf_id, w, h)
+        # Key by weakref (not id()): a recycled id() must never alias a live
+        # surface's cached texture.
+        surf_ref = weakref.ref(surface)
+        key = (surf_ref, w, h)
         tex = self._texture_cache.get(key)
         if tex is not None:
             self._texture_cache.move_to_end(key)
@@ -123,23 +125,23 @@ class GPURenderer:
         self._apply_scale_quality_hint(self.smooth)
         tex = _sdl2_video.Texture.from_surface(self.renderer, surface)
         self._texture_cache[key] = tex
-        self._texture_keys_by_surf_id.setdefault(surf_id, set()).add(key)
+        self._texture_keys_by_ref.setdefault(surf_ref, set()).add(key)
 
-        if surf_id not in self._tracked_surf_ids:
-            self._tracked_surf_ids.add(surf_id)
+        if surf_ref not in self._tracked_surf_refs:
+            self._tracked_surf_refs.add(surf_ref)
             try:
-                weakref.finalize(surface, self._evict_surface_id, surf_id)
+                weakref.finalize(surface, self._evict_surface_ref, surf_ref)
             except TypeError:
                 pass
 
         while len(self._texture_cache) > self.max_textures:
             old_key, _ = self._texture_cache.popitem(last=False)
-            old_id = old_key[0]
-            key_set = self._texture_keys_by_surf_id.get(old_id)
+            old_ref = old_key[0]
+            key_set = self._texture_keys_by_ref.get(old_ref)
             if key_set is not None:
                 key_set.discard(old_key)
                 if not key_set:
-                    del self._texture_keys_by_surf_id[old_id]
+                    del self._texture_keys_by_ref[old_ref]
         return tex
 
     def begin_frame(self, clear_color: tuple[int, int, int, int] = (0, 0, 0, 255)) -> None:
@@ -253,8 +255,8 @@ class GPURenderer:
 
     def clear_textures(self) -> None:
         self._texture_cache.clear()
-        self._texture_keys_by_surf_id.clear()
-        self._tracked_surf_ids.clear()
+        self._texture_keys_by_ref.clear()
+        self._tracked_surf_refs.clear()
 
     def close(self) -> None:
         self.clear_textures()

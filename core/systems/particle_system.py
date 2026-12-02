@@ -1,10 +1,18 @@
 from __future__ import annotations
-import array
 import math
 import random
+
+import numpy as np
+
 from core.ecs import System, Entity
 from core.components.transform import Transform
 from core.components.particle_emitter import ParticleEmitterComponent
+
+_STATE_FIELDS = (
+    "x", "y", "vx", "vy", "age", "life", "size0", "size1",
+    "r0", "g0", "b0", "a0", "r1", "g1", "b1", "a1",
+    "angle", "ang_vel",
+)
 
 
 class ParticleSystem(System):
@@ -20,6 +28,8 @@ class ParticleSystem(System):
         else:
             target_entities = entities
         for entity in target_entities:
+            if not entity.is_logic_processing():
+                continue
             transform = entity.get_component(Transform)
             emitter = entity.get_component(ParticleEmitterComponent)
             if not transform or not emitter:
@@ -31,32 +41,32 @@ class ParticleSystem(System):
         if emitter._particle_state:
             return emitter._particle_state
         max_particles = max(1, int(emitter.max_particles))
-        _f = lambda n, v=0.0: array.array('f', [v] * n)
-        _i = lambda n, v=0: array.array('i', [v] * n)
+        f = lambda n, v=0.0: np.full(n, v, dtype=np.float32)
+        i = lambda n, v=0: np.full(n, v, dtype=np.int32)
         emitter._particle_state = {
             "alive": 0,
             "max": max_particles,
             "rate_carry": 0.0,
             "burst_timer": 0.0,
             "elapsed": 0.0,
-            "x": _f(max_particles),
-            "y": _f(max_particles),
-            "vx": _f(max_particles),
-            "vy": _f(max_particles),
-            "age": _f(max_particles),
-            "life": _f(max_particles, 1.0),
-            "size0": _f(max_particles, 1.0),
-            "size1": _f(max_particles, 1.0),
-            "r0": _i(max_particles, 255),
-            "g0": _i(max_particles, 255),
-            "b0": _i(max_particles, 255),
-            "a0": _i(max_particles, 255),
-            "r1": _i(max_particles, 255),
-            "g1": _i(max_particles, 255),
-            "b1": _i(max_particles, 255),
-            "a1": _i(max_particles, 0),
-            "angle": _f(max_particles),
-            "ang_vel": _f(max_particles),
+            "x": f(max_particles),
+            "y": f(max_particles),
+            "vx": f(max_particles),
+            "vy": f(max_particles),
+            "age": f(max_particles),
+            "life": f(max_particles, 1.0),
+            "size0": f(max_particles, 1.0),
+            "size1": f(max_particles, 1.0),
+            "r0": i(max_particles, 255),
+            "g0": i(max_particles, 255),
+            "b0": i(max_particles, 255),
+            "a0": i(max_particles, 255),
+            "r1": i(max_particles, 255),
+            "g1": i(max_particles, 255),
+            "b1": i(max_particles, 255),
+            "a1": i(max_particles, 0),
+            "angle": f(max_particles),
+            "ang_vel": f(max_particles),
         }
         return emitter._particle_state
 
@@ -146,33 +156,33 @@ class ParticleSystem(System):
         if alive <= 0:
             return
 
+        # Age all live particles, then compact out the dead in one vectorized
+        # pass (preserves relative order; render only needs the alive prefix).
+        age = state["age"]
+        life = state["life"]
+        age[:alive] += np.float32(dt)
+        keep = np.nonzero(age[:alive] < life[:alive])[0]
+        new_alive = int(keep.shape[0])
+        if new_alive != alive:
+            for field in _STATE_FIELDS:
+                arr = state[field]
+                arr[:new_alive] = arr[keep]
+            alive = new_alive
+            state["alive"] = alive
+            if alive <= 0:
+                return
+
         damping_factor = max(0.0, 1.0 - (emitter.damping * dt))
-        i = alive - 1
-        while i >= 0:
-            state["age"][i] += dt
-            if state["age"][i] >= state["life"][i]:
-                alive = self._remove_index(i, state, alive)
-                i -= 1
-                continue
+        gdt_x = np.float32(emitter.gravity_x * dt)
+        gdt_y = np.float32(emitter.gravity_y * dt)
+        dts = np.float32(dt)
 
-            state["vx"][i] *= damping_factor
-            state["vy"][i] *= damping_factor
-            state["vx"][i] += emitter.gravity_x * dt
-            state["vy"][i] += emitter.gravity_y * dt
-            state["x"][i] += state["vx"][i] * dt
-            state["y"][i] += state["vy"][i] * dt
-            state["angle"][i] += state["ang_vel"][i] * dt
-            i -= 1
-
-        state["alive"] = alive
-
-    def _remove_index(self, idx: int, state: dict, alive: int):
-        last = alive - 1
-        if idx != last:
-            for field in (
-                "x", "y", "vx", "vy", "age", "life", "size0", "size1",
-                "r0", "g0", "b0", "a0", "r1", "g1", "b1", "a1",
-                "angle", "ang_vel"
-            ):
-                state[field][idx] = state[field][last]
-        return last
+        vx = state["vx"][:alive]
+        vy = state["vy"][:alive]
+        vx *= np.float32(damping_factor)
+        vy *= np.float32(damping_factor)
+        vx += gdt_x
+        vy += gdt_y
+        state["x"][:alive] += vx * dts
+        state["y"][:alive] += vy * dts
+        state["angle"][:alive] += state["ang_vel"][:alive] * dts

@@ -19,6 +19,11 @@ class Entity:
         self.id = str(uuid.uuid4())
         self.name = name
         self.components: Dict[Type[Component], Component] = {}
+        # Additional components whose type is already present in ``components``
+        # (which keeps the most recently added instance per exact type).
+        # ``get_components()`` and lifecycle hooks see these; ``get_component()``
+        # returns the newest one, matching historical overwrite semantics.
+        self._extra_components: List[Component] = []
         self.children: List['Entity'] = []
         self.parent: 'Entity' = None
         self.world: 'World' = None
@@ -27,6 +32,7 @@ class Entity:
         self._current_transform_state = None
         self._visible = True
         self._physics_processing = True
+        self._logic_processing = True
         self.layer: str = "Default"
         self.groups: set[str] = set()
         self.tags: set[str] = set()
@@ -78,7 +84,11 @@ class Entity:
 
     def add_component(self, component: Component):
         component.entity = self
-        self.components[type(component)] = component
+        comp_type = type(component)
+        existing = self.components.get(comp_type)
+        if existing is not None and existing is not component:
+            self._extra_components.append(existing)
+        self.components[comp_type] = component
         if self.world:
             self.world.on_component_added(self, component)
         return component
@@ -94,20 +104,36 @@ class Entity:
         *component_type*, which is useful when an entity may carry several
         components that share a common base class (e.g. multiple colliders).
         """
-        return [c for c in self.components.values() if isinstance(c, component_type)]
+        result = [c for c in self.components.values() if isinstance(c, component_type)]
+        result.extend(c for c in self._extra_components if isinstance(c, component_type))
+        return result
+
+    def all_components(self) -> List[Component]:
+        """Every attached component, including same-type extras."""
+        return list(self.components.values()) + list(self._extra_components)
 
     def remove_component(self, component_type: Type[Component]):
+        removed = []
         if component_type in self.components:
-            component = self.components[component_type]
+            removed.append(self.components.pop(component_type))
+        kept = []
+        for comp in self._extra_components:
+            if isinstance(comp, component_type):
+                removed.append(comp)
+            else:
+                kept.append(comp)
+        self._extra_components = kept
+        if not removed:
+            return
+        for component in removed:
             if hasattr(component, "flush"):
                 component.flush(recursive=False)
-            del self.components[component_type]
             if self.world:
                 self.world._notify_component_destroy(self, component)
                 self.world.on_component_removed(self, component)
 
     def _flush_pending_transform(self, recursive: bool = False):
-        for component in self.components.values():
+        for component in self.all_components():
             if getattr(component, "_pending_prop", False) or (
                 getattr(component, "_sync_from_ancestors", None) is not None
             ):
@@ -120,8 +146,11 @@ class Entity:
         self._flush_pending_transform(recursive=False)
         if child.parent is not None:
             child._flush_pending_transform(recursive=False)
+            if child in child.parent.children:
+                child.parent.children.remove(child)
         child.parent = self
-        self.children.append(child)
+        if child not in self.children:
+            self.children.append(child)
 
     def remove_child(self, child: 'Entity'):
         try:
@@ -195,6 +224,19 @@ class Entity:
 
     def is_physics_processing(self) -> bool:
         return self._physics_processing
+
+    def process_logic(self, enabled: bool):
+        """Enable/disable script, timer, steering and particle updates.
+
+        Unlike ``hide()`` this does not affect visibility or rendering; pooled
+        or cutscene entities use it to skip gameplay logic cheaply.
+        """
+        self._logic_processing = bool(enabled)
+        for child in self.children:
+            child.process_logic(enabled)
+
+    def is_logic_processing(self) -> bool:
+        return self._logic_processing
 
     def __repr__(self):
         comp_names = ", ".join(type(c).__name__ for c in self.components.values())
@@ -322,10 +364,15 @@ class World:
         self._entity_name_index: Dict[str, List[Entity]] = {}
         self._transform_prev_states: Dict[str, tuple[float, float, float, float, float]] = {}
         self._transform_curr_states: Dict[str, tuple[float, float, float, float, float]] = {}
+        # 3D interpolation states: entity.id -> (px,py,pz, qx,qy,qz,qw, sx,sy,sz)
+        self._transform3d_prev_states: Dict[str, tuple] = {}
+        self._transform3d_curr_states: Dict[str, tuple] = {}
+        self._transform3d_component_type = None
         self._transform_component_type = None
         
         self.layers: List[str] = ["Default"]
         self._layer_version: int = 0
+        self._entity_version: int = 0
         self._physics_cache_version: int = 0
         self.groups: Dict[str, set[Entity]] = {}
         self._requested_scene_name: str = ""
@@ -374,6 +421,7 @@ class World:
         and can be called externally when re-adding an entity (e.g. undo)."""
         entity.world = self
         self._entity_set.add(entity)
+        self._entity_version += 1
         self._entity_id_index[entity.id] = entity
         if entity.name not in self._entity_name_index:
             self._entity_name_index[entity.name] = []
@@ -386,22 +434,20 @@ class World:
         self._entity_index = {e: i for i, e in enumerate(self.entities)}
 
     def _remove_entity_from_list(self, entity: Entity) -> bool:
-        """O(1) removal: swap with last element and pop. Preserves set membership elsewhere."""
+        """Order-preserving removal: entities list order is draw/iteration
+        order, so swap-pop would silently reshuffle rendering."""
         idx = self._entity_index.get(entity)
         if idx is None:
             try:
                 idx = self.entities.index(entity)
             except ValueError:
                 return False
-        last_idx = len(self.entities) - 1
-        if last_idx < 0:
-            return False
-        last_entity = self.entities[last_idx]
-        if idx != last_idx:
-            self.entities[idx] = last_entity
-            self._entity_index[last_entity] = idx
-        self.entities.pop()
+        self.entities.pop(idx)
         self._entity_index.pop(entity, None)
+        # Re-index the shifted tail (O(n) but keeps list order stable).
+        for i in range(idx, len(self.entities)):
+            self._entity_index[self.entities[i]] = i
+        self._entity_version += 1
         return True
 
     def create_entity(self, name: str = "GameObject", entity_id: str | None = None) -> Entity:
@@ -418,7 +464,7 @@ class World:
             self.on_entity_group_changed(entity, group, added=True)
 
         # Add existing components to cache (though usually empty)
-        for component in entity.components.values():
+        for component in entity.all_components():
             self.on_component_added(entity, component)
         return entity
 
@@ -435,6 +481,10 @@ class World:
             self._transform_prev_states[new_id] = self._transform_prev_states.pop(old_id)
         if old_id in self._transform_curr_states:
             self._transform_curr_states[new_id] = self._transform_curr_states.pop(old_id)
+        if old_id in self._transform3d_prev_states:
+            self._transform3d_prev_states[new_id] = self._transform3d_prev_states.pop(old_id)
+        if old_id in self._transform3d_curr_states:
+            self._transform3d_curr_states[new_id] = self._transform3d_curr_states.pop(old_id)
         entity.id = new_id
         self._entity_id_index[new_id] = entity
 
@@ -450,7 +500,7 @@ class World:
             self.on_entity_group_changed(entity, group, added=False)
         
         # Remove from cache
-        for component in list(entity.components.values()):
+        for component in list(entity.all_components()):
             self._notify_component_destroy(entity, component)
             self.on_component_removed(entity, component)
             
@@ -470,6 +520,8 @@ class World:
                 del self._entity_name_index[entity.name]
         self._transform_prev_states.pop(entity.id, None)
         self._transform_curr_states.pop(entity.id, None)
+        self._transform3d_prev_states.pop(entity.id, None)
+        self._transform3d_curr_states.pop(entity.id, None)
         entity.world = None
         self._invalidate_physics_cache()
 
@@ -516,6 +568,22 @@ class World:
             self._transform_curr_states[entity.id] = state
             entity._previous_transform_state = state
             entity._current_transform_state = state
+        elif self._is_transform3d_component(component):
+            # Seed both buffers with the current state to avoid a one-frame pop.
+            try:
+                wm = component.world_matrix
+                m = wm._m
+                q = wm.to_quaternion()
+                s = wm.to_scale()
+                state3d = (
+                    float(m[0, 3]), float(m[1, 3]), float(m[2, 3]),
+                    float(q.x), float(q.y), float(q.z), float(q.w),
+                    float(s.x), float(s.y), float(s.z),
+                )
+                self._transform3d_prev_states[entity.id] = state3d
+                self._transform3d_curr_states[entity.id] = state3d
+            except Exception:
+                pass
         self._invalidate_physics_cache()
 
     def on_component_removed(self, entity: Entity, component: Component):
@@ -527,6 +595,9 @@ class World:
             self._transform_curr_states.pop(entity.id, None)
             entity._previous_transform_state = None
             entity._current_transform_state = None
+        elif isinstance(component, self._get_transform3d_component_type()):
+            self._transform3d_prev_states.pop(entity.id, None)
+            self._transform3d_curr_states.pop(entity.id, None)
         self._invalidate_physics_cache()
 
     def get_entities_with(self, *component_types: Type[Component]) -> List[Entity]:
@@ -623,6 +694,23 @@ class World:
         """Returns all entities with the given name."""
         return list(self._entity_name_index.get(name, []))
 
+    def rename_entity(self, entity: Entity, new_name: str):
+        """Rename an entity and keep the name index consistent."""
+        if entity.name == new_name:
+            return
+        old_list = self._entity_name_index.get(entity.name)
+        if old_list is not None:
+            try:
+                old_list.remove(entity)
+            except ValueError:
+                pass
+            if not old_list:
+                del self._entity_name_index[entity.name]
+        entity.name = new_name
+        self._entity_name_index.setdefault(new_name, [])
+        if entity not in self._entity_name_index[new_name]:
+            self._entity_name_index[new_name].append(entity)
+
     def update(self, dt: float):
         self.simulate(dt)
         self.render(dt, 1.0)
@@ -706,6 +794,9 @@ class World:
         self._capture_transform_into(self._transform_curr_states)
         self._transform_prev_states.clear()
         self._transform_prev_states.update(self._transform_curr_states)
+        self._capture_transform3d_into(self._transform3d_curr_states)
+        self._transform3d_prev_states.clear()
+        self._transform3d_prev_states.update(self._transform3d_curr_states)
         curr_states = self._transform_curr_states
         for entity in self.entities:
             state = curr_states.get(entity.id)
@@ -744,6 +835,10 @@ class World:
             self._transform_curr_states,
             self._transform_prev_states,
         )
+        self._transform3d_prev_states, self._transform3d_curr_states = (
+            self._transform3d_curr_states,
+            self._transform3d_prev_states,
+        )
         prev_states = self._transform_prev_states
         transform_type = self._get_transform_component_type()
         for entity in self._component_cache.get(transform_type, ()):
@@ -751,6 +846,7 @@ class World:
 
     def _finalize_simulation_step(self):
         self._capture_transform_into(self._transform_curr_states, self._transform_prev_states)
+        self._capture_transform3d_into(self._transform3d_curr_states, self._transform3d_prev_states)
         curr_states = self._transform_curr_states
         transform_type = self._get_transform_component_type()
         for entity in self._component_cache.get(transform_type, ()):
@@ -801,6 +897,70 @@ class World:
             from core.components import Transform
             self._transform_component_type = Transform
         return self._transform_component_type
+
+    def _get_transform3d_component_type(self):
+        if self._transform3d_component_type is None:
+            try:
+                from core.components.transform3d import Transform3D
+                self._transform3d_component_type = Transform3D
+            except Exception:
+                self._transform3d_component_type = ()
+        return self._transform3d_component_type
+
+    def _is_transform3d_component(self, component: Component) -> bool:
+        t = self._get_transform3d_component_type()
+        return isinstance(t, type) and isinstance(component, t)
+
+    def get_interpolated_transform3d(self, entity: Entity, alpha: float):
+        """Return interpolated world-space (position, rotation, scale) for a
+        Transform3D entity, or None when no 3D state is tracked."""
+        curr = self._transform3d_curr_states.get(entity.id)
+        if curr is None:
+            return None
+        prev = self._transform3d_prev_states.get(entity.id, curr)
+        t = max(0.0, min(1.0, float(alpha)))
+
+        from core.math3d import Vector3, Quaternion
+        px = prev[0] + (curr[0] - prev[0]) * t
+        py = prev[1] + (curr[1] - prev[1]) * t
+        pz = prev[2] + (curr[2] - prev[2]) * t
+        q_prev = Quaternion(prev[3], prev[4], prev[5], prev[6])
+        q_curr = Quaternion(curr[3], curr[4], curr[5], curr[6])
+        rot = Quaternion.slerp(q_prev, q_curr, t) if t > 0.0 else q_curr
+        sx = prev[7] + (curr[7] - prev[7]) * t
+        sy = prev[8] + (curr[8] - prev[8]) * t
+        sz = prev[9] + (curr[9] - prev[9]) * t
+        return Vector3(px, py, pz), rot, Vector3(sx, sy, sz)
+
+    def _capture_transform3d_into(
+        self,
+        target: Dict[str, tuple],
+        prev_lookup: Dict[str, tuple] | None = None,
+    ):
+        target.clear()
+        t3d_type = self._get_transform3d_component_type()
+        if not isinstance(t3d_type, type):
+            return
+        for entity in self._component_cache.get(t3d_type, ()):
+            tr = entity.components.get(t3d_type)
+            if tr is None:
+                continue
+            try:
+                wm = tr.world_matrix
+                m = wm._m
+                q = wm.to_quaternion()
+                s = wm.to_scale()
+                state = (
+                    float(m[0, 3]), float(m[1, 3]), float(m[2, 3]),
+                    float(q.x), float(q.y), float(q.z), float(q.w),
+                    float(s.x), float(s.y), float(s.z),
+                )
+            except Exception:
+                continue
+            if prev_lookup is not None and prev_lookup.get(entity.id) == state:
+                target[entity.id] = prev_lookup[entity.id]
+                continue
+            target[entity.id] = state
 
     def _is_transform_component(self, component: Component):
         return isinstance(component, self._get_transform_component_type())

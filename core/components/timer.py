@@ -35,6 +35,7 @@ class TimerComponent(Component):
         self.callback = callback
         self._elapsed = 0.0
         self._running = bool(autostart)
+        self.autostart = bool(autostart)
         self._finished = False
 
     # -- Public API ----------------------------------------------------------

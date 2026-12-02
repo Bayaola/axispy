@@ -60,6 +60,7 @@ class Rigidbody3D(Component):
         self.angular_damping = max(0.0, angular_damping)
         self.freeze_rotation = freeze_rotation
         self._force = Vector3(0.0, 0.0, 0.0)
+        self._torque = Vector3(0.0, 0.0, 0.0)
 
     # -- velocity component accessors (inspector / convenience) --------------
 
@@ -144,21 +145,38 @@ class Rigidbody3D(Component):
         self.velocity.z += imp.z / self.mass
 
     def apply_torque(self, torque):
+        """Accumulate torque (integrated with dt by Physics3DSystem)."""
         if not self.is_dynamic:
             return
         t = torque if isinstance(torque, Vector3) else Vector3(*torque)
-        self.angular_velocity.x += t.x / self.mass
-        self.angular_velocity.y += t.y / self.mass
-        self.angular_velocity.z += t.z / self.mass
+        self._torque.x += t.x
+        self._torque.y += t.y
+        self._torque.z += t.z
+
+    def apply_angular_impulse(self, impulse):
+        """Instantaneous change in angular velocity (impulse, not torque)."""
+        if not self.is_dynamic:
+            return
+        imp = impulse if isinstance(impulse, Vector3) else Vector3(*impulse)
+        self.angular_velocity.x += imp.x / self.mass
+        self.angular_velocity.y += imp.y / self.mass
+        self.angular_velocity.z += imp.z / self.mass
 
     def clear_forces(self):
         self._force.x = 0.0
         self._force.y = 0.0
         self._force.z = 0.0
+        self._torque.x = 0.0
+        self._torque.y = 0.0
+        self._torque.z = 0.0
 
     @property
     def force(self):
         return self._force.copy()
+
+    @property
+    def torque(self):
+        return self._torque.copy()
 
     # -- body type ------------------------------------------------------------
 

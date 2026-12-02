@@ -579,3 +579,257 @@ class TestStaticGltfRendering:
                     assert surface.get_at((x, y))[:3] == (10, 15, 25)
         finally:
             r3d_sys.release()
+
+
+def _write_glb(path: str, gltf_dict: dict, blob: bytes) -> str:
+    json_bytes = _pad4(json.dumps(gltf_dict, separators=(",", ":")).encode("utf-8"))
+    bin_bytes = _pad4(blob, b"\x00")
+    total = 12 + 8 + len(json_bytes) + 8 + len(bin_bytes)
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<III", 0x46546C67, 2, total))
+        fh.write(struct.pack("<II", len(json_bytes), 0x4E4F534A))
+        fh.write(json_bytes)
+        fh.write(struct.pack("<II", len(bin_bytes), 0x004E4942))
+        fh.write(bin_bytes)
+    return path
+
+
+class TestComplexGltfModels:
+    def test_multi_mesh_duplicate_names_node_transforms_and_negative_scale(self, tmp_path):
+        """All mesh nodes (even with duplicate names & negative-scale matrices) render and pick."""
+        from core.gpu_3d_renderer import Renderer3D
+        if not Renderer3D.is_available():
+            pytest.skip("moderngl not installed")
+
+        # Unit triangle around origin facing +Z
+        pos = np.array([[-0.4, -0.4, 0.0], [0.4, -0.4, 0.0], [0.0, 0.4, 0.0]], dtype=np.float32)
+        uv = np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]], dtype=np.float32)
+        idx = np.array([0, 1, 2], dtype=np.uint16)
+        blob = pos.tobytes() + uv.tobytes() + idx.tobytes()
+        pos_len = len(pos.tobytes())
+        uv_len = len(uv.tobytes())
+        views = [
+            {"buffer": 0, "byteOffset": 0, "byteLength": pos_len, "target": 34962},
+            {"buffer": 0, "byteOffset": pos_len, "byteLength": uv_len, "target": 34962},
+            {"buffer": 0, "byteOffset": pos_len + uv_len, "byteLength": len(idx.tobytes()), "target": 34963},
+        ]
+        accessors = [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"},
+            {"bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR"},
+        ]
+        # Mesh 0 on left (-1.2) red; Mesh 1 (duplicate name!) on right (+1.2) mirrored via X=-1 matrix green
+        gltf = {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1]}],
+            "nodes": [
+                {"name": "Left", "mesh": 0, "translation": [-1.2, 0.0, 0.0]},
+                {
+                    "name": "Right",
+                    "mesh": 1,
+                    # Column-major matrix: scale(-1, 1, 1) + translate(+1.2, 0, 0)
+                    "matrix": [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.2, 0.0, 0.0, 1.0],
+                },
+            ],
+            "meshes": [
+                {"name": "Part", "primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0}]},
+                {"name": "Part", "primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 1}]},
+            ],
+            "materials": [
+                {"pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.0, 0.0, 1.0]}},
+                {"pbrMetallicRoughness": {"baseColorFactor": [0.0, 1.0, 0.0, 1.0]}},
+            ],
+            "accessors": accessors,
+            "bufferViews": views,
+            "buffers": [{"byteLength": len(blob)}],
+        }
+        glb = _write_glb(str(tmp_path / "multi.glb"), gltf, blob)
+        clear_gltf_cache()
+        asset = load_gltf_asset(glb)
+        assert asset is not None
+        assert len(asset.iter_render_instances()) == 2
+
+        # glTF UV v=0 -> OpenGL v=1.0 (flipped for top-left convention)
+        first_mesh = next(iter(asset.meshes.values()))
+        assert first_mesh.vertices[0, 7] == pytest.approx(1.0)
+        assert first_mesh.vertices[2, 7] == pytest.approx(0.0)
+
+        # Pick triangles include both left (-1.2) and right (+1.2) parts
+        tris = asset.get_pick_triangles()
+        assert tris is not None and tris.shape == (2, 3, 3)
+        assert tris[:, :, 0].min() < -1.0
+        assert tris[:, :, 0].max() > 1.0
+
+        surface = pygame.Surface((320, 240))
+        world = World()
+        r3d_sys = Render3DSystem(target_surface=surface, use_fbo=True)
+        world.add_system(r3d_sys)
+
+        cam = world.create_entity("Camera")
+        cam_tr = cam.add_component(Transform3D(x=0.0, y=0.0, z=4.0))
+        cam_tr.look_at(Vector3(0.0, 0.0, 0.0))
+        cam.add_component(Camera3D(clear_color=(10, 15, 25, 255)))
+
+        ent = world.create_entity("Multi")
+        ent.add_component(Transform3D())
+        ent.add_component(SkinnedMeshRenderer(mesh_path=glb))
+        try:
+            world.render(1.0 / 60.0, 1.0)
+            # Left side should have red pixels, right side should have green pixels (not culled!)
+            left_px = surface.get_at((90, 120))[:3]
+            right_px = surface.get_at((230, 120))[:3]
+            assert left_px[0] > left_px[1] + 50
+            assert right_px[1] > right_px[0] + 50
+        finally:
+            r3d_sys.release()
+
+    def test_large_skeleton_over_48_bones(self, tmp_path):
+        """Skinned meshes with > 48 joints (e.g. 64) use full bone palette without clamping."""
+        from core.gpu_3d_renderer import Renderer3D
+        if not Renderer3D.is_available():
+            pytest.skip("moderngl not installed")
+
+        num_bones = 64
+        pos = np.array([[-0.4, -0.4, 0.0], [0.4, -0.4, 0.0], [0.0, 0.4, 0.0]], dtype=np.float32)
+        nrm = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float32), (3, 1))
+        # Bind all vertices to bone index 63 (well past old 48-bone cap)
+        joints = np.tile(np.array([[63, 0, 0, 0]], dtype=np.uint8), (3, 1))
+        weights = np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (3, 1))
+        idx = np.array([0, 1, 2], dtype=np.uint16)
+        ibms = np.repeat(np.eye(4, dtype=np.float32)[None, :, :], num_bones, axis=0)
+
+        blob = bytearray()
+        views = []
+
+        def add_view(arr, target=34962):
+            off = len(blob)
+            blob.extend(arr.tobytes())
+            while len(blob) % 4:
+                blob.append(0)
+            views.append({"buffer": 0, "byteOffset": off, "byteLength": int(arr.nbytes), "target": target})
+            return len(views) - 1
+
+        bv_p = add_view(pos)
+        bv_n = add_view(nrm)
+        bv_j = add_view(joints)
+        bv_w = add_view(weights)
+        bv_i = add_view(idx, target=34963)
+        bv_ibm = add_view(ibms)
+
+        nodes = [{"name": f"j{i}"} for i in range(num_bones)]
+        # Translate joint 63 by +1.5 on X; joint 47 stays at 0
+        nodes[63]["translation"] = [1.5, 0.0, 0.0]
+        nodes.append({"name": "MeshNode", "mesh": 0, "skin": 0})
+
+        gltf = {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": list(range(len(nodes)))}],
+            "nodes": nodes,
+            "meshes": [{
+                "name": "tri64",
+                "primitives": [{
+                    "attributes": {"POSITION": 0, "NORMAL": 1, "JOINTS_0": 2, "WEIGHTS_0": 3},
+                    "indices": 4,
+                }],
+            }],
+            "skins": [{"joints": list(range(num_bones)), "inverseBindMatrices": 5}],
+            "accessors": [
+                {"bufferView": bv_p, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": bv_n, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": bv_j, "componentType": 5121, "count": 3, "type": "VEC4"},
+                {"bufferView": bv_w, "componentType": 5126, "count": 3, "type": "VEC4"},
+                {"bufferView": bv_i, "componentType": 5123, "count": 3, "type": "SCALAR"},
+                {"bufferView": bv_ibm, "componentType": 5126, "count": num_bones, "type": "MAT4"},
+            ],
+            "bufferViews": views,
+            "buffers": [{"byteLength": len(blob)}],
+        }
+        glb = _write_glb(str(tmp_path / "rig64.glb"), gltf, bytes(blob))
+        clear_gltf_cache()
+
+        surface = pygame.Surface((320, 240))
+        world = World()
+        r3d_sys = Render3DSystem(target_surface=surface, use_fbo=True)
+        world.add_system(r3d_sys)
+
+        cam = world.create_entity("Camera")
+        cam_tr = cam.add_component(Transform3D(x=0.0, y=0.0, z=4.0))
+        cam_tr.look_at(Vector3(0.0, 0.0, 0.0))
+        cam.add_component(Camera3D(clear_color=(10, 15, 25, 255)))
+
+        ent = world.create_entity("Rig64")
+        ent.add_component(Transform3D())
+        ent.add_component(SkinnedMeshRenderer(mesh_path=glb))
+        try:
+            world.render(1.0 / 60.0, 1.0)
+            # Center (x=160) should be clear color; shifted right (~x=250) should be lit
+            assert surface.get_at((160, 120))[:3] == (10, 15, 25)
+            assert surface.get_at((245, 120))[:3] != (10, 15, 25)
+        finally:
+            r3d_sys.release()
+
+
+class Test3DCullingBounds:
+    def test_particle_emitter_bounds(self):
+        from core.systems.render3d_system import _particle_emitter_bounds
+        emitter = ParticleEmitter3D(one_shot=True)
+        emitter._particles = [
+            {"pos": Vector3(0.0, 0.0, 0.0), "vel": Vector3(0, 0, 0),
+             "age": 0.0, "lifetime": 1.0, "size0": 2.0, "size1": 4.0},
+            {"pos": Vector3(10.0, 0.0, 0.0), "vel": Vector3(0, 0, 0),
+             "age": 0.0, "lifetime": 1.0, "size0": 4.0, "size1": 4.0},
+        ]
+        bounds = _particle_emitter_bounds(emitter)
+        assert bounds is not None
+        center, radius = bounds
+        assert center.x == pytest.approx(5.0)
+        assert center.y == pytest.approx(0.0)
+        assert center.z == pytest.approx(0.0)
+        assert radius == pytest.approx(5.0 + 4.0 + 1e-3)
+
+    def test_particle_emitter_bounds_empty(self):
+        from core.systems.render3d_system import _particle_emitter_bounds
+        emitter = ParticleEmitter3D(one_shot=True)
+        assert _particle_emitter_bounds(emitter) is None
+
+    def test_ui_quad_bounds(self):
+        from core.math3d import Matrix4
+        from core.systems.render3d_system import _ui_quad_bounds
+        center, radius = _ui_quad_bounds(Matrix4.translation(1.0, 2.0, 3.0))
+        assert center.x == pytest.approx(1.0)
+        assert center.y == pytest.approx(2.0)
+        assert center.z == pytest.approx(3.0)
+        assert radius == pytest.approx(0.5 * (2.0 ** 0.5) + 1e-4, abs=1e-4)
+
+    def test_frustum_culls_offscreen_particle_emitter(self):
+        """An emitter bound far outside the camera frustum must be rejected."""
+        from core.math3d import Matrix4
+        from core.systems.render3d_system import _ClipFrustum, _particle_emitter_bounds
+        from core.components.camera3d import Camera3D
+        cam = Camera3D(fov=60.0, near=0.1, far=100.0)
+        proj = cam.get_projection_matrix(1.0)
+        view = Matrix4.look_at(Vector3(0.0, 0.0, 5.0), Vector3(0.0, 0.0, 0.0), Vector3.up())
+        frustum = _ClipFrustum((proj._m @ view._m))
+        emitter = ParticleEmitter3D(one_shot=True)
+        emitter._particles = [
+            {"pos": Vector3(0.0, 0.0, 0.0), "vel": Vector3(0, 0, 0),
+             "age": 0.0, "lifetime": 1.0, "size0": 1.0, "size1": 1.0},
+        ]
+        center, radius = _particle_emitter_bounds(emitter)
+        assert frustum.contains(center, radius)
+        far_center, far_radius = Vector3(0.0, 0.0, -500.0), 1.0
+        assert not frustum.contains(far_center, far_radius)
+
+    def test_within_render_distance(self):
+        from core.systems.render3d_system import _within_render_distance
+        center = Vector3(0.0, 0.0, 0.0)
+        # Camera 5 units away on +Z; radius 1 -> nearest surface 4 units out.
+        assert _within_render_distance(center, 1.0, (0.0, 0.0, 5.0), 10.0)
+        assert not _within_render_distance(center, 1.0, (0.0, 0.0, 5.0), 2.0)
+        # 0 means unlimited.
+        assert _within_render_distance(center, 1.0, (0.0, 0.0, 5.0), 0.0)
+        # Vector3 camera position also works.
+        assert _within_render_distance(center, 1.0, Vector3(0.0, 0.0, 5.0), 10.0)
+

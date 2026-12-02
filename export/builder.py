@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import platform
+import shlex
 import struct
 import subprocess
 import sys
@@ -49,6 +50,58 @@ def _resolve_project_asset(stored_path: str, project_path: str) -> str:
 
 class ExportCancelled(Exception):
     """Raised when the user cancels an in-progress export."""
+
+
+# Shared project-payload filtering for every exporter.  Keeps VCS/venv/cache
+# dirs, editor temp scenes, and source-art files out of shipped packages.
+_PAYLOAD_IGNORE_DIRS = {
+    "__pycache__", ".axispy", ".git", ".github", ".gitlab", ".svn",
+    ".hg", ".venv", "venv", "env",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".ai_cache",
+    ".vscode", ".idea", "dist", "build", ".axispy_build",
+}
+_PAYLOAD_IGNORE_NAMES = {
+    "temp_scene", "temp_scene.scn", "temp_scene_runcheck", "temp_scene_runcheck.scn",
+}
+_PAYLOAD_IGNORE_EXTS = {
+    ".psd", ".xcf", ".blend", ".blend1", ".aseprite", ".ase",
+    ".kra", ".clip", ".piskel",
+}
+# Media a dedicated server never loads (headless: no renderer/audio output).
+_SERVER_STRIP_EXTS = {
+    ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tga", ".svg",
+    ".wav", ".mp3", ".ogg", ".flac", ".aif", ".aiff",
+    ".glb", ".gltf", ".obj", ".fbx", ".stl", ".ply", ".dae",
+}
+
+
+def _payload_ignore(output_root: str,
+                    extra_dirs=(), extra_names=(), extra_exts=(),
+                    strip_exts=()):
+    """Build a shutil.copytree ignore callback with the shared payload rules."""
+    dirs = _PAYLOAD_IGNORE_DIRS | set(extra_dirs)
+    names = _PAYLOAD_IGNORE_NAMES | set(extra_names)
+    exts = _PAYLOAD_IGNORE_EXTS | set(extra_exts) | set(strip_exts)
+    output_root = os.path.abspath(output_root)
+
+    def ignore_names(current_dir: str, dir_names: list[str]):
+        ignored = []
+        for name in dir_names:
+            child_path = os.path.abspath(os.path.join(current_dir, name))
+            try:
+                if os.path.commonpath([output_root, child_path]) == child_path:
+                    ignored.append(name)
+                    continue
+            except ValueError:
+                pass
+            if name in dirs or name in names:
+                ignored.append(name)
+                continue
+            if os.path.splitext(name)[1].lower() in exts:
+                ignored.append(name)
+        return ignored
+
+    return ignore_names
 
 
 @dataclass
@@ -510,6 +563,67 @@ class Exporter:
         self.logger = get_logger(f"export.{self.platform}")
         self.graph = self._build_graph()
         self.cancelled = threading.Event()
+        self.progress_message = ""
+        self.progress_value = 0
+
+    def _set_progress(self, message: str):
+        self.progress_message = message
+        if self.logger:
+            try:
+                self.logger.info(message)
+            except Exception:
+                pass
+
+    # Ordered (keyword, fraction) markers used to estimate build progress.
+    # Matched case-insensitively against live output lines; fraction is the
+    # high-water mark within the current activity phase.
+    _ACTIVITY_MARKERS = [
+        ("check requirements", 0.05),
+        ("install platform", 0.08),
+        ("update platform", 0.10),
+        ("building android", 0.15),
+        ("python-for-android", 0.20),
+        ("p4a", 0.22),
+        ("download", 0.30),
+        ("processing module", 0.35),
+        ("ndk", 0.45),
+        ("compile", 0.50),
+        ("cython", 0.55),
+        ("gradle", 0.58),
+        ("task :", 0.62),
+        ("assemble", 0.68),
+        ("bundle", 0.74),
+        ("package", 0.80),
+        ("building pkg", 0.60),
+        ("building onedir", 0.75),
+        ("building exe", 0.70),
+        ("apk", 0.85),
+        ("aab", 0.85),
+        ("sign", 0.90),
+        ("build successful", 0.97),
+        ("completed successfully", 0.97),
+    ]
+
+    def _note_activity(self, message: str):
+        """Record a live output line and update estimated progress."""
+        self.progress_message = message[:140]
+        start, end = getattr(self, "_activity_range", (0.0, 0.0))
+        if end <= start:
+            return
+        state = getattr(self, "_activity_state", None)
+        if state is None:
+            state = self._activity_state = {"max": 0.0}
+        lowered = message.lower()
+        frac = state["max"]
+        for keyword, value in self._ACTIVITY_MARKERS:
+            if keyword in lowered and value > frac:
+                frac = value
+        state["max"] = frac
+        self.progress_value = int(start + (end - start) * min(frac, 0.99))
+
+    def _begin_activity_phase(self, start: float, end: float):
+        self._activity_range = (start, end)
+        self._activity_state = {"max": 0.0}
 
     def _build_context(self, project_path: str, output_path: str):
         normalized_output = os.path.abspath(os.path.normpath(output_path))
@@ -1183,6 +1297,47 @@ class WebExporter(Exporter):
     # a local path.  pythons.js auto-detects its CDN base from its own <script src>.
     _CDN_RELATIVE = "./cdn/0.9.3/"
 
+    @staticmethod
+    def _cdn_cache_root() -> str:
+        """Global cache dir shared across builds (override via AXISPY_CDN_CACHE)."""
+        override = os.environ.get("AXISPY_CDN_CACHE")
+        if override:
+            return override
+        if sys.platform == "win32":
+            base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+            return os.path.join(base, "axispy", "cdn_cache")
+        return os.path.join(os.path.expanduser("~"), ".axispy", "cdn_cache")
+
+    @staticmethod
+    def _sha256_file(path: str) -> str:
+        digest = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _cdn_cached_copy(self, cache_path: str, dest_path: str) -> bool:
+        """Copy a verified cache entry to the build dir. Returns True on success."""
+        sidecar = cache_path + ".sha256"
+        if not (os.path.isfile(cache_path) and os.path.isfile(sidecar)):
+            return False
+        try:
+            expected = open(sidecar, "r", encoding="ascii").read().strip()
+            if not expected or self._sha256_file(cache_path) != expected:
+                return False  # corrupted cache entry — redownload
+        except OSError:
+            return False
+        shutil.copyfile(cache_path, dest_path)
+        return True
+
+    def _cdn_store_from(self, dest_path: str, cache_path: str):
+        """Copy a completed download into the global cache with a hash sidecar."""
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        shutil.copyfile(dest_path, cache_path + ".part")
+        os.replace(cache_path + ".part", cache_path)
+        with open(cache_path + ".sha256", "w", encoding="ascii") as f:
+            f.write(self._sha256_file(cache_path) + "\n")
+
     def _bundle_cdn_runtime(
         self,
         web_build_path: str,
@@ -1229,16 +1384,40 @@ class WebExporter(Exporter):
                     self.logger.info(f"CDN file already cached: {filename}")
                 continue
 
+            # Consult the global CDN cache first so repeated builds don't
+            # re-download the same runtime files.
+            cache_dir = os.path.join(self._cdn_cache_root(), "0.9.3")
+            cache_subdir = os.path.normpath(os.path.join(cache_dir, local_subdir)) if local_subdir else cache_dir
+            cache_path = os.path.join(cache_subdir, filename)
+            if self._cdn_cached_copy(cache_path, dest_path):
+                if self.logger:
+                    self.logger.info(f"CDN file restored from global cache: {filename}")
+                continue
+
             url = self._CDN_GH_RAW + remote_suffix
             if self.logger:
                 self.logger.info(f"Downloading CDN file: {filename}", url=url)
 
+            tmp_path = dest_path + ".download"
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "axispy-export/1.0"})
                 with urllib.request.urlopen(req, timeout=60) as resp:
-                    with open(dest_path, "wb") as out:
+                    with open(tmp_path, "wb") as out:
                         shutil.copyfileobj(resp, out)
+                os.replace(tmp_path, dest_path)
+                # Populate the global cache from the completed download
+                # (best-effort; the build output is what matters).
+                try:
+                    if os.path.abspath(cache_path) != os.path.abspath(dest_path):
+                        self._cdn_store_from(dest_path, cache_path)
+                except OSError:
+                    pass
             except Exception as e:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
                 if self.logger:
                     self.logger.error(f"Failed to download CDN file: {filename}", url=url, error=str(e))
                 raise RuntimeError(
@@ -1475,37 +1654,12 @@ class WebExporter(Exporter):
         if os.path.exists(project_payload):
             shutil.rmtree(project_payload)
         project_root = os.path.abspath(context.project_path)
-        output_root = os.path.abspath(context.output_path)
 
-        _WEB_IGNORE_DIRS = {
-            "__pycache__", ".axispy", ".git", ".github", ".venv", "venv",
-            ".pytest_cache", ".mypy_cache", ".ai_cache", ".vscode", ".idea", "dist",
-        }
-        _WEB_IGNORE_NAMES = {"temp_scene", "temp_scene.scn", "temp_scene_runcheck", "temp_scene_runcheck.scn", "build"}
-        _WEB_IGNORE_EXTS = {".psd", ".xcf", ".blend", ".blend1", ".aseprite", ".ase"}
-
-        def ignore_names(current_dir: str, names: list[str]):
-            ignored = []
-            for name in names:
-                child_path = os.path.abspath(os.path.join(current_dir, name))
-                try:
-                    if os.path.commonpath([output_root, child_path]) == child_path:
-                        ignored.append(name)
-                        continue
-                except ValueError:
-                    pass
-                if name in _WEB_IGNORE_DIRS:
-                    ignored.append(name)
-                    continue
-                if name in _WEB_IGNORE_NAMES:
-                    ignored.append(name)
-                    continue
-                _ext = os.path.splitext(name)[1].lower()
-                if _ext in _WEB_IGNORE_EXTS:
-                    ignored.append(name)
-            return ignored
-
-        shutil.copytree(project_root, project_payload, ignore=ignore_names)
+        shutil.copytree(
+            project_root,
+            project_payload,
+            ignore=_payload_ignore(context.output_path),
+        )
         pruned_count = self._prune_images_if_atlas_ready(project_payload)
         context.metadata["pruned_source_images_count"] = pruned_count
 
@@ -1786,30 +1940,179 @@ class DesktopExporter(Exporter):
         context.metadata["pyinstaller_log_path"] = log_path
         return context
 
+    def export_with_pyinstaller_wsl(self, project_path: str, output_path: str):
+        """Build a Linux desktop binary inside WSL (Windows hosts only)."""
+        if self.target_os != "linux":
+            raise RuntimeError("WSL PyInstaller export only supports the Linux target.")
+        if platform.system() != "Windows":
+            raise RuntimeError("WSL PyInstaller export requires a Windows host.")
+
+        self.progress_value = 2
+        self.progress_message = "Preparing desktop export..."
+        context = self.export(project_path, output_path)
+        self.progress_value = 10
+        self.progress_message = "Preparing Linux build..."
+
+        from export.mobile_wsl import (
+            WslAndroidEnvironment,
+            WslCancelled,
+            WSL_DESKTOP_VENV_DIR,
+            ensure_distro,
+            windows_path_to_wsl,
+        )
+        try:
+            wsl_env = WslAndroidEnvironment(
+                logger=self.logger,
+                progress_cb=self._set_progress,
+                activity_cb=self._note_activity,
+            )
+            distro = ensure_distro(
+                wsl_env, context.project_path, self.cancelled, context.output_path
+            )
+            self.progress_value = max(self.progress_value, 15)
+            self._set_progress("Checking WSL desktop build environment...")
+            self._begin_activity_phase(15, 30)
+            wsl_env.ensure_desktop_ready(
+                self.cancelled, distro, context.output_path
+            )
+        except WslCancelled as exc:
+            raise ExportCancelled(str(exc)) from exc
+
+        launcher_path = context.metadata.get("desktop_launcher_path")
+        if not launcher_path or not os.path.exists(launcher_path):
+            raise RuntimeError("Desktop launcher was not generated.")
+
+        build_stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        dist_path = os.path.join(context.output_path, "dist", build_stamp)
+        work_path = os.path.join(context.output_path, "build_pyinstaller", build_stamp)
+        spec_path = os.path.join(context.output_path, "spec", build_stamp)
+        for path in (dist_path, work_path, spec_path):
+            os.makedirs(path, exist_ok=True)
+
+        game_name = self._read_game_name(context.project_path) or "AxisPyGame"
+        game_icon = self._read_game_icon_path(context.project_path)
+        pyinstaller_icon = self._prepare_platform_icon(
+            game_icon, context.output_path, build_stamp
+        )
+
+        wsl_out = windows_path_to_wsl(context.output_path)
+        pyinstaller_args = [
+            "pyinstaller",
+            "--noconfirm",
+            "--clean",
+            "--name", game_name,
+            "--distpath", windows_path_to_wsl(dist_path),
+            "--workpath", windows_path_to_wsl(work_path),
+            "--specpath", windows_path_to_wsl(spec_path),
+            "--windowed",
+            "--paths", wsl_out,
+            "--paths", windows_path_to_wsl(self._engine_root()),
+            "--hidden-import", "pygame",
+            "--hidden-import", "pygame.base",
+            "--hidden-import", "pygame.constants",
+            "--hidden-import", "pygame.rect",
+            "--hidden-import", "pygame.rwobject",
+            "--hidden-import", "pygame.surflock",
+            "--hidden-import", "pygame.color",
+            "--hidden-import", "pygame.bufferproxy",
+            "--hidden-import", "pygame.math",
+            "--hidden-import", "pygame.pixelcopy",
+            "--collect-all", "pygame",
+            # 3D stack — all installed in the WSL desktop venv
+            "--hidden-import", "moderngl",
+            "--hidden-import", "glcontext",
+            "--hidden-import", "numpy",
+            "--hidden-import", "pygltflib",
+            "--collect-all", "glcontext",
+            "--collect-submodules", "moderngl",
+            "--exclude-module", "PyQt5",
+            "--exclude-module", "PySide2",
+            "--exclude-module", "PySide6",
+        ]
+        if pyinstaller_icon:
+            pyinstaller_args.extend(["--icon", windows_path_to_wsl(pyinstaller_icon)])
+        for data_path in ("project", "core", "plugins"):
+            absolute_data_path = os.path.join(context.output_path, data_path)
+            if os.path.exists(absolute_data_path):
+                pyinstaller_args.extend([
+                    "--add-data",
+                    f"{windows_path_to_wsl(absolute_data_path)}:{data_path}",
+                ])
+        pyinstaller_args.append(windows_path_to_wsl(launcher_path))
+
+        script_lines = [
+            "#!/bin/bash",
+            "set -e",
+            "git config --global --add safe.directory '*' 2>/dev/null || true",
+            f"cd {shlex.quote(wsl_out)}",
+            f'source "{WSL_DESKTOP_VENV_DIR}/bin/activate"',
+            " ".join(shlex.quote(arg) for arg in pyinstaller_args),
+            "",
+        ]
+        script_text = "\n".join(script_lines)
+        script_path = os.path.join(
+            context.output_path, f"pyinstaller_wsl_{build_stamp}.sh"
+        )
+        with open(script_path, "w", encoding="utf-8", newline="\n") as file:
+            file.write(script_text)
+
+        self._begin_activity_phase(32, 95)
+        log_path = os.path.join(
+            context.output_path, f"pyinstaller_wsl_{build_stamp}.log"
+        )
+        self._set_progress("PyInstaller building Linux binary inside WSL...")
+        try:
+            result = wsl_env.run(
+                self.cancelled, distro, script_text, log_path,
+                kill_match="pyinstaller",
+            )
+        except WslCancelled as exc:
+            raise ExportCancelled(str(exc)) from exc
+
+        if result["returncode"] != 0:
+            tail_text = ""
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="replace") as log_file:
+                    tail_lines = [
+                        l for l in log_file.read().splitlines() if l.strip()
+                    ][-20:]
+                    tail_text = "\n".join(tail_lines)
+            except OSError:
+                pass
+            raise RuntimeError(
+                "PyInstaller Linux build failed inside WSL.\n"
+                f"WSL distro: {distro}\n"
+                f"Script: {script_path}\n"
+                f"Log: {log_path}\n"
+                f"Last output:\n{tail_text}"
+            )
+
+        context.metadata["desktop_dist_path"] = dist_path
+        context.metadata["desktop_executable_name"] = game_name
+        context.metadata["desktop_icon_path"] = game_icon
+        context.metadata["desktop_pyinstaller_icon_path"] = pyinstaller_icon
+        context.metadata["desktop_target_os"] = self.target_os
+        context.metadata["pyinstaller_log_path"] = log_path
+        context.metadata["pyinstaller_wsl_script"] = script_path
+        context.metadata["desktop_wsl_distro"] = distro
+        self.logger.info(
+            "PyInstaller WSL build complete",
+            dist_path=dist_path,
+            distro=distro,
+        )
+        return context
+
     def _copy_project_payload(self, context: BuildContext):
         project_payload = os.path.join(context.output_path, "project")
         if os.path.exists(project_payload):
             shutil.rmtree(project_payload)
         project_root = os.path.abspath(context.project_path)
-        output_root = os.path.abspath(context.output_path)
 
-        def ignore_names(current_dir: str, names: list[str]):
-            ignored = []
-            for name in names:
-                child_path = os.path.abspath(os.path.join(current_dir, name))
-                try:
-                    if os.path.commonpath([output_root, child_path]) == child_path:
-                        ignored.append(name)
-                        continue
-                except ValueError:
-                    pass
-                if name == "__pycache__":
-                    ignored.append(name)
-                if name in {"temp_scene", "temp_scene.scn", "temp_scene_runcheck", "temp_scene_runcheck.scn", "build"}:
-                    ignored.append(name)
-            return ignored
-
-        shutil.copytree(project_root, project_payload, ignore=ignore_names)
+        shutil.copytree(
+            project_root,
+            project_payload,
+            ignore=_payload_ignore(context.output_path),
+        )
         pruned_count = self._prune_images_if_atlas_ready(project_payload)
         context.metadata["pruned_source_images_count"] = pruned_count
 
@@ -1948,25 +2251,14 @@ class MobileExporter(Exporter):
         if os.path.exists(project_payload):
             shutil.rmtree(project_payload)
         project_root = os.path.abspath(context.project_path)
-        output_root = os.path.abspath(context.output_path)
 
-        def ignore_names(current_dir: str, names: list[str]):
-            ignored = []
-            for name in names:
-                child_path = os.path.abspath(os.path.join(current_dir, name))
-                try:
-                    if os.path.commonpath([output_root, child_path]) == child_path:
-                        ignored.append(name)
-                        continue
-                except ValueError:
-                    pass
-                if name == "__pycache__":
-                    ignored.append(name)
-                if name in {"build", "temp_scene", "temp_scene.scn", "temp_scene_runcheck", "temp_scene_runcheck.scn"}:
-                    ignored.append(name)
-            return ignored
-
-        shutil.copytree(project_root, project_payload, ignore=ignore_names)
+        shutil.copytree(
+            project_root,
+            project_payload,
+            ignore=_payload_ignore(context.output_path),
+        )
+        pruned_count = self._prune_images_if_atlas_ready(project_payload)
+        context.metadata["pruned_source_images_count"] = pruned_count
 
     def _read_android_config(self, project_path: str) -> dict:
         config_path = os.path.join(project_path, "project.config")
@@ -2173,60 +2465,100 @@ class MobileExporter(Exporter):
             return ""
 
     def export_with_buildozer(self, project_path: str, output_path: str):
+        self.progress_value = 2
+        self.progress_message = "Preparing mobile export..."
         context = self.export(project_path, output_path)
+        self.progress_value = 10
+        self.progress_message = "Preparing Android build..."
 
         build_action = "release" if self.build_mode == "release" else "debug"
 
-        # ── Windows: buildozer cannot run natively, generate WSL script ──
+        # ── Windows: buildozer runs inside auto-provisioned WSL ──
         if platform.system() == "Windows":
-            wsl_script_path = os.path.join(context.output_path, "build_with_wsl.sh")
-            with open(wsl_script_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write("#!/bin/bash\n")
-                f.write("# Run this script inside WSL or a Linux machine.\n")
-                f.write("# Buildozer does NOT run natively on Windows.\n")
-                f.write("#\n")
-                f.write("# Prerequisites (run once):\n")
-                f.write("#   sudo apt update && sudo apt install -y \\\n")
-                f.write("#     build-essential git zip unzip openjdk-17-jdk \\\n")
-                f.write("#     autoconf libtool pkg-config zlib1g-dev \\\n")
-                f.write("#     libncurses5-dev libncursesw5-dev cmake \\\n")
-                f.write("#     libffi-dev libssl-dev python3-pip python3-venv\n")
-                f.write("#   python3 -m venv ~/.buildozer_venv\n")
-                f.write("#   ~/.buildozer_venv/bin/pip install buildozer cython\n")
-                f.write("#\n")
-                f.write("set -e\n")
-                f.write('SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n')
-                f.write('cd "$SCRIPT_DIR"\n')
-                f.write("# Use virtual environment if it exists, otherwise use system buildozer\n")
-                f.write('if [ -d "$HOME/.buildozer_venv" ]; then\n')
-                f.write('    source "$HOME/.buildozer_venv/bin/activate"\n')
-                f.write('fi\n')
-                f.write(f"buildozer android {build_action}\n")
-
-            context.metadata["mobile_wsl_script"] = wsl_script_path
-            context.metadata["mobile_build_action"] = build_action
-            context.metadata["mobile_windows_only"] = True
-
-            # Convert Windows path to WSL-style for instructions
-            win_path = os.path.abspath(context.output_path)
-            # e.g. D:\foo\bar -> /mnt/d/foo/bar
-            drive = win_path[0].lower()
-            wsl_path = f"/mnt/{drive}/{win_path[3:].replace(os.sep, '/')}"
-
-            raise RuntimeError(
-                "Buildozer cannot run on Windows natively.\n\n"
-                "The buildozer.spec and project files have been exported successfully.\n"
-                "To build the APK/AAB, open WSL (or a Linux machine) and run:\n\n"
-                f"  cd \"{wsl_path}\"\n"
-                f"  bash build_with_wsl.sh\n\n"
-                "Buildozer will automatically download the Android SDK and NDK for you.\n\n"
-                "Prerequisites (run once in WSL):\n"
-                "  sudo apt update && sudo apt install -y build-essential git zip unzip \\\n"
-                "    openjdk-17-jdk autoconf libtool pkg-config zlib1g-dev \\\n"
-                "    libncurses5-dev libncursesw5-dev cmake libffi-dev libssl-dev \\\n"
-                "    python3-pip\n"
-                "  pip3 install --user buildozer cython"
+            from export.mobile_wsl import (
+                WslAndroidEnvironment,
+                WslCancelled,
+                WslNotAvailableError,
             )
+
+            try:
+                wsl_env = WslAndroidEnvironment(
+                    logger=self.logger,
+                    progress_cb=self._set_progress,
+                    activity_cb=self._note_activity,
+                )
+                installed, distros = wsl_env.detect()
+                self.progress_value = max(self.progress_value, 12)
+                if not installed or not distros:
+                    self._begin_activity_phase(12, 22)
+                    distros = wsl_env.install(self.cancelled, context.output_path) or distros
+                distro = wsl_env.resolve_distro(context.project_path, self.cancelled)
+                if not distro and distros:
+                    distro = distros[0]
+                if not distro:
+                    raise WslNotAvailableError(
+                        "WSL is installed but no usable distribution was found.\n"
+                        "Install one with 'wsl --install -d Ubuntu', then run the export again."
+                    )
+
+                self.progress_value = max(self.progress_value, 24)
+                self._set_progress("Checking WSL Android build environment...")
+                self._begin_activity_phase(24, 32)
+                wsl_env.ensure_ready(self.cancelled, distro, context.output_path)
+
+                spec_path = context.metadata.get("buildozer_spec", "")
+                formats = self._mobile_build_formats()
+                artifacts: dict[str, str] = {}
+                log_paths: dict[str, str] = {}
+                span = 95.0 - 32.0
+                for i, fmt in enumerate(formats):
+                    phase_start = 32.0 + span * i / len(formats)
+                    phase_end = 32.0 + span * (i + 1) / len(formats)
+                    self._begin_activity_phase(phase_start, phase_end)
+                    self._apply_mobile_output_format(spec_path, fmt)
+                    log_path = os.path.join(
+                        context.output_path, f"buildozer_{build_action}_{fmt}.log"
+                    )
+                    self._set_progress(
+                        f"Buildozer android {build_action} ({fmt.upper()}) inside WSL..."
+                    )
+                    result = wsl_env.build(
+                        self.cancelled, context.output_path, build_action, distro, log_path
+                    )
+                    rc = result["returncode"]
+                    log_path = result["log_path"]
+                    if rc != 0:
+                        tail_text = ""
+                        try:
+                            with open(log_path, "r", encoding="utf-8", errors="replace") as log_file:
+                                tail_lines = [l for l in log_file.read().splitlines() if l.strip()][-20:]
+                                tail_text = "\n".join(tail_lines)
+                        except OSError:
+                            pass
+                        raise RuntimeError(
+                            f"Buildozer {build_action} ({fmt.upper()}) build failed inside WSL.\n"
+                            f"WSL distro: {distro}\n"
+                            f"Log: {log_path}\n"
+                            f"Last output:\n{tail_text}"
+                        )
+                    artifacts[fmt] = self._find_mobile_artifact(context, fmt)
+                    log_paths[fmt] = log_path
+            except WslCancelled as exc:
+                raise ExportCancelled(str(exc)) from exc
+
+            primary_fmt = "aab" if "aab" in artifacts and self.build_mode == "release" else "apk"
+            context.metadata["buildozer_log_path"] = log_paths.get(primary_fmt, "")
+            context.metadata["mobile_build_logs"] = log_paths
+            context.metadata["mobile_artifact_path"] = artifacts.get(primary_fmt, "")
+            context.metadata["mobile_artifacts"] = artifacts
+            context.metadata["mobile_build_action"] = build_action
+            context.metadata["mobile_wsl_distro"] = distro
+            self.logger.info(
+                "Buildozer build complete (WSL)",
+                artifacts=artifacts,
+                distro=distro,
+            )
+            return context
 
         # ── Linux / macOS: run buildozer directly ──
         self._check_linux_build_deps()
@@ -2248,14 +2580,7 @@ class MobileExporter(Exporter):
 
         # Ensure cython is installed in the same environment as buildozer
         self._ensure_buildozer_companions(buildozer_cmd)
-
-        log_path = os.path.join(context.output_path, f"buildozer_{build_action}.log")
-        self.logger.info(
-            "Starting Buildozer",
-            action=build_action,
-            format=self.output_format,
-            cwd=context.output_path
-        )
+        self.progress_value = 25
 
         build_env = self._tool_env()
         # Ensure the Python prefix's bin dir and user scripts dir are on
@@ -2274,6 +2599,56 @@ class MobileExporter(Exporter):
                 current_path = d + os.pathsep + current_path
         build_env["PATH"] = current_path
 
+        self.logger.info(
+            "Starting Buildozer",
+            action=build_action,
+            formats=self._mobile_build_formats(),
+            cwd=context.output_path
+        )
+
+        spec_path = context.metadata.get("buildozer_spec", "")
+        formats = self._mobile_build_formats()
+        artifacts: dict[str, str] = {}
+        log_paths: dict[str, str] = {}
+        span = 95.0 - 25.0
+        for i, fmt in enumerate(formats):
+            phase_start = 25.0 + span * i / len(formats)
+            phase_end = 25.0 + span * (i + 1) / len(formats)
+            self._begin_activity_phase(phase_start, phase_end)
+            self._apply_mobile_output_format(spec_path, fmt)
+            log_path = os.path.join(
+                context.output_path, f"buildozer_{build_action}_{fmt}.log"
+            )
+            self._set_progress(f"Buildozer android {build_action} ({fmt.upper()})...")
+            rc, combined = self._run_buildozer_native(
+                context, buildozer_cmd, build_env, build_action, log_path
+            )
+            if rc != 0:
+                tail_lines = [l for l in combined.splitlines() if l.strip()][-20:]
+                tail_text = "\n".join(tail_lines)
+                raise RuntimeError(
+                    f"Buildozer {build_action} ({fmt.upper()}) build failed.\n"
+                    f"Log: {log_path}\n"
+                    f"Last output:\n{tail_text}"
+                )
+            artifacts[fmt] = self._find_mobile_artifact(context, fmt)
+            log_paths[fmt] = log_path
+
+        primary_fmt = "aab" if "aab" in artifacts and self.build_mode == "release" else "apk"
+        context.metadata["buildozer_log_path"] = log_paths.get(primary_fmt, "")
+        context.metadata["mobile_build_logs"] = log_paths
+        context.metadata["mobile_artifact_path"] = artifacts.get(primary_fmt, "")
+        context.metadata["mobile_artifacts"] = artifacts
+        context.metadata["mobile_build_action"] = build_action
+        self.logger.info(
+            "Buildozer build complete",
+            artifacts=artifacts,
+        )
+        return context
+
+    def _run_buildozer_native(self, context, buildozer_cmd, build_env,
+                              build_action, log_path):
+        """Run ``buildozer android <action>`` natively; returns (rc, output)."""
         _ansi_re = re.compile(r'\x1b\[[0-9;]*m')
 
         proc = subprocess.Popen(
@@ -2306,6 +2681,7 @@ class MobileExporter(Exporter):
                 stripped = _ansi_re.sub('', line).strip()
                 if stripped:
                     self.logger.info(stripped)
+                    self._note_activity(stripped)
 
         stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
         stderr_thread.start()
@@ -2316,6 +2692,7 @@ class MobileExporter(Exporter):
             stripped = _ansi_re.sub('', line).strip()
             if stripped:
                 self.logger.info(stripped)
+                self._note_activity(stripped)
 
         proc.wait()
         stderr_thread.join(timeout=5)
@@ -2327,43 +2704,46 @@ class MobileExporter(Exporter):
             combined += "".join(stderr_lines)
         with open(log_path, "w", encoding="utf-8") as f:
             f.write(combined)
+        return proc.returncode, combined
 
-        result = proc
 
-        if result.returncode != 0:
-            tail_lines = [l for l in combined.splitlines() if l.strip()][-20:]
-            tail_text = "\n".join(tail_lines)
-            raise RuntimeError(
-                f"Buildozer {build_action} build failed.\n"
-                f"Log: {log_path}\n"
-                f"Last output:\n{tail_text}"
+    def _mobile_build_formats(self):
+        """Artifact formats to build: debug -> APK; release -> AAB + APK."""
+        if self.build_mode == "debug" or self.output_format == "apk":
+            return ["apk"]
+        if self.output_format == "aab":
+            return ["aab"]
+        return ["aab", "apk"]
+
+    def _apply_mobile_output_format(self, spec_path: str, output_format: str):
+        """Toggle ``android.aab`` inside the generated buildozer.spec."""
+        if not spec_path or not os.path.exists(spec_path):
+            return
+        with open(spec_path, "r", encoding="utf-8") as file:
+            lines = file.read().splitlines()
+        lines = [l for l in lines if l.strip() != "android.aab = True"]
+        if output_format == "aab":
+            idx = next(
+                (i for i, l in enumerate(lines) if l.strip() == "[buildozer]"),
+                len(lines),
             )
+            lines.insert(idx, "android.aab = True")
+        with open(spec_path, "w", encoding="utf-8") as file:
+            file.write("\n".join(lines) + "\n")
 
-        # Locate output artifact
+    def _find_mobile_artifact(self, context: BuildContext, output_format: str = ""):
         bin_dir = os.path.join(context.output_path, "bin")
-        artifact_path = ""
-        if os.path.isdir(bin_dir):
-            ext = ".aab" if self.output_format == "aab" else ".apk"
-            for fname in sorted(os.listdir(bin_dir), reverse=True):
-                if fname.endswith(ext):
-                    artifact_path = os.path.join(bin_dir, fname)
-                    break
-            if not artifact_path:
-                for fname in sorted(os.listdir(bin_dir), reverse=True):
-                    if fname.endswith(".apk") or fname.endswith(".aab"):
-                        artifact_path = os.path.join(bin_dir, fname)
-                        break
-
-        context.metadata["buildozer_log_path"] = log_path
-        context.metadata["mobile_artifact_path"] = artifact_path
-        context.metadata["mobile_build_action"] = build_action
-        self.logger.info(
-            "Buildozer build complete",
-            artifact=artifact_path,
-            log=log_path
-        )
-        return context
-
+        if not os.path.isdir(bin_dir):
+            return ""
+        fmt = output_format or self.output_format
+        ext = ".aab" if fmt == "aab" else ".apk"
+        for fname in sorted(os.listdir(bin_dir), reverse=True):
+            if fname.endswith(ext):
+                return os.path.join(bin_dir, fname)
+        for fname in sorted(os.listdir(bin_dir), reverse=True):
+            if fname.endswith(".apk") or fname.endswith(".aab"):
+                return os.path.join(bin_dir, fname)
+        return ""
 
     def _ensure_buildozer_companions(self, buildozer_cmd: list[str]):
         prefix = self._python_prefix_from_module_command(buildozer_cmd)
@@ -2585,8 +2965,6 @@ class ServerExporter(Exporter):
             "pygame.math",
             "--hidden-import",
             "pygame.pixelcopy",
-            "--collect-all",
-            "pygame",
             "--hidden-import",
             "websockets",
         ]
@@ -2658,30 +3036,14 @@ class ServerExporter(Exporter):
         if os.path.exists(project_payload):
             shutil.rmtree(project_payload)
         project_root = os.path.abspath(context.project_path)
-        output_root = os.path.abspath(context.output_path)
 
-        def ignore_names(current_dir: str, names: list[str]):
-            ignored = []
-            for name in names:
-                child_path = os.path.abspath(os.path.join(current_dir, name))
-                try:
-                    if os.path.commonpath([output_root, child_path]) == child_path:
-                        ignored.append(name)
-                        continue
-                except ValueError:
-                    pass
-                if name == "__pycache__":
-                    ignored.append(name)
-                if name in {"temp_scene", "temp_scene.scn", "temp_scene_runcheck", "temp_scene_runcheck.scn", "build"}:
-                    ignored.append(name)
-                # Strip assets not needed on server (images, sounds)
-                lower = name.lower()
-                if lower.endswith((".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp",
-                                   ".wav", ".mp3", ".ogg", ".flac")):
-                    ignored.append(name)
-            return ignored
-
-        shutil.copytree(project_root, project_payload, ignore=ignore_names)
+        # Dedicated server: shared ignores plus media and 3D model assets the
+        # headless runtime never loads.
+        shutil.copytree(
+            project_root,
+            project_payload,
+            ignore=_payload_ignore(context.output_path, strip_exts=_SERVER_STRIP_EXTS),
+        )
         context.metadata["server_project_payload"] = project_payload
 
     def _resolve_entry_scene(self, context: BuildContext):

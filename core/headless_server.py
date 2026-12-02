@@ -169,7 +169,7 @@ def run_headless(scene_path: str, tick_rate: float = 60.0, verbose: bool = False
     physics_system = PhysicsSystem()
     scene.world.add_system(physics_system)
 
-    script_system = ScriptSystem()
+    script_system = ScriptSystem(hot_reload=False)
     scene.world.add_system(script_system)
 
     network_system = NetworkSystem()

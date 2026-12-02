@@ -23,6 +23,8 @@ class SpriteRenderer(Component):
         self._local_height = height
         self.image_path = image_path
         self.image = None
+        self._flip_x = False
+        self._flip_y = False
         
         if self.image_path:
             self.load_image(self.image_path)
@@ -75,6 +77,46 @@ class SpriteRenderer(Component):
         if not self.image_path and not ResourceManager._headless:
              self.image = pygame.Surface((int(self._local_width), int(self._local_height)), pygame.SRCALPHA)
              self.image.fill(self.color)
+
+    @property
+    def flip_x(self) -> bool:
+        """Whether the sprite is mirrored horizontally.
+
+        Implemented via the sign of the entity transform's ``scale_x`` (the
+        renderer's existing flip convention), so it works with both the CPU
+        and GPU render paths.
+        """
+        if self.entity:
+            t = self.entity.get_component(_get_transform_type())
+            if t is not None:
+                return t.scale_x < 0
+        return self._flip_x
+
+    @flip_x.setter
+    def flip_x(self, value: bool):
+        self._flip_x = bool(value)
+        if self.entity:
+            t = self.entity.get_component(_get_transform_type())
+            if t is not None:
+                mag = abs(t.scale_x)
+                t.scale_x = -mag if value else mag
+
+    @property
+    def flip_y(self) -> bool:
+        if self.entity:
+            t = self.entity.get_component(_get_transform_type())
+            if t is not None:
+                return t.scale_y < 0
+        return self._flip_y
+
+    @flip_y.setter
+    def flip_y(self, value: bool):
+        self._flip_y = bool(value)
+        if self.entity:
+            t = self.entity.get_component(_get_transform_type())
+            if t is not None:
+                mag = abs(t.scale_y)
+                t.scale_y = -mag if value else mag
 
     def load_image(self, path):
         img = ResourceManager.load_image(path)

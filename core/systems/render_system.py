@@ -1,10 +1,13 @@
 from __future__ import annotations
 from collections import OrderedDict
 import math
+import weakref
 import pygame
 from core.ecs import System, Entity
 from core.components.transform import Transform
+from core.components.transform3d import Transform3D
 from core.components.camera import CameraComponent
+from core.components.lod import LODGroupComponent
 from core.components.sprite_renderer import SpriteRenderer
 from core.components.animator import AnimatorComponent
 from core.components.particle_emitter import ParticleEmitterComponent
@@ -12,7 +15,8 @@ from core.components.tilemap import TilemapComponent
 from core.components.ui import (
     TextRenderer, ButtonComponent, TextInputComponent, SliderComponent,
     ProgressBarComponent, CheckBoxComponent, ImageRenderer,
-    HBoxContainerComponent, VBoxContainerComponent, GridBoxContainerComponent
+    HBoxContainerComponent, VBoxContainerComponent, GridBoxContainerComponent,
+    UICanvasComponent, resolve_ui_mode,
 )
 
 
@@ -28,23 +32,35 @@ class RenderSystem(System):
         self.camera_rotation = 0.0
         self.design_size = None  # (width, height) of the game design resolution
         self.skip_ui_render = False  # When True, update() won't call render_ui()
+        self.ui_overlay_system = None  # UIRenderSystem delegate; draws UI after lighting
+        # When True, screen-space UI design coordinates are scaled to fill the
+        # render surface (used in 3D mode where the surface is display-sized).
+        self.ui_map_design_to_surface = False
         self._particle_surface_cache = OrderedDict()
         self._particle_cache_max = 1024
         self.interpolation_alpha = 1.0
         self._sorted_entities_cache = None
         self._sort_entity_count: int = -1
+        self._sort_entity_version: int = -1
         self._sort_layer_snapshot: list | None = None
         self._sort_layer_version: int = -1
         self._ui_entity_cache: set | None = None
         self._ui_cache_entity_count: int = -1
+        self._ui_cache_entity_version: int = -1
+        self._ui_cache_component_version: int = -1
         self._cached_surface_size = self._surface_size()
         self._font_cache: dict[tuple, pygame.font.Font] = {}
         self._text_surface_cache: OrderedDict[tuple, pygame.Surface] = OrderedDict()
         self._text_surface_cache_max: int = 256
         self._sprite_scale_cache: OrderedDict[tuple, pygame.Surface] = OrderedDict()
         self._sprite_scale_cache_max: int = 512
+        self._flip_cache: OrderedDict[tuple, pygame.Surface] = OrderedDict()
+        self._flip_cache_max: int = 256
         self.smooth_present = True
         self.gpu_renderer = None
+        # Set True whenever this system draws onto its surface during a frame;
+        # the runtime uses it to skip the costly 3D overlay texture upload.
+        self.overlay_dirty = False
 
     def set_gpu_renderer(self, gpu_renderer) -> None:
         """Attach (or detach) an SDL2 GPURenderer backend."""
@@ -78,7 +94,9 @@ class RenderSystem(System):
 
     def _get_scaled_surface(self, src: pygame.Surface, width: int, height: int) -> pygame.Surface:
         """Return an LRU-cached scaled copy of *src*."""
-        key = (id(src), int(width), int(height))
+        # Key by weakref rather than id(): a recycled id() must never alias a
+        # different surface's scaled copy.
+        key = (weakref.ref(src), int(width), int(height))
         cached = self._sprite_scale_cache.get(key)
         if cached is not None:
             self._sprite_scale_cache.move_to_end(key)
@@ -88,6 +106,19 @@ class RenderSystem(System):
         if len(self._sprite_scale_cache) > self._sprite_scale_cache_max:
             self._sprite_scale_cache.popitem(last=False)
         return scaled
+
+    def _get_flipped_surface(self, src: pygame.Surface, flip_x: bool, flip_y: bool) -> pygame.Surface:
+        """LRU-cached horizontal/vertical flip (unlike rotate, flags repeat)."""
+        key = (weakref.ref(src), bool(flip_x), bool(flip_y))
+        cached = self._flip_cache.get(key)
+        if cached is not None:
+            self._flip_cache.move_to_end(key)
+            return cached
+        flipped = pygame.transform.flip(src, flip_x, flip_y)
+        self._flip_cache[key] = flipped
+        if len(self._flip_cache) > self._flip_cache_max:
+            self._flip_cache.popitem(last=False)
+        return flipped
 
     def invalidate_sort_cache(self):
         """Invalidate cached layer-sorted entities (called when layers or entity layers change)."""
@@ -101,9 +132,11 @@ class RenderSystem(System):
         current_count = len(entities)
         current_layers = getattr(self.world, "layers", None) if self.world else None
         current_layer_version = getattr(self.world, "_layer_version", 0) if self.world else 0
+        current_entity_version = getattr(self.world, "_entity_version", 0) if self.world else 0
         if (
             self._sorted_entities_cache is not None
             and current_count == self._sort_entity_count
+            and current_entity_version == self._sort_entity_version
             and current_layer_version == self._sort_layer_version
             and current_layers == self._sort_layer_snapshot
         ):
@@ -114,17 +147,19 @@ class RenderSystem(System):
         else:
             self._sorted_entities_cache = list(entities)
         self._sort_entity_count = current_count
+        self._sort_entity_version = current_entity_version
         self._sort_layer_snapshot = list(current_layers) if current_layers is not None else None
         self._sort_layer_version = current_layer_version
         return self._sorted_entities_cache
 
     def update(self, dt: float, entities: list[Entity]):
         self.interpolation_alpha = max(0.0, min(1.0, float(self.interpolation_alpha)))
+        self.overlay_dirty = False
         self._cached_surface_size = self._surface_size()
         for camera_view in self.get_camera_views(entities, dt):
             self._render_camera_view(camera_view, entities)
         
-        if not self.skip_ui_render:
+        if not self.skip_ui_render and self.ui_overlay_system is None:
             self.render_ui(entities)
 
     # UI component types for targeted iteration
@@ -136,7 +171,14 @@ class RenderSystem(System):
     def _get_ui_entities(self, entities: list[Entity]) -> list[Entity]:
         if self.world:
             current_count = len(entities)
-            if self._ui_entity_cache is not None and current_count == self._ui_cache_entity_count:
+            current_entity_version = getattr(self.world, "_entity_version", 0)
+            current_component_version = getattr(self.world, "_physics_cache_version", 0)
+            if (
+                self._ui_entity_cache is not None
+                and current_count == self._ui_cache_entity_count
+                and current_entity_version == self._ui_cache_entity_version
+                and current_component_version == self._ui_cache_component_version
+            ):
                 ui_entity_set = self._ui_entity_cache
             else:
                 ui_entity_set = set()
@@ -147,22 +189,128 @@ class RenderSystem(System):
                         ui_entity_set.update(cached)
                 self._ui_entity_cache = ui_entity_set
                 self._ui_cache_entity_count = current_count
+                self._ui_cache_entity_version = current_entity_version
+                self._ui_cache_component_version = current_component_version
             if not ui_entity_set:
                 return []
             sorted_all = self._get_sorted_entities(entities)
             return [e for e in sorted_all if e in ui_entity_set]
         return self._get_sorted_entities(entities)
 
+    def _get_ui_screen_transform(self, entity: Entity):
+        """Return (x, y, rotation, scale_x, scale_y) for screen-space UI.
+
+        Supports the 2D ``Transform`` and ``Transform3D`` (x/y pixels, roll
+        rotation). Entities whose resolved UI mode is ``"world"`` are skipped
+        only when they have a ``Transform3D`` (they render as world quads);
+        world-mode entities without one fall back to screen rendering so they
+        never silently disappear.
+        """
+        if (resolve_ui_mode(entity) == UICanvasComponent.MODE_WORLD
+                and entity.get_component(Transform3D) is not None):
+            return None
+        transform = entity.get_component(Transform)
+        if transform is not None:
+            return self._get_entity_transform_values(entity, transform)
+        t3d = entity.get_component(Transform3D)
+        if t3d is None:
+            return None
+        euler = t3d.euler_angles
+        return (
+            float(t3d.x),
+            float(t3d.y),
+            float(euler.z),
+            float(t3d.scale_x),
+            float(t3d.scale_y),
+        )
+
+    @staticmethod
+    def _rects_overlap(x: float, y: float, w: float, h: float, rect: pygame.Rect) -> bool:
+        return x < rect.right and x + w > rect.left and y < rect.bottom and y + h > rect.top
+
+    def _ui_entity_screen_bounds(self, entity: Entity, transform_values, sx: float, sy: float, ox: float, oy: float):
+        """Conservative screen-space bounds for a UI entity's widgets.
+
+        Returns ``(x, y, w, h)`` in the same coordinate space the widgets are
+        drawn, or ``None`` when the entity has no measurable UI size.
+        """
+        try:
+            from core.ui_raster import measure_ui_entity
+            mw, mh = measure_ui_entity(entity)
+        except Exception:
+            return None
+        if mw <= 0 or mh <= 0:
+            return None
+        scale_x = abs(float(transform_values[3]))
+        scale_y = abs(float(transform_values[4]))
+        w = mw * scale_x * sx
+        h = mh * scale_y * sy
+        if w <= 0 or h <= 0:
+            return None
+        x = ox + float(transform_values[0]) * sx
+        y = oy + float(transform_values[1]) * sy
+        pad = 16.0 * max(sx, sy, 1.0)
+        if float(transform_values[2]) != 0.0:
+            cx = x + w * 0.5
+            cy = y + h * 0.5
+            r = 0.5 * math.hypot(w, h) + pad
+            return (cx - r, cy - r, r * 2.0, r * 2.0)
+        return (x - pad, y - pad, w + pad * 2.0, h + pad * 2.0)
+
+    def _particle_emitter_screen_bounds(self, state: dict, transform_values, emitter: ParticleEmitterComponent, camera_view: dict):
+        """Conservative screen bounds for an emitter.
+
+        Returns ``(screen_x, screen_y, radius_px, world_x, world_y, world_radius)``
+        or ``None`` when the emitter has no live particles.
+        """
+        try:
+            alive = int(state.get("alive", 0))
+            if alive <= 0:
+                return None
+            s_x = state["x"]
+            s_y = state["y"]
+            tx = float(transform_values[0]) if emitter.local_space else 0.0
+            ty = float(transform_values[1]) if emitter.local_space else 0.0
+            xs = s_x[:alive] + tx
+            ys = s_y[:alive] + ty
+            min_x = float(xs.min()); max_x = float(xs.max())
+            min_y = float(ys.min()); max_y = float(ys.max())
+            size0 = state["size0"][:alive]
+            size1 = state["size1"][:alive]
+            max_size = max(float(size0.max()), float(size1.max()))
+        except Exception:
+            return None
+        cx = (min_x + max_x) * 0.5
+        cy = (min_y + max_y) * 0.5
+        world_r = 0.5 * math.hypot(max_x - min_x, max_y - min_y) + max(0.0, max_size)
+
+        cam_x = float(camera_view["x"])
+        cam_y = float(camera_view["y"])
+        zoom = max(0.01, float(camera_view["zoom"]))
+        viewport = camera_view["viewport"]
+        vp_cx = viewport.x + viewport.width * 0.5
+        vp_cy = viewport.y + viewport.height * 0.5
+        theta = math.radians(float(camera_view["rotation"]))
+        cos_t = math.cos(theta)
+        sin_t = math.sin(theta)
+        dx = cx - cam_x
+        dy = cy - cam_y
+        sx = vp_cx + (dx * cos_t + dy * sin_t) * zoom
+        sy = vp_cy + (-dx * sin_t + dy * cos_t) * zoom
+        return sx, sy, world_r * zoom + 2.0, cx, cy, world_r
+
     def render_ui(self, entities: list[Entity], viewport_rect=None):
         # Render UI components in screen space (overlay)
         # Using Transform as screen coordinates (pixels)
         # When viewport_rect is provided, UI is mapped into that rect (editor WYSIWYG)
+        # Returns True when UI entities were drawn (callers use this to know the
+        # surface changed after any GPU readback).
         if not pygame.font.get_init():
             pygame.font.init()
 
         sorted_entities = self._get_ui_entities(entities)
         if not sorted_entities:
-            return
+            return False
 
         # Compute mapping factors
         design_w, design_h = self._get_design_size()
@@ -173,23 +321,56 @@ class RenderSystem(System):
             clip_backup = self.surface.get_clip()
             self.surface.set_clip(viewport_rect)
         else:
-            sx, sy = 1.0, 1.0
             ox, oy = 0, 0
+            if self.ui_map_design_to_surface:
+                surf_w, surf_h = self.surface.get_size()
+                if surf_w > 0 and surf_h > 0 and (surf_w, surf_h) != (design_w, design_h):
+                    sx = surf_w / max(1, design_w)
+                    sy = surf_h / max(1, design_h)
+                else:
+                    sx = sy = 1.0
+            else:
+                sx = sy = 1.0
+
+        if viewport_rect:
+            cull_rect = viewport_rect
+        else:
+            cull_rect = pygame.Rect(0, 0, *self.surface.get_size())
 
         for entity in sorted_entities:
             if not entity.is_visible():
                 continue
             comps = entity.components
-            transform = comps.get(Transform)
-            if not transform:
+            transform_values = self._get_ui_screen_transform(entity)
+            if transform_values is None:
                 continue
-            transform_values = self._get_entity_transform_values(entity, transform)
             x = ox + transform_values[0] * sx
             y = oy + transform_values[1] * sy
             rotation = transform_values[2]
             scale_x = transform_values[3]
             scale_y = transform_values[4]
-            
+            bounds = self._ui_entity_screen_bounds(entity, transform_values, sx, sy, ox, oy)
+            if bounds is not None and not self._rects_overlap(
+                bounds[0], bounds[1], bounds[2], bounds[3], cull_rect
+            ):
+                continue
+            self.overlay_dirty = True
+
+            # Rotated entities are rasterized to a temp surface first so all
+            # widgets rotate together about the entity's center.
+            entity_rotation = rotation
+            temp_ui = None
+            if entity_rotation != 0:
+                from core.ui_raster import measure_ui_entity
+                mw, mh = measure_ui_entity(entity)
+                tw = max(2, int(mw * scale_x * sx) + 16)
+                th = max(2, int(mh * scale_y * sy) + 16)
+                temp_ui = pygame.Surface((tw, th), pygame.SRCALPHA)
+                _main_surface = self.surface
+                self.surface = temp_ui
+                x, y = 8.0, 8.0
+                rotation = 0.0  # per-widget rotation handled at entity level
+
             # 1. ImageRenderer (UI)
             ui_image = comps.get(ImageRenderer)
             if ui_image and ui_image.image:
@@ -301,8 +482,18 @@ class RenderSystem(System):
                 
                 self.surface.blit(surf, (x, y))
 
+            if temp_ui is not None:
+                self.surface = _main_surface
+                rotated_ui = pygame.transform.rotate(temp_ui, -entity_rotation)
+                w_surf = measure_ui_entity(entity)[0] * scale_x * sx
+                h_surf = measure_ui_entity(entity)[1] * scale_y * sy
+                cx = ox + transform_values[0] * sx + w_surf / 2.0
+                cy = oy + transform_values[1] * sy + h_surf / 2.0
+                self.surface.blit(rotated_ui, rotated_ui.get_rect(center=(int(cx), int(cy))))
+
         if viewport_rect:
             self.surface.set_clip(clip_backup)
+        return True
 
     def _get_design_size(self):
         if self.design_size:
@@ -336,6 +527,7 @@ class RenderSystem(System):
                 "y": self.camera_y,
                 "zoom": max(0.01, self.camera_zoom),
                 "rotation": self.camera_rotation,
+                "max_render_distance": 0.0,
                 "viewport": viewport
             }]
 
@@ -376,6 +568,7 @@ class RenderSystem(System):
                 "y": cam_y + shake_oy,
                 "zoom": max(0.01, camera.zoom),
                 "rotation": camera_state[2] + camera.rotation,
+                "max_render_distance": max(0.0, float(getattr(camera, "max_render_distance", 0.0) or 0.0)),
                 "viewport": viewport
             })
         return views
@@ -393,6 +586,7 @@ class RenderSystem(System):
                 "y": self.camera_y,
                 "zoom": max(0.01, self.camera_zoom),
                 "rotation": self.camera_rotation,
+                "max_render_distance": 0.0,
                 "viewport": viewport
             }
         return views[0]
@@ -520,6 +714,7 @@ class RenderSystem(System):
         sin_t = math.sin(theta)
         cam_x = camera_view["x"]
         cam_y = camera_view["y"]
+        max_render_distance = float(camera_view.get("max_render_distance", 0.0) or 0.0)
         # Frustum half-extents with generous margin
         half_w = viewport.width * 0.5 + 200
         half_h = viewport.height * 0.5 + 200
@@ -548,31 +743,34 @@ class RenderSystem(System):
             transform_values = self._get_entity_transform_values(entity, transform)
             if transform_values is None:
                 continue
-                
+
+            if max_render_distance > 0.0:
+                ex = transform_values[0] - cam_x
+                ey = transform_values[1] - cam_y
+                if ex * ex + ey * ey > max_render_distance * max_render_distance:
+                    continue
+
+            lod_level = None
+            lod = comps.get(LODGroupComponent)
+            if lod is not None:
+                try:
+                    if getattr(lod, "mode", "distance") == "screen_size" and sprite is not None:
+                        metric = max(float(sprite.width), float(sprite.height)) * cam_zoom
+                    else:
+                        metric = math.hypot(transform_values[0] - cam_x, transform_values[1] - cam_y)
+                    lod_level = lod.select(metric)
+                except Exception:
+                    lod_level = None
+                if lod_level is not None and lod_level.visible is False:
+                    continue
+
             # Inline world_to_screen for frustum culling
             dx = transform_values[0] - cam_x
             dy = transform_values[1] - cam_y
             scr_x = vp_cx + ((dx * cos_t) + (dy * sin_t)) * cam_zoom
             scr_y = vp_cy + ((-dx * sin_t) + (dy * cos_t)) * cam_zoom
 
-            image_to_draw = None
-            width = 0
-            height = 0
-            
-            # Check animator first
-            if animator:
-                frame = animator.get_current_frame()
-                if frame is not None:
-                    image_to_draw = frame
-                    width = frame.get_width() * abs(transform_values[3])
-                    height = frame.get_height() * abs(transform_values[4])
-                    
-            # Fallback to sprite if no animation frame
-            if image_to_draw is None and sprite:
-                image_to_draw = sprite.image
-                width = sprite.width
-                height = sprite.height
-                
+            image_to_draw, width, height = self._resolve_drawable_sprite(comps, transform_values, lod_level)
             if image_to_draw is None:
                 continue
 
@@ -593,7 +791,7 @@ class RenderSystem(System):
             flip_x = transform_values[3] < 0
             flip_y = transform_values[4] < 0
             if flip_x or flip_y:
-                image = pygame.transform.flip(image, flip_x, flip_y)
+                image = self._get_flipped_surface(image, flip_x, flip_y)
             relative_rotation = transform_values[2] - cam_rotation
             if relative_rotation != 0:
                 image = pygame.transform.rotate(image, -relative_rotation)
@@ -603,11 +801,12 @@ class RenderSystem(System):
         # P11-5: Batch all sprite blits in a single call
         if _blit_sequence:
             self.surface.blits(_blit_sequence, doreturn=False)
+            self.overlay_dirty = True
         self._render_particles_layer(camera_view, entities, ParticleEmitterComponent.LAYER_FRONT)
         self.surface.set_clip(clip_backup)
 
     @staticmethod
-    def _resolve_drawable_sprite(comps: dict, transform_values: tuple):
+    def _resolve_drawable_sprite(comps: dict, transform_values: tuple, lod_level=None):
         sprite = comps.get(SpriteRenderer)
         animator = comps.get(AnimatorComponent)
         if not sprite and not animator:
@@ -615,7 +814,8 @@ class RenderSystem(System):
         image_to_draw = None
         width = 0.0
         height = 0.0
-        if animator:
+        animate = lod_level is None or lod_level.animation_enabled is not False
+        if animator and animate:
             frame = animator.get_current_frame()
             if frame is not None:
                 image_to_draw = frame
@@ -625,6 +825,19 @@ class RenderSystem(System):
             image_to_draw = sprite.image
             width = sprite.width
             height = sprite.height
+        # LOD override: alternate image and explicit local size.
+        if lod_level is not None and getattr(lod_level, "image_path", None):
+            try:
+                from core.resources import ResourceManager
+                lod_img = ResourceManager.load_image(str(lod_level.image_path))
+            except Exception:
+                lod_img = None
+            if lod_img is not None:
+                image_to_draw = lod_img
+                width = (float(lod_level.width) if lod_level.width is not None
+                         else float(lod_img.get_width())) * abs(transform_values[3])
+                height = (float(lod_level.height) if lod_level.height is not None
+                          else float(lod_img.get_height())) * abs(transform_values[4])
         return image_to_draw, width, height
 
     def _draw_sprite_entity_gpu(
@@ -646,12 +859,33 @@ class RenderSystem(System):
         pres_sy: float = 1.0,
         off_x: float = 0.0,
         off_y: float = 0.0,
+        max_render_distance: float = 0.0,
     ) -> bool:
         transform_values = self._get_entity_transform_values(entity, transform)
         if transform_values is None:
             return False
+        if max_render_distance > 0.0:
+            ex = transform_values[0] - cam_x
+            ey = transform_values[1] - cam_y
+            if ex * ex + ey * ey > max_render_distance * max_render_distance:
+                return False
 
-        image_to_draw, width, height = self._resolve_drawable_sprite(comps, transform_values)
+        lod_level = None
+        lod = comps.get(LODGroupComponent)
+        if lod is not None:
+            try:
+                sprite = comps.get(SpriteRenderer)
+                if getattr(lod, "mode", "distance") == "screen_size" and sprite is not None:
+                    metric = max(float(sprite.width), float(sprite.height)) * cam_zoom
+                else:
+                    metric = math.hypot(transform_values[0] - cam_x, transform_values[1] - cam_y)
+                lod_level = lod.select(metric)
+            except Exception:
+                lod_level = None
+            if lod_level is not None and lod_level.visible is False:
+                return False
+
+        image_to_draw, width, height = self._resolve_drawable_sprite(comps, transform_values, lod_level)
         if image_to_draw is None:
             return False
 
@@ -743,6 +977,10 @@ class RenderSystem(System):
         for layer in tilemap.layers:
             if not getattr(layer, "visible", True):
                 continue
+            layer_min_zoom = float(getattr(layer, "min_zoom", 0.0) or 0.0)
+            layer_max_zoom = getattr(layer, "max_zoom", math.inf)
+            if cam_zoom < layer_min_zoom or (layer_max_zoom is not None and cam_zoom > float(layer_max_zoom)):
+                continue
             for ty in range(start_ty, end_ty + 1):
                 world_y = origin_y + (ty * cell_h) + (cell_h * 0.5)
                 dy = world_y - cam_vy
@@ -787,6 +1025,7 @@ class RenderSystem(System):
         cam_x = camera_view["x"]
         cam_y = camera_view["y"]
         cam_zoom = max(0.01, camera_view["zoom"])
+        max_render_distance = float(camera_view.get("max_render_distance", 0.0) or 0.0)
         viewport = camera_view["viewport"]
         vp_cx = viewport.x + viewport.width * 0.5
         vp_cy = viewport.y + viewport.height * 0.5
@@ -809,6 +1048,18 @@ class RenderSystem(System):
             state = emitter._particle_state
             if not state or state["alive"] <= 0:
                 continue
+            bounds = self._particle_emitter_screen_bounds(state, transform_values, emitter, camera_view)
+            if bounds is not None:
+                bx, by, br, wx, wy, wr = bounds
+                if max_render_distance > 0.0:
+                    ddx = wx - cam_x
+                    ddy = wy - cam_y
+                    reach = max_render_distance + wr
+                    if ddx * ddx + ddy * ddy > reach * reach:
+                        continue
+                if (bx + br < viewport.left or bx - br > viewport.right or
+                        by + br < viewport.top or by - br > viewport.bottom):
+                    continue
 
             alive = state["alive"]
             s_x = state["x"]; s_y = state["y"]
@@ -838,6 +1089,18 @@ class RenderSystem(System):
                 py = s_y[i] + ty_0 - cam_y
                 sx = vp_cx + (px * cos_t + py * sin_t) * cam_zoom
                 sy = vp_cy + (-px * sin_t + py * cos_t) * cam_zoom
+
+                size = s_size0[i] + ((s_size1[i] - s_size0[i]) * t)
+                if shape == SHAPE_PIXEL:
+                    if (sx < viewport.left - 1 or sx > viewport.right + 1 or
+                            sy < viewport.top - 1 or sy > viewport.bottom + 1):
+                        continue
+                else:
+                    design_radius = max(1.0, size * cam_zoom * 0.5)
+                    if (sx + design_radius < viewport.left or sx - design_radius > viewport.right or
+                            sy + design_radius < viewport.top or sy - design_radius > viewport.bottom):
+                        continue
+
                 wx = off_x + sx * pres_sx
                 wy = off_y + sy * pres_sy
 
@@ -901,15 +1164,19 @@ class RenderSystem(System):
                 if not entity.is_visible():
                     continue
                 comps = entity.components
-                transform = comps.get(Transform)
-                if not transform:
+                tv = self._get_ui_screen_transform(entity)
+                if tv is None:
                     continue
-                tv = self._get_entity_transform_values(entity, transform)
                 x = ox + tv[0] * sx
                 y = oy + tv[1] * sy
                 rotation = tv[2]
                 scale_x = tv[3]
                 scale_y = tv[4]
+                bounds = self._ui_entity_screen_bounds(entity, tv, sx, sy, ox, oy)
+                if bounds is not None and not self._rects_overlap(
+                    bounds[0], bounds[1], bounds[2], bounds[3], clipped
+                ):
+                    continue
 
                 ui_image = comps.get(ImageRenderer)
                 if ui_image and ui_image.image:
@@ -945,10 +1212,19 @@ class RenderSystem(System):
                         color = (150, 150, 150)
                     font_size = max(8, int(24 * min_scale))
                     text_surf = self._get_text_surface(None, font_size, text_str, color)
+                    text_x = int(round(x + 5 * sx))
+                    text_y = int(round(y + (h - text_surf.get_height()) * 0.5))
                     gpu.draw_sprite(
                         text_surf,
-                        pygame.Rect(int(round(x + 5 * sx)), int(round(y + (h - text_surf.get_height()) * 0.5)), text_surf.get_width(), text_surf.get_height()),
+                        pygame.Rect(text_x, text_y, text_surf.get_width(), text_surf.get_height()),
                     )
+                    if inp.is_focused and inp.cursor_visible:
+                        caret_x = text_x + text_surf.get_width() + max(1, int(round(sx)))
+                        caret_w = max(1, int(round(2 * min_scale)))
+                        gpu.fill_rect(
+                            pygame.Rect(caret_x, int(round(y + 4 * sy)), caret_w, max(1, int(round(h - 8 * sy)))),
+                            inp.text_color,
+                        )
 
                 slider = comps.get(SliderComponent)
                 if slider:
@@ -1083,6 +1359,7 @@ class RenderSystem(System):
                             entity, comps, transform, gpu, viewport,
                             vp_cx, vp_cy, cam_x, cam_y, cam_zoom, cam_rotation, cos_t, sin_t,
                             pres_sx=pres_sx, pres_sy=pres_sy, off_x=off_x, off_y=off_y,
+                            max_render_distance=float(camera_view.get("max_render_distance", 0.0) or 0.0),
                         )
                 self._render_particles_gpu(
                     camera_view, entities, ParticleEmitterComponent.LAYER_FRONT,
@@ -1127,6 +1404,7 @@ class RenderSystem(System):
             if self._draw_sprite_entity_gpu(
                 entity, comps, transform, gpu, viewport,
                 vp_cx, vp_cy, cam_x, cam_y, cam_zoom, cam_rotation, cos_t, sin_t,
+                max_render_distance=float(camera_view.get("max_render_distance", 0.0) or 0.0),
             ):
                 drawn += 1
         return drawn
@@ -1200,6 +1478,10 @@ class RenderSystem(System):
         for layer in tilemap.layers:
             if not getattr(layer, "visible", True):
                 continue
+            layer_min_zoom = float(getattr(layer, "min_zoom", 0.0) or 0.0)
+            layer_max_zoom = getattr(layer, "max_zoom", math.inf)
+            if cam_zoom < layer_min_zoom or (layer_max_zoom is not None and cam_zoom > float(layer_max_zoom)):
+                continue
             for ty in range(start_ty, end_ty + 1):
                 world_y = origin_y + (ty * cell_h) + (cell_h * 0.5)
                 dy = world_y - cam_vy
@@ -1231,6 +1513,7 @@ class RenderSystem(System):
         cam_x = camera_view["x"]
         cam_y = camera_view["y"]
         cam_zoom = max(0.01, camera_view["zoom"])
+        max_render_distance = float(camera_view.get("max_render_distance", 0.0) or 0.0)
         viewport = camera_view["viewport"]
         vp_cx = viewport.x + viewport.width * 0.5
         vp_cy = viewport.y + viewport.height * 0.5
@@ -1259,6 +1542,19 @@ class RenderSystem(System):
             alive = state["alive"]
             if alive <= 0:
                 continue
+            bounds = self._particle_emitter_screen_bounds(state, transform_values, emitter, camera_view)
+            if bounds is not None:
+                bx, by, br, wx, wy, wr = bounds
+                if max_render_distance > 0.0:
+                    ddx = wx - cam_x
+                    ddy = wy - cam_y
+                    reach = max_render_distance + wr
+                    if ddx * ddx + ddy * ddy > reach * reach:
+                        continue
+                if (bx + br < viewport.left or bx - br > viewport.right or
+                        by + br < viewport.top or by - br > viewport.bottom):
+                    continue
+            self.overlay_dirty = True
 
             # Local refs for hot loop
             s_x = state["x"]; s_y = state["y"]
@@ -1292,6 +1588,13 @@ class RenderSystem(System):
                 py = s_y[i] + ty_0 - cam_y
                 ix = int(vp_cx + (px * cos_t + py * sin_t) * cam_zoom)
                 iy = int(vp_cy + (-px * sin_t + py * cos_t) * cam_zoom)
+
+                if shape == SHAPE_PIXEL:
+                    if ix < viewport.left or ix >= viewport.right or iy < viewport.top or iy >= viewport.bottom:
+                        continue
+                elif (ix + radius + 1 < viewport.left or ix - radius - 1 > viewport.right or
+                      iy + radius + 1 < viewport.top or iy - radius - 1 > viewport.bottom):
+                    continue
 
                 if shape == SHAPE_PIXEL:
                     if 0 <= ix < surf_w and 0 <= iy < surf_h:

@@ -90,23 +90,89 @@ _UI_ELEMENT_SPECS = {
 }
 
 
+def ensure_ui_canvas(world: "World", entity: "Entity",
+                     ui_mode: str = "screen",
+                     canvas_name: str = "Canvas") -> "Entity | None":
+    """Guarantee ``entity`` has a ``UICanvasComponent`` ancestor in the hierarchy.
+
+    If the entity (or any ancestor) already carries a canvas, returns None.
+    Otherwise creates a ``canvas_name`` entity holding the canvas and inserts
+    it between the entity and its current parent (or as a new root).
+    Returns the created canvas entity, or None if one already existed.
+    """
+    from core.components.ui import UICanvasComponent, find_ui_canvas
+    if find_ui_canvas(entity) is not None:
+        return None
+    mode = str(ui_mode or "screen").lower()
+    if mode not in (UICanvasComponent.MODE_SCREEN, UICanvasComponent.MODE_WORLD):
+        mode = UICanvasComponent.MODE_SCREEN
+    canvas = world.create_entity(canvas_name)
+    canvas.add_component(UICanvasComponent(mode=mode))
+    old_parent = entity.parent
+    if old_parent is not None:
+        old_parent.remove_child(entity)
+        old_parent.add_child(canvas)
+    canvas.add_child(entity)
+    return canvas
+
+
+def offset_ui_descendants(canvas_entity: "Entity", dx: float, dy: float) -> int:
+    """Shift ``x``/``y`` of every descendant's ``Transform3D`` by (dx, dy).
+
+    Used when a canvas switches between screen and world mode so the UI
+    layout stays centered instead of flying off to pixel-sized world coords.
+    Returns the number of transforms modified.
+    """
+    from core.components import Transform3D
+    modified = 0
+    stack = list(getattr(canvas_entity, "children", ()))
+    while stack:
+        entity = stack.pop()
+        stack.extend(getattr(entity, "children", ()))
+        t3d = entity.get_component(Transform3D)
+        if t3d is not None:
+            t3d.x = float(t3d.x) + dx
+            t3d.y = float(t3d.y) + dy
+            modified += 1
+    return modified
+
+
 def create_ui_element(world: "World", kind: str = "panel",
-                      name: str | None = None, position=None) -> "Entity":
-    """Create a 2D UI element entity (Transform + UI component)."""
-    from core.components import Transform
+                      name: str | None = None, position=None,
+                      dimension: str = "2d", ui_mode: str = "screen",
+                      parent: "Entity | None" = None) -> "Entity":
+    """Create a UI element entity.
+
+    In 2D scenes the entity gets a ``Transform``; in 3D scenes it gets a
+    ``Transform3D``. The widget itself never carries ``UICanvasComponent`` —
+    ``ensure_ui_canvas`` guarantees a canvas ancestor exists (creating a
+    "Canvas" parent entity when needed), so a single root canvas controls the
+    whole UI subtree via mode inheritance.
+    """
+    from core.components import Transform, Transform3D
     from core.components.ui import (
         TextRenderer, ButtonComponent, CheckBoxComponent, ImageRenderer,
     )
     kind = str(kind or "panel").lower()
     label, comp_kind = _UI_ELEMENT_SPECS.get(kind, _UI_ELEMENT_SPECS["panel"])
     entity = world.create_entity(name or label)
-    kwargs = {}
-    if position is not None:
-        try:
-            kwargs["x"], kwargs["y"] = float(position[0]), float(position[1])
-        except Exception:
-            pass
-    entity.add_component(Transform(**kwargs))
+    is_3d = str(dimension).lower() == "3d"
+    if is_3d:
+        tr = Transform3D()
+        entity.add_component(tr)
+        if position is not None:
+            try:
+                tr.position = position
+            except Exception:
+                pass
+    else:
+        kwargs = {}
+        if position is not None:
+            try:
+                kwargs["x"], kwargs["y"] = float(position[0]), float(position[1])
+            except Exception:
+                pass
+        entity.add_component(Transform(**kwargs))
     if comp_kind == "button":
         entity.add_component(ButtonComponent(text="Button"))
     elif comp_kind == "text":
@@ -115,6 +181,9 @@ def create_ui_element(world: "World", kind: str = "panel",
         entity.add_component(CheckBoxComponent())
     else:
         entity.add_component(ImageRenderer(color=(58, 66, 86), width=200.0, height=120.0))
+    if parent is not None:
+        parent.add_child(entity)
+    ensure_ui_canvas(world, entity, ui_mode=ui_mode)
     return entity
 
 
@@ -267,6 +336,18 @@ def creation_options(dimension: str) -> list[dict]:
                 {"label": "Spot Light", "kind": "light3d", "args": ("spot",)},
             ]},
             {"label": "Particle Emitter 3D", "icon": "fa5s.magic", "kind": "particles3d"},
+            {"label": "UI (Screen)", "icon": "fa5s.window-restore", "submenu": [
+                {"label": "Panel", "kind": "ui", "args": ("panel", "screen")},
+                {"label": "Button", "kind": "ui", "args": ("button", "screen")},
+                {"label": "Text", "kind": "ui", "args": ("text", "screen")},
+                {"label": "Check Box", "kind": "ui", "args": ("checkbox", "screen")},
+            ]},
+            {"label": "UI (World)", "icon": "fa5s.cube", "submenu": [
+                {"label": "Panel", "kind": "ui", "args": ("panel", "world")},
+                {"label": "Button", "kind": "ui", "args": ("button", "world")},
+                {"label": "Text", "kind": "ui", "args": ("text", "world")},
+                {"label": "Check Box", "kind": "ui", "args": ("checkbox", "world")},
+            ]},
             {"label": "Skinned Mesh (.glb/.gltf)…", "icon": "fa5s.project-diagram", "kind": "skinned_mesh"},
             {"label": "Mesh Object (.obj)…", "icon": "fa5s.file-import", "kind": "mesh_object"},
             {"label": "Physics Object 3D", "icon": "fa5s.magnet", "submenu": [
@@ -306,8 +387,13 @@ def spawn_by_kind(world: "World", kind: str, dimension: str,
             world, shape=args[0] if args else "box",
             name=name or "Physics Sprite", position=position, **kwargs)
     elif kind == "ui":
-        entity = create_ui_element(world, kind=args[0] if args else "panel",
-                                   name=name, position=position)
+        ui_kind = args[0] if args else "panel"
+        ui_mode = args[1] if len(args) > 1 else "screen"
+        entity = create_ui_element(world, kind=ui_kind,
+                                   name=name, position=position,
+                                   dimension=dimension, ui_mode=ui_mode,
+                                   parent=parent)
+        parent = None  # already parented inside create_ui_element
     elif kind == "primitive":
         entity = create_primitive_3d(world, args[0] if args else "cube",
                                      name=name, position=position, **kwargs)

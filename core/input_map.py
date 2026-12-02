@@ -30,6 +30,47 @@ Actions can also be loaded from ``project.config`` via
 from __future__ import annotations
 import pygame
 
+# Gamepad bindings are encoded as negative ints so they never collide with
+# pygame keyboard key codes (which are always >= 0):
+#   gamepad button N -> -(1_000_000 + N)
+#   gamepad axis N   -> -(2_000_000 + N)
+_JOY_BUTTON_BASE = 1_000_000
+_JOY_AXIS_BASE = 2_000_000
+_MAX_GAMEPAD_INDEX = 256
+# An axis binding counts as "pressed" when |value| exceeds this threshold.
+_GAMEPAD_AXIS_THRESHOLD = 0.5
+
+
+def gamepad_button_code(button: int) -> int:
+    """Return the ``InputMap`` binding code for gamepad button *button*.
+
+    Use with the ``Input.JOY_*`` button constants, e.g.::
+
+        InputMap.register("jump", [gamepad_button_code(Input.JOY_A)])
+    """
+    return -(_JOY_BUTTON_BASE + int(button))
+
+
+def gamepad_axis_code(axis: int) -> int:
+    """Return the ``InputMap`` binding code for gamepad axis *axis*.
+
+    The binding reads as pressed when ``abs(Input.get_joy_axis(axis))``
+    reaches 0.5. Use with the ``Input.JOY_*`` axis constants.
+    """
+    return -(_JOY_AXIS_BASE + int(axis))
+
+
+def _decode_gamepad_binding(code: int):
+    """Return ``("button"|"axis", index)`` for a gamepad binding code, else None."""
+    if not isinstance(code, int) or code >= 0:
+        return None
+    magnitude = -code
+    if _JOY_AXIS_BASE <= magnitude < _JOY_AXIS_BASE + _MAX_GAMEPAD_INDEX:
+        return ("axis", magnitude - _JOY_AXIS_BASE)
+    if _JOY_BUTTON_BASE <= magnitude < _JOY_BUTTON_BASE + _MAX_GAMEPAD_INDEX:
+        return ("button", magnitude - _JOY_BUTTON_BASE)
+    return None
+
 
 class InputMap:
     """Static action-to-key/button mapping registry."""
@@ -42,7 +83,11 @@ class InputMap:
 
     @classmethod
     def register(cls, action: str, keys: list[int]):
-        """Register or overwrite an action with a list of key codes."""
+        """Register or overwrite an action with a list of key codes.
+
+        Keyboard keys use pygame key codes; gamepad buttons/axes use the
+        codes returned by :func:`gamepad_button_code` / :func:`gamepad_axis_code`.
+        """
         cls._actions[action] = list(keys)
 
     @classmethod
@@ -118,14 +163,24 @@ class InputMap:
 
         try:
             from core.input import Input
-            all_keys: set[int] = set()
+            all_codes: set[int] = set()
             for bindings in cls._actions.values():
-                all_keys.update(bindings)
+                all_codes.update(bindings)
+            kbd_codes = [c for c in all_codes if _decode_gamepad_binding(c) is None]
             if Input._provider is not None:
-                cls._curr_keys = {k: bool(Input.get_key(k)) for k in all_keys}
+                cls._curr_keys = {k: bool(Input.get_key(k)) for k in kbd_codes if k >= 0}
             else:
                 keys = pygame.key.get_pressed()
-                cls._curr_keys = {k: bool(keys[k]) for k in all_keys if k < len(keys)}
+                cls._curr_keys = {k: bool(keys[k]) for k in kbd_codes if 0 <= k < len(keys)}
+            for code in all_codes:
+                decoded = _decode_gamepad_binding(code)
+                if decoded is None:
+                    continue
+                kind, index = decoded
+                if kind == "button":
+                    cls._curr_keys[code] = bool(Input.get_joy_button(index))
+                else:
+                    cls._curr_keys[code] = abs(Input.get_joy_axis(index)) >= _GAMEPAD_AXIS_THRESHOLD
         except Exception:
             pass
 

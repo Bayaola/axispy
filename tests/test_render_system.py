@@ -244,3 +244,148 @@ class TestTilemapSpriteLayerOrder:
         rs.surface.fill((0, 0, 0))
         rs.update(0.016, world.entities)
         assert rs.surface.get_at((400, 300))[:3] == (220, 20, 20)
+
+
+class TestViewportCulling:
+    def test_offscreen_ui_entity_is_culled(self, render_world):
+        import pygame
+        from core.components.ui import ButtonComponent
+        world, rs = render_world
+        e = world.create_entity("Btn")
+        e.add_component(Transform(x=5000.0, y=5000.0))
+        e.add_component(ButtonComponent(width=50, height=50, normal_color=(255, 0, 0)))
+        rs.overlay_dirty = False
+        rs.render_ui(world.entities)
+        assert rs.overlay_dirty is False
+
+    def test_onscreen_ui_entity_draws(self, render_world):
+        from core.components.ui import ButtonComponent
+        world, rs = render_world
+        e = world.create_entity("Btn")
+        e.add_component(Transform(x=100.0, y=100.0))
+        e.add_component(ButtonComponent(width=50, height=50, normal_color=(255, 0, 0)))
+        rs.surface.fill((0, 0, 0))
+        rs.overlay_dirty = False
+        rs.render_ui(world.entities)
+        assert rs.overlay_dirty is True
+        r, g, b, _ = rs.surface.get_at((110, 110))
+        assert r > 200 and g < 50 and b < 50
+
+    def _make_particle_emitter(self, world, x: float):
+        from core.components.particle_emitter import ParticleEmitterComponent
+        e = world.create_entity(f"FX_{x}")
+        e.add_component(Transform(x=x, y=0.0))
+        e.add_component(ParticleEmitterComponent(
+            one_shot=True,
+            burst_count=4,
+            emission_rate=0.0,
+            lifetime_min=10.0,
+            lifetime_max=10.0,
+            speed_min=0.0,
+            speed_max=0.0,
+            start_size_min=8.0,
+            start_size_max=8.0,
+            end_size_min=8.0,
+            end_size_max=8.0,
+            start_color=(255, 0, 0, 255),
+            end_color=(255, 0, 0, 255),
+            shape=ParticleEmitterComponent.SHAPE_PIXEL,
+        ))
+        return e
+
+    def test_offscreen_particle_emitter_is_culled(self, render_world):
+        from core.components.particle_emitter import ParticleEmitterComponent
+        from core.systems.particle_system import ParticleSystem
+        world, rs = render_world
+        world.add_system(ParticleSystem())
+        e = self._make_particle_emitter(world, 5000.0)
+        world.update(0.016)
+        emitter = e.get_component(ParticleEmitterComponent)
+        assert emitter._particle_state["alive"] > 0
+        assert rs.overlay_dirty is False
+
+    def test_onscreen_particle_emitter_draws(self, render_world):
+        from core.systems.particle_system import ParticleSystem
+        world, rs = render_world
+        world.add_system(ParticleSystem())
+        e = self._make_particle_emitter(world, 0.0)
+        world.update(0.016)
+        assert rs.overlay_dirty is True
+
+    def test_particle_emitter_screen_bounds(self, render_world):
+        import numpy as np
+        import pygame
+        from core.components.particle_emitter import ParticleEmitterComponent
+        _, rs = render_world
+        state = {
+            "alive": 2,
+            "x": np.array([0.0, 100.0], dtype=np.float32),
+            "y": np.array([0.0, 0.0], dtype=np.float32),
+            "size0": np.array([10.0, 10.0], dtype=np.float32),
+            "size1": np.array([10.0, 10.0], dtype=np.float32),
+        }
+        emitter = ParticleEmitterComponent(local_space=False)
+        camera_view = {
+            "x": 0.0, "y": 0.0, "zoom": 1.0, "rotation": 0.0,
+            "viewport": pygame.Rect(0, 0, 800, 600),
+        }
+        bounds = rs._particle_emitter_screen_bounds(state, (0, 0, 0, 1, 1), emitter, camera_view)
+        assert bounds is not None
+        sx, sy, radius = bounds[:3]
+        assert sx == pytest.approx(450.0)
+        assert sy == pytest.approx(300.0)
+        assert radius == pytest.approx(62.0)
+        # World-space center/radius are also returned for distance culling.
+        assert bounds[3] == pytest.approx(50.0)
+        assert bounds[4] == pytest.approx(0.0)
+        assert bounds[5] == pytest.approx(60.0)
+
+    def _make_camera(self, world, max_render_distance: float):
+        from core.components.camera import CameraComponent
+        cam = world.create_entity("Cam")
+        cam.add_component(Transform(x=0.0, y=0.0))
+        cam.add_component(CameraComponent(max_render_distance=max_render_distance))
+        return cam
+
+    def _make_sprite(self, world, name: str, x: float, rgb=(255, 0, 0)):
+        import pygame
+        from core.components.sprite_renderer import SpriteRenderer
+        e = world.create_entity(name)
+        e.add_component(Transform(x=x, y=0.0))
+        sr = SpriteRenderer(color=rgb, width=32, height=32)
+        sr.image = pygame.Surface((32, 32))
+        sr.image.fill(rgb)
+        e.add_component(sr)
+        return e
+
+    def test_sprite_beyond_max_render_distance_culled(self, render_world):
+        world, rs = render_world
+        self._make_camera(world, 100.0)
+        self._make_sprite(world, "Near", 50.0)
+        self._make_sprite(world, "Far", 300.0)
+        rs.surface.fill((0, 0, 0))
+        world.update(0.016)
+        # Near sprite at world x=50 -> screen x=450; far at x=300 -> screen x=700
+        # is inside the viewport but beyond max_render_distance=100.
+        assert rs.surface.get_at((450, 300))[:3] == (255, 0, 0)
+        assert rs.surface.get_at((700, 300))[:3] == (0, 0, 0)
+
+    def test_particle_emitter_beyond_max_render_distance_culled(self, render_world):
+        from core.systems.particle_system import ParticleSystem
+        world, rs = render_world
+        world.add_system(ParticleSystem())
+        self._make_camera(world, 100.0)
+        # Emitter at x=300 is inside the 800px viewport (screen x=700) but
+        # beyond the 100-unit render distance.
+        self._make_particle_emitter(world, 300.0)
+        world.update(0.016)
+        assert rs.overlay_dirty is False
+
+    def test_particle_emitter_within_max_render_distance_draws(self, render_world):
+        from core.systems.particle_system import ParticleSystem
+        world, rs = render_world
+        world.add_system(ParticleSystem())
+        self._make_camera(world, 100.0)
+        self._make_particle_emitter(world, 50.0)
+        world.update(0.016)
+        assert rs.overlay_dirty is True

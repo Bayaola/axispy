@@ -131,3 +131,90 @@ class GridBoxContainerComponent(UIComponent):
         self.spacing_y = spacing_y
         self.width = 0.0
         self.height = 0.0
+
+
+class UICanvasComponent(Component):
+    """Controls how a UI entity (and its descendants) is rendered and picked.
+
+    Put a single canvas at the root of a UI subtree — every descendant
+    inherits the mode automatically (``resolve_ui_mode`` walks ancestors).
+    Canvases must not be nested: an entity with a canvas cannot live under
+    another canvas (see ``canvas_would_conflict``).
+
+    ``mode``:
+      - ``"screen"``: screen-space overlay (HUD). Works with both the 2D
+        ``Transform`` and ``Transform3D`` (x/y are pixel coordinates).
+      - ``"world"``: rendered as an unlit textured quad in the 3D world at the
+        entity's ``Transform3D`` position/orientation (requires ``Transform3D``;
+        entities without one fall back to screen-space rendering so they never
+        silently disappear).
+
+    ``pixels_per_unit`` scales world-space UI: a 100px widget at the default
+    100 px/unit covers 1 world unit. ``sort_order`` is reserved for draw-order
+    sorting of world-space quads.
+    """
+
+    MODE_SCREEN = "screen"
+    MODE_WORLD = "world"
+
+    def __init__(self, mode: str = "screen", pixels_per_unit: float = 100.0,
+                 sort_order: int = 0):
+        self.entity = None
+        m = str(mode or "screen").lower()
+        self.mode = m if m in (self.MODE_SCREEN, self.MODE_WORLD) else self.MODE_SCREEN
+        self.pixels_per_unit = max(1.0, float(pixels_per_unit))
+        self.sort_order = int(sort_order)
+
+
+def find_ui_canvas(entity) -> "UICanvasComponent | None":
+    """Return the nearest UICanvasComponent on the entity or its ancestors."""
+    cur = entity
+    while cur is not None:
+        canvas = cur.components.get(UICanvasComponent) if hasattr(cur, "components") else None
+        if canvas is not None:
+            return canvas
+        cur = getattr(cur, "parent", None)
+    return None
+
+
+def has_canvas_ancestor(entity) -> bool:
+    """True if any strict ancestor of ``entity`` carries a UICanvasComponent."""
+    cur = getattr(entity, "parent", None)
+    while cur is not None:
+        if getattr(cur, "components", {}).get(UICanvasComponent) is not None:
+            return True
+        cur = getattr(cur, "parent", None)
+    return False
+
+
+def subtree_has_canvas(entity) -> bool:
+    """True if ``entity`` or any descendant carries a UICanvasComponent."""
+    if getattr(entity, "components", {}).get(UICanvasComponent) is not None:
+        return True
+    stack = list(getattr(entity, "children", ()))
+    while stack:
+        node = stack.pop()
+        if getattr(node, "components", {}).get(UICanvasComponent) is not None:
+            return True
+        stack.extend(getattr(node, "children", ()))
+    return False
+
+
+def canvas_would_conflict(entity) -> bool:
+    """True if adding a UICanvasComponent to ``entity`` would nest canvases.
+
+    Canvases must form a forest: no canvas entity may sit under another
+    canvas, and no entity above a canvas may itself become a canvas.
+    """
+    return has_canvas_ancestor(entity) or subtree_has_canvas(entity)
+
+
+def resolve_ui_mode(entity) -> str:
+    """Resolve the effective UI mode for an entity (default: screen)."""
+    canvas = find_ui_canvas(entity)
+    return canvas.mode if canvas is not None else UICanvasComponent.MODE_SCREEN
+
+
+def resolve_pixels_per_unit(entity, default: float = 100.0) -> float:
+    canvas = find_ui_canvas(entity)
+    return canvas.pixels_per_unit if canvas is not None else default

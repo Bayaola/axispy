@@ -1,7 +1,7 @@
 from PyQt6.QtWidgets import QDockWidget, QTreeWidget, QTreeWidgetItem, QMenu, QFileDialog, QMessageBox, QAbstractItemView
 from PyQt6.QtCore import Qt, QMimeData, QSize
 from PyQt6.QtGui import QDrag, QKeySequence, QShortcut, QIcon, QPixmap
-from core.components import CameraComponent
+from core.components import CameraComponent, Camera3D
 from core.serializer import SceneSerializer
 from editor.undo_manager import DeleteEntitiesCommand, DuplicateEntitiesCommand
 import qtawesome as qta
@@ -46,7 +46,31 @@ class HierarchyDock(QDockWidget):
         self.duplicate_shortcut = QShortcut(QKeySequence("Ctrl+D"), self.tree, context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.duplicate_shortcut.activated.connect(self.duplicate_selected_entities)
 
+        self._last_hierarchy_signature = None
         self.refresh()
+
+    def _hierarchy_signature(self):
+        """Structural fingerprint of the scene tree for refresh skipping."""
+        if not self.scene:
+            return None
+        entries = []
+
+        def walk(entity):
+            entries.append((
+                entity.id,
+                entity.name,
+                entity.parent.id if entity.parent is not None else None,
+                bool(entity.get_component(CameraComponent)
+                     or entity.get_component(Camera3D)),
+                len(entity.children),
+            ))
+            for child in entity.children:
+                walk(child)
+
+        for entity in self.scene.world.entities:
+            if entity.parent is None:
+                walk(entity)
+        return tuple(entries)
 
     def get_unique_name(self, name, parent_entity, exclude_entity=None):
         siblings = []
@@ -134,6 +158,15 @@ class HierarchyDock(QDockWidget):
             return False
 
     def refresh(self):
+        # Skip the full QTreeWidget teardown/rebuild when the scene structure
+        # (ids, names, parents, order, camera flags) hasn't changed.
+        signature = self._hierarchy_signature()
+        if (signature is not None
+                and signature == self._last_hierarchy_signature
+                and self.tree.topLevelItemCount() > 0):
+            return
+        self._last_hierarchy_signature = signature
+
         # Store current selection
         selected_items = self.tree.selectedItems()
         selected_entity_ids = [item.data(0, Qt.ItemDataRole.UserRole) for item in selected_items]
@@ -165,7 +198,7 @@ class HierarchyDock(QDockWidget):
             item = QTreeWidgetItem([entity.name])
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable | Qt.ItemFlag.ItemIsDragEnabled | Qt.ItemFlag.ItemIsDropEnabled)
             item.setData(0, Qt.ItemDataRole.UserRole, entity.id)
-            if entity.get_component(CameraComponent):
+            if entity.get_component(CameraComponent) or entity.get_component(Camera3D):
                 item.setIcon(0, self._camera_icon)
             else:
                 item.setIcon(0, self._entity_icon)
@@ -253,7 +286,20 @@ class HierarchyDock(QDockWidget):
         if target_entity == dragged_entity.parent:
             event.ignore()
             return
-        
+
+        # Prevent nesting UI canvases: a subtree containing a canvas cannot be
+        # dropped under another canvas (or under one of its descendants)
+        if target_entity is not None:
+            from core.components.ui import find_ui_canvas, subtree_has_canvas
+            if (subtree_has_canvas(dragged_entity)
+                    and find_ui_canvas(target_entity) is not None):
+                QMessageBox.warning(
+                    self, "UI Canvas",
+                    "A UI Canvas cannot be nested inside another UI Canvas.",
+                )
+                event.ignore()
+                return
+
         # --- Perform the reparenting on the ECS side ---
         
         # Detach from old parent
@@ -432,7 +478,10 @@ class HierarchyDock(QDockWidget):
                 return
             kwargs["mesh_path"] = path
         position = None
-        if kind == "ui" and dimension == "2d":
+        ui_screen_space = kind == "ui" and (
+            dimension == "2d" or (len(args) > 1 and args[1] == "screen")
+        )
+        if ui_screen_space:
             try:
                 gw, gh = self.main_window.viewport.game_resolution
                 position = (gw / 2.0, gh / 2.0)

@@ -19,6 +19,8 @@ class Particle3DSystem(System):
             except Exception:
                 pass
         for entity in targets:
+            if not entity.is_logic_processing():
+                continue
             emitter = entity.get_component(ParticleEmitter3D)
             tr = entity.get_component(Transform3D)
             if emitter is None or tr is None:

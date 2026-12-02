@@ -8,11 +8,13 @@ from core.components import (
     AnimatorComponent, ParticleEmitterComponent, TilemapComponent,
     DirectionalLight3D, PointLight3D, SpotLight3D,
     Animator3D, SkinnedMeshRenderer, ParticleEmitter3D,
+    LODGroupComponent,
 )
 from core.components.ui import (
     TextRenderer, ButtonComponent, TextInputComponent, SliderComponent,
     ProgressBarComponent, CheckBoxComponent, ImageRenderer,
-    HBoxContainerComponent, VBoxContainerComponent, GridBoxContainerComponent
+    HBoxContainerComponent, VBoxContainerComponent, GridBoxContainerComponent,
+    UICanvasComponent, canvas_would_conflict,
 )
 from core.components.script import ScriptComponent
 from core.components.sound import SoundComponent
@@ -418,6 +420,26 @@ class InspectorDock(QDockWidget):
         self._rename_sync_timer.setSingleShot(True)
         self._rename_sync_timer.setInterval(150)
         self._rename_sync_timer.timeout.connect(self._flush_hierarchy_rename)
+        # Signature of the last built selection; identical selections skip
+        # the full widget teardown/rebuild (value updates go through
+        # refresh_values -> update_callbacks instead).
+        self._last_selection_signature = None
+
+    @staticmethod
+    def _selection_signature(entities) -> tuple:
+        """Cheap structural fingerprint of the selection for rebuild skipping."""
+        entries = []
+        for e in entities:
+            comp_names = sorted(t.__name__ for t in e.components.keys())
+            extra_names = sorted(type(c).__name__ for c in getattr(e, "_extra_components", ()))
+            entries.append((
+                getattr(e, "id", id(e)),
+                e.name,
+                tuple(comp_names),
+                tuple(extra_names),
+            ))
+        entries.sort(key=lambda item: item[0])
+        return tuple(entries)
 
     def set_entities(self, entities):
         self._flush_hierarchy_rename()
@@ -426,8 +448,13 @@ class InspectorDock(QDockWidget):
             entities = [entities]
         
         self.current_entities = entities or []
+
+        signature = self._selection_signature(self.current_entities)
+        if signature == self._last_selection_signature and self.layout.count() > 0:
+            return
+        self._last_selection_signature = signature
         self.update_callbacks = []
-        
+
         # Clear previous widgets
         while self.layout.count():
             item = self.layout.takeAt(0)
@@ -539,6 +566,8 @@ class InspectorDock(QDockWidget):
                 self.add_vbox_ui(components)
             elif comp_type == GridBoxContainerComponent:
                 self.add_gridbox_ui(components)
+            elif comp_type == UICanvasComponent:
+                self.add_ui_canvas_ui(components)
             elif comp_type == TilemapComponent:
                 self.add_tilemap_ui(components)
             elif comp_type == TimerComponent:
@@ -587,6 +616,8 @@ class InspectorDock(QDockWidget):
                 self.add_skinned_mesh_ui(components)
             elif comp_type == ParticleEmitter3D:
                 self.add_particle_emitter3d_ui(components)
+            elif comp_type == LODGroupComponent:
+                self.add_lod_group_ui(components)
 
         # Add Component Button
         self.add_btn = QPushButton("Add Component")
@@ -703,15 +734,15 @@ class InspectorDock(QDockWidget):
         self._mark_viewport_dirty()
 
     def _remove_component_from_selection(self, component_type):
-        if component_type == Transform:
+        if component_type in (Transform, Transform3D):
             return
-        if component_type == CameraComponent:
+        if component_type in (CameraComponent, Camera3D):
             protected = [
                 entity for entity in self.current_entities
-                if self._is_protected_main_camera(entity) and CameraComponent in entity.components
+                if self._is_protected_main_camera(entity, component_type) and component_type in entity.components
             ]
             if protected:
-                QMessageBox.information(self, "Protected Component", "Main Camera CameraComponent cannot be removed. You can deactivate it or give more priority to your custom camera component")
+                QMessageBox.information(self, "Protected Component", f"Main Camera {component_type.__name__} cannot be removed. You can deactivate it or give more priority to your custom camera component")
         if component_type == SpriteRenderer:
             entities_with_collaborator = [
                 entity for entity in self.current_entities
@@ -740,7 +771,7 @@ class InspectorDock(QDockWidget):
             self._mark_viewport_dirty()
             return
         for entity in self.current_entities:
-            if component_type == CameraComponent and self._is_protected_main_camera(entity):
+            if component_type in (CameraComponent, Camera3D) and self._is_protected_main_camera(entity, component_type):
                 continue
             if component_type in entity.components:
                 entity.remove_component(component_type)
@@ -777,6 +808,7 @@ class InspectorDock(QDockWidget):
         "HBoxContainerComponent": ("fa5s.arrows-alt-h", "#c896ff"),
         "VBoxContainerComponent": ("fa5s.arrows-alt-v", "#c896ff"),
         "GridBoxContainerComponent": ("fa5s.border-all", "#c896ff"),
+        "UICanvasComponent": ("fa5s.window-maximize", "#c896ff"),
         "TimerComponent": ("fa5s.stopwatch", "#b4dc78"),
         "SteeringAgentComponent": ("fa5s.crosshairs", "#b4c864"),
         "SeekBehavior": ("fa5s.arrow-right", "#b4c864"),
@@ -850,13 +882,13 @@ class InspectorDock(QDockWidget):
         down_btn.clicked.connect(lambda _=False, ct=component_type: self._move_component_in_selection(ct, 1))
         remove_btn.clicked.connect(lambda _=False, ct=component_type: self._remove_component_from_selection(ct))
 
-        if component_type == Transform:
+        if component_type in (Transform, Transform3D):
             up_btn.setEnabled(False)
             down_btn.setEnabled(False)
             remove_btn.setEnabled(False)
-        elif component_type == CameraComponent:
+        elif component_type in (CameraComponent, Camera3D):
             removable_exists = any(
-                CameraComponent in entity.components and not self._is_protected_main_camera(entity)
+                component_type in entity.components and not self._is_protected_main_camera(entity, component_type)
                 for entity in self.current_entities
             )
             remove_btn.setEnabled(removable_exists)
@@ -875,12 +907,12 @@ class InspectorDock(QDockWidget):
 
         collapse_btn.toggled.connect(on_collapse_toggled)
 
-    def _is_protected_main_camera(self, entity):
+    def _is_protected_main_camera(self, entity, component_type=CameraComponent):
         if not entity:
             return False
         if entity.name != "Main Camera":
             return False
-        return entity.get_component(CameraComponent) is not None
+        return entity.get_component(component_type) is not None
 
     def update_theme_icons(self):
         """Refresh icons when the theme changes."""
@@ -898,282 +930,178 @@ class InspectorDock(QDockWidget):
     def show_add_component_menu(self):
         if not self.current_entities:
             return
-            
+
         menu = QMenu(self)
-        actions_added = False
-        
-        # Check if ALL entities lack the component to allow adding
-        # Or allow adding if ANY lacks it? 
-        # Strict approach: only allow if ALL lack it (to ensure commonality)
-        # Or check individually.
-        # For simplicity, let's say we can only add if NONE have it (common scenario)
-        # or if we are smart, we add to those who don't have it.
-        
-        # Let's check common components again to see what is missing
+        menu_added = False
 
-        # We can add SpriteRenderer if not present in common types?
-        # Or better: check if we can add to all.
-        
-        can_add_sprite = all(SpriteRenderer not in e.components for e in self.current_entities)
-        if can_add_sprite:
-            menu.addAction(self._component_icon("fa5s.image", "#64b4ff"), "Sprite Renderer", lambda: self.batch_add_component(SpriteRenderer))
-            actions_added = True
+        def can_add(component_type):
+            return all(component_type not in e.components for e in self.current_entities)
 
-        can_add_camera = all(CameraComponent not in e.components for e in self.current_entities)
-        if can_add_camera:
-            menu.addAction(self._component_icon("fa5s.camera", "#78c878"), "Camera Component", lambda: self.batch_add_component(CameraComponent))
-            actions_added = True
-            
-        can_add_script = True # Scripts can be multiple? No, ScriptComponent is unique per entity currently in this engine design?
-        # Looking at ECS, components are stored by type. So only one ScriptComponent per entity.
-        can_add_script = all(ScriptComponent not in e.components for e in self.current_entities)
-        
-        if can_add_script:
-            menu.addAction(self._component_icon("fa5s.scroll", "#dcb450"), "Script Component", self.add_new_script_component)
-            actions_added = True
+        def add_entry(parent_menu, icon, color, label, component_type=None, callback=None):
+            nonlocal menu_added
+            if component_type is not None and not can_add(component_type):
+                return False
+            if callback is None:
+                callback = lambda c=component_type: self.batch_add_component(c)
+            parent_menu.addAction(self._component_icon(icon, color), label, callback)
+            menu_added = True
+            return True
 
-        can_add_sound = all(SoundComponent not in e.components for e in self.current_entities)
-        if can_add_sound:
-            menu.addAction(self._component_icon("fa5s.volume-up", "#b482dc"), "Sound Component", lambda: self.batch_add_component(SoundComponent))
-            actions_added = True
+        # --- General-purpose components (work in both 2D and 3D) ---
+        add_entry(menu, "fa5s.scroll", "#dcb450", "Script Component",
+                  callback=self.add_new_script_component)
+        add_entry(menu, "fa5s.volume-up", "#b482dc", "Sound Component", SoundComponent)
+        add_entry(menu, "fa5s.stopwatch", "#b4dc78", "Timer", TimerComponent)
+        add_entry(menu, "fa5s.layer-group", "#dcb450", "LOD Group", LODGroupComponent)
 
-        # Network submenu
-        network_menu = menu.addMenu(self._component_icon("fa5s.network-wired", "#50b4dc"), "Network")
-        network_actions_added = False
+        # --- 2D components ---
+        menu_2d = menu.addMenu(self._component_icon("fa5s.square", "#58c98f"), "2D")
+        added_2d = False
+        for icon, color, label, comp in (
+            ("fa5s.image", "#64b4ff", "Sprite Renderer", SpriteRenderer),
+            ("fa5s.camera", "#78c878", "Camera", CameraComponent),
+            ("fa5s.film", "#ff8c64", "Animator", AnimatorComponent),
+            ("fa5s.magic", "#ffdc50", "Particle Emitter", ParticleEmitterComponent),
+            ("fa5s.th", "#78c8a0", "Tilemap", TilemapComponent),
+        ):
+            if add_entry(menu_2d, icon, color, label, comp):
+                added_2d = True
 
-        if all(WebSocketComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.plug", "#50b4dc"), "WebSocket", lambda: self.batch_add_component(WebSocketComponent))
-            network_actions_added = True
-        if all(HTTPClientComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.satellite-dish", "#50b4dc"), "HTTP Client", lambda: self.batch_add_component(HTTPClientComponent))
-            network_actions_added = True
-        if all(HTTPRequestComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.envelope", "#50b4dc"), "HTTP Request", lambda: self.batch_add_component(HTTPRequestComponent))
-            network_actions_added = True
-        if all(WebviewComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.globe", "#50b4dc"), "Webview", lambda: self.batch_add_component(WebviewComponent))
-            network_actions_added = True
-        if all(WebRTCComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.video", "#50b4dc"), "WebRTC", lambda: self.batch_add_component(WebRTCComponent))
-            network_actions_added = True
-        if all(MultiplayerComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.users", "#50b4dc"), "Multiplayer", lambda: self.batch_add_component(MultiplayerComponent))
-            network_actions_added = True
-        if all(NetworkIdentityComponent not in e.components for e in self.current_entities):
-            network_menu.addAction(self._component_icon("fa5s.id-badge", "#50b4dc"), "Network Identity", lambda: self.batch_add_component(NetworkIdentityComponent))
-            network_actions_added = True
+        phys_2d = menu_2d.addMenu(self._component_icon("fa5s.bolt", "#ffb43c"), "Physics")
+        added_phys_2d = False
+        if add_entry(phys_2d, "fa5s.magnet", "#ffb43c", "Rigidbody 2D",
+                     Rigidbody2D, self.batch_add_rigidbody):
+            added_phys_2d = True
+        if add_entry(phys_2d, "fa5s.vector-square", "#64dc64", "Box Collider 2D",
+                     BoxCollider2D, self.batch_add_box_collider):
+            added_phys_2d = True
+        if add_entry(phys_2d, "fa5s.circle", "#64dc64", "Circle Collider 2D",
+                     CircleCollider2D, self.batch_add_circle_collider):
+            added_phys_2d = True
+        if add_entry(phys_2d, "fa5s.draw-polygon", "#64dc64", "Polygon Collider 2D",
+                     PolygonCollider2D, self.batch_add_polygon_collider):
+            added_phys_2d = True
+        if not added_phys_2d:
+            phys_2d.deleteLater()
 
-        if network_actions_added:
-            actions_added = True
-        else:
-            network_menu.deleteLater()
+        light_2d = menu_2d.addMenu(self._component_icon("fa5s.lightbulb", "#ffd700"), "Lighting")
+        added_light_2d = False
+        if add_entry(light_2d, "fa5s.lightbulb", "#ffd700", "Point Light 2D", PointLight2D):
+            added_light_2d = True
+        if add_entry(light_2d, "fa5s.caret-down", "#ffd700", "Spot Light 2D", SpotLight2D):
+            added_light_2d = True
+        if add_entry(light_2d, "fa5s.square", "#8b8b8b", "Light Occluder 2D",
+                     LightOccluder2D, self.batch_add_light_occluder):
+            added_light_2d = True
+        if not added_light_2d:
+            light_2d.deleteLater()
 
-        physics_menu = menu.addMenu(self._component_icon("fa5s.bolt", "#ffb43c"), "Physics")
-        physics_actions_added = False
+        if not (added_2d or added_phys_2d or added_light_2d):
+            menu_2d.deleteLater()
 
-        can_add_rigidbody = all(Rigidbody2D not in e.components for e in self.current_entities)
-        if can_add_rigidbody:
-            physics_menu.addAction(self._component_icon("fa5s.magnet", "#ffb43c"), "Rigidbody 2D", self.batch_add_rigidbody)
-            physics_actions_added = True
+        # --- 3D components ---
+        menu_3d = menu.addMenu(self._component_icon("fa5s.cube", "#c678dd"), "3D")
+        added_3d = False
+        for icon, color, label, comp in (
+            ("fa5s.cube", "#64b4ff", "Transform 3D", Transform3D),
+            ("fa5s.cubes", "#64b4ff", "Mesh Renderer", MeshRenderer),
+            ("fa5s.project-diagram", "#56b6c2", "Skinned Mesh 3D", SkinnedMeshRenderer),
+            ("fa5s.video", "#78c878", "Camera 3D", Camera3D),
+            ("fa5s.running", "#c678dd", "Animator 3D", Animator3D),
+            ("fa5s.magic", "#e5c07b", "Particle Emitter 3D", ParticleEmitter3D),
+        ):
+            if add_entry(menu_3d, icon, color, label, comp):
+                added_3d = True
 
-        can_add_box_collider = all(BoxCollider2D not in e.components for e in self.current_entities)
-        if can_add_box_collider:
-            physics_menu.addAction(self._component_icon("fa5s.vector-square", "#64dc64"), "Box Collider 2D", self.batch_add_box_collider)
-            physics_actions_added = True
+        light_3d = menu_3d.addMenu(self._component_icon("fa5s.lightbulb", "#ffd700"), "Lighting")
+        added_light_3d = False
+        if add_entry(light_3d, "fa5s.sun", "#ffd700", "Directional Light 3D", DirectionalLight3D):
+            added_light_3d = True
+        if add_entry(light_3d, "fa5s.lightbulb", "#ffd700", "Point Light 3D", PointLight3D):
+            added_light_3d = True
+        if add_entry(light_3d, "fa5s.bullseye", "#ffd700", "Spot Light 3D", SpotLight3D):
+            added_light_3d = True
+        if not added_light_3d:
+            light_3d.deleteLater()
 
-        can_add_circle_collider = all(CircleCollider2D not in e.components for e in self.current_entities)
-        if can_add_circle_collider:
-            physics_menu.addAction(self._component_icon("fa5s.circle", "#64dc64"), "Circle Collider 2D", self.batch_add_circle_collider)
-            physics_actions_added = True
+        phys_3d = menu_3d.addMenu(self._component_icon("fa5s.bolt", "#ffb43c"), "Physics")
+        added_phys_3d = False
+        if add_entry(phys_3d, "fa5s.magnet", "#ffb43c", "Rigidbody 3D", Rigidbody3D):
+            added_phys_3d = True
+        if add_entry(phys_3d, "fa5s.vector-square", "#64dc64", "Box Collider 3D", BoxCollider3D):
+            added_phys_3d = True
+        if add_entry(phys_3d, "fa5s.circle", "#64dc64", "Sphere Collider 3D", SphereCollider3D):
+            added_phys_3d = True
+        if add_entry(phys_3d, "fa5s.ring", "#64dc64", "Capsule Collider 3D", CapsuleCollider3D):
+            added_phys_3d = True
+        if add_entry(phys_3d, "fa5s.draw-polygon", "#64dc64", "Mesh Collider 3D", MeshCollider3D):
+            added_phys_3d = True
+        if not added_phys_3d:
+            phys_3d.deleteLater()
 
-        can_add_polygon_collider = all(PolygonCollider2D not in e.components for e in self.current_entities)
-        if can_add_polygon_collider:
-            physics_menu.addAction(self._component_icon("fa5s.draw-polygon", "#64dc64"), "Polygon Collider 2D", self.batch_add_polygon_collider)
-            physics_actions_added = True
-
-        if physics_actions_added:
-            actions_added = True
-        else:
-            physics_menu.deleteLater()
-
-        can_add_animator = all(AnimatorComponent not in e.components for e in self.current_entities)
-        if can_add_animator:
-            menu.addAction(self._component_icon("fa5s.film", "#ff8c64"), "Animator Component", lambda: self.batch_add_component(AnimatorComponent))
-            actions_added = True
-
-        can_add_particle_emitter = all(ParticleEmitterComponent not in e.components for e in self.current_entities)
-        if can_add_particle_emitter:
-            menu.addAction(self._component_icon("fa5s.magic", "#ffdc50"), "Particle Emitter", lambda: self.batch_add_component(ParticleEmitterComponent))
-            actions_added = True
-
-        can_add_tilemap = all(TilemapComponent not in e.components for e in self.current_entities)
-        if can_add_tilemap:
-            menu.addAction(self._component_icon("fa5s.th", "#78c8a0"), "Tilemap", lambda: self.batch_add_component(TilemapComponent))
-            actions_added = True
-
-        can_add_timer = all(TimerComponent not in e.components for e in self.current_entities)
-        if can_add_timer:
-            menu.addAction(self._component_icon("fa5s.stopwatch", "#b4dc78"), "Timer", lambda: self.batch_add_component(TimerComponent))
-            actions_added = True
-
-        # UI Components Submenu
-        ui_menu = menu.addMenu(self._component_icon("fa5s.palette", "#c896ff"), "UI")
-        ui_actions_added = False
-        
-        if all(TextRenderer not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.font", "#c896ff"), "Text Renderer", lambda: self.batch_add_component(TextRenderer))
-            ui_actions_added = True
-            
-        if all(ButtonComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.hand-pointer", "#c896ff"), "Button", lambda: self.batch_add_component(ButtonComponent))
-            ui_actions_added = True
-            
-        if all(TextInputComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.keyboard", "#c896ff"), "Text Input", lambda: self.batch_add_component(TextInputComponent))
-            ui_actions_added = True
-            
-        if all(SliderComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.sliders-h", "#c896ff"), "Slider", lambda: self.batch_add_component(SliderComponent))
-            ui_actions_added = True
-            
-        if all(ProgressBarComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.tasks", "#c896ff"), "Progress Bar", lambda: self.batch_add_component(ProgressBarComponent))
-            ui_actions_added = True
-            
-        if all(CheckBoxComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.check-square", "#c896ff"), "Check Box", lambda: self.batch_add_component(CheckBoxComponent))
-            ui_actions_added = True
-            
-        if all(ImageRenderer not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.image", "#c896ff"), "Image (UI)", lambda: self.batch_add_component(ImageRenderer))
-            ui_actions_added = True
-            
-        if all(HBoxContainerComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.arrows-alt-h", "#c896ff"), "HBox Container", lambda: self.batch_add_component(HBoxContainerComponent))
-            ui_actions_added = True
-            
-        if all(VBoxContainerComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.arrows-alt-v", "#c896ff"), "VBox Container", lambda: self.batch_add_component(VBoxContainerComponent))
-            ui_actions_added = True
-            
-        if all(GridBoxContainerComponent not in e.components for e in self.current_entities):
-            ui_menu.addAction(self._component_icon("fa5s.border-all", "#c896ff"), "GridBox Container", lambda: self.batch_add_component(GridBoxContainerComponent))
-            ui_actions_added = True
-
-        if ui_actions_added:
-            actions_added = True
-        else:
-            ui_menu.deleteLater()
-
-        # Steering AI Submenu
-        nav_menu = menu.addMenu(self._component_icon("fa5s.compass", "#b4c864"), "Steering AI")
-        nav_actions_added = False
-
-        if all(SteeringAgentComponent not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.crosshairs", "#b4c864"), "Steering Agent", lambda: self.batch_add_component(SteeringAgentComponent))
-            nav_actions_added = True
-        if all(SeekBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.arrow-right", "#b4c864"), "Seek Behavior", lambda: self.batch_add_component(SeekBehavior))
-            nav_actions_added = True
-        if all(FleeBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.arrow-left", "#b4c864"), "Flee Behavior", lambda: self.batch_add_component(FleeBehavior))
-            nav_actions_added = True
-        if all(ArriveBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.bullseye", "#b4c864"), "Arrive Behavior", lambda: self.batch_add_component(ArriveBehavior))
-            nav_actions_added = True
-        if all(WanderBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.random", "#b4c864"), "Wander Behavior", lambda: self.batch_add_component(WanderBehavior))
-            nav_actions_added = True
-        if all(SeparationBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.expand-arrows-alt", "#b4c864"), "Separation Behavior", lambda: self.batch_add_component(SeparationBehavior))
-            nav_actions_added = True
-        if all(CohesionBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.link", "#b4c864"), "Cohesion Behavior", lambda: self.batch_add_component(CohesionBehavior))
-            nav_actions_added = True
-        if all(AlignmentBehavior not in e.components for e in self.current_entities):
-            nav_menu.addAction(self._component_icon("fa5s.arrow-up", "#b4c864"), "Alignment Behavior", lambda: self.batch_add_component(AlignmentBehavior))
-            nav_actions_added = True
-
-        if nav_actions_added:
-            actions_added = True
-        else:
-            nav_menu.deleteLater()
-
-        # 3D Submenu
-        menu_3d = menu.addMenu(self._component_icon("fa5s.cube", "#64b4ff"), "3D")
-        actions_3d_added = False
-
-        if all(Transform3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.cube", "#64b4ff"), "Transform 3D", lambda: self.batch_add_component(Transform3D))
-            actions_3d_added = True
-        if all(MeshRenderer not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.cubes", "#64b4ff"), "Mesh Renderer", lambda: self.batch_add_component(MeshRenderer))
-            actions_3d_added = True
-        if all(Camera3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.video", "#78c878"), "Camera 3D", lambda: self.batch_add_component(Camera3D))
-            actions_3d_added = True
-        if all(DirectionalLight3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.sun", "#ffd700"), "Directional Light 3D", lambda: self.batch_add_component(DirectionalLight3D))
-            actions_3d_added = True
-        if all(PointLight3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.lightbulb", "#ffd700"), "Point Light 3D", lambda: self.batch_add_component(PointLight3D))
-            actions_3d_added = True
-        if all(SpotLight3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.bullseye", "#ffd700"), "Spot Light 3D", lambda: self.batch_add_component(SpotLight3D))
-            actions_3d_added = True
-        if all(Rigidbody3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.magnet", "#ffb43c"), "Rigidbody 3D", lambda: self.batch_add_component(Rigidbody3D))
-            actions_3d_added = True
-        if all(BoxCollider3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.vector-square", "#64dc64"), "Box Collider 3D", lambda: self.batch_add_component(BoxCollider3D))
-            actions_3d_added = True
-        if all(SphereCollider3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.circle", "#64dc64"), "Sphere Collider 3D", lambda: self.batch_add_component(SphereCollider3D))
-            actions_3d_added = True
-        if all(CapsuleCollider3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.ring", "#64dc64"), "Capsule Collider 3D", lambda: self.batch_add_component(CapsuleCollider3D))
-            actions_3d_added = True
-        if all(MeshCollider3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.draw-polygon", "#64dc64"), "Mesh Collider 3D", lambda: self.batch_add_component(MeshCollider3D))
-            actions_3d_added = True
-        if all(SkinnedMeshRenderer not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.project-diagram", "#56b6c2"), "Skinned Mesh 3D", lambda: self.batch_add_component(SkinnedMeshRenderer))
-            actions_3d_added = True
-        if all(Animator3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.running", "#c678dd"), "Animator 3D", lambda: self.batch_add_component(Animator3D))
-            actions_3d_added = True
-        if all(ParticleEmitter3D not in e.components for e in self.current_entities):
-            menu_3d.addAction(self._component_icon("fa5s.magic", "#e5c07b"), "Particle Emitter 3D", lambda: self.batch_add_component(ParticleEmitter3D))
-            actions_3d_added = True
-
-        if actions_3d_added:
-            actions_added = True
-        else:
+        if not added_3d and not added_light_3d and not added_phys_3d:
             menu_3d.deleteLater()
 
-        # Lighting Submenu
-        light_menu = menu.addMenu(self._component_icon("fa5s.lightbulb", "#ffd700"), "Lighting")
-        light_actions_added = False
+        # --- Network ---
+        network_menu = menu.addMenu(self._component_icon("fa5s.network-wired", "#50b4dc"), "Network")
+        added_network = False
+        for icon, label, comp in (
+            ("fa5s.plug", "WebSocket", WebSocketComponent),
+            ("fa5s.satellite-dish", "HTTP Client", HTTPClientComponent),
+            ("fa5s.envelope", "HTTP Request", HTTPRequestComponent),
+            ("fa5s.globe", "Webview", WebviewComponent),
+            ("fa5s.video", "WebRTC", WebRTCComponent),
+            ("fa5s.users", "Multiplayer", MultiplayerComponent),
+            ("fa5s.id-badge", "Network Identity", NetworkIdentityComponent),
+        ):
+            if add_entry(network_menu, icon, "#50b4dc", label, comp):
+                added_network = True
+        if not added_network:
+            network_menu.deleteLater()
 
-        if all(PointLight2D not in e.components for e in self.current_entities):
-            light_menu.addAction(self._component_icon("fa5s.lightbulb", "#ffd700"), "Point Light 2D", lambda: self.batch_add_component(PointLight2D))
-            light_actions_added = True
-        if all(SpotLight2D not in e.components for e in self.current_entities):
-            light_menu.addAction(self._component_icon("fa5s.caret-down", "#ffd700"), "Spot Light 2D", lambda: self.batch_add_component(SpotLight2D))
-            light_actions_added = True
-        if all(LightOccluder2D not in e.components for e in self.current_entities):
-            light_menu.addAction(self._component_icon("fa5s.square", "#8b8b8b"), "Light Occluder 2D", self.batch_add_light_occluder)
-            light_actions_added = True
+        # --- UI ---
+        ui_menu = menu.addMenu(self._component_icon("fa5s.palette", "#c896ff"), "UI")
+        added_ui = False
+        for icon, label, comp in (
+            ("fa5s.font", "Text Renderer", TextRenderer),
+            ("fa5s.hand-pointer", "Button", ButtonComponent),
+            ("fa5s.keyboard", "Text Input", TextInputComponent),
+            ("fa5s.sliders-h", "Slider", SliderComponent),
+            ("fa5s.tasks", "Progress Bar", ProgressBarComponent),
+            ("fa5s.check-square", "Check Box", CheckBoxComponent),
+            ("fa5s.image", "Image (UI)", ImageRenderer),
+            ("fa5s.arrows-alt-h", "HBox Container", HBoxContainerComponent),
+            ("fa5s.arrows-alt-v", "VBox Container", VBoxContainerComponent),
+            ("fa5s.border-all", "GridBox Container", GridBoxContainerComponent),
+            ("fa5s.window-maximize", "UI Canvas", UICanvasComponent),
+        ):
+            if add_entry(ui_menu, icon, "#c896ff", label, comp):
+                added_ui = True
+        if not added_ui:
+            ui_menu.deleteLater()
 
-        if light_actions_added:
-            actions_added = True
-        else:
-            light_menu.deleteLater()
+        # --- Steering AI ---
+        nav_menu = menu.addMenu(self._component_icon("fa5s.compass", "#b4c864"), "Steering AI")
+        added_nav = False
+        for icon, label, comp in (
+            ("fa5s.crosshairs", "Steering Agent", SteeringAgentComponent),
+            ("fa5s.arrow-right", "Seek Behavior", SeekBehavior),
+            ("fa5s.arrow-left", "Flee Behavior", FleeBehavior),
+            ("fa5s.bullseye", "Arrive Behavior", ArriveBehavior),
+            ("fa5s.random", "Wander Behavior", WanderBehavior),
+            ("fa5s.expand-arrows-alt", "Separation Behavior", SeparationBehavior),
+            ("fa5s.link", "Cohesion Behavior", CohesionBehavior),
+            ("fa5s.arrow-up", "Alignment Behavior", AlignmentBehavior),
+        ):
+            if add_entry(nav_menu, icon, "#b4c864", label, comp):
+                added_nav = True
+        if not added_nav:
+            nav_menu.deleteLater()
 
-        if not actions_added:
+        if not menu_added:
             action = menu.addAction("No more components available")
             action.setEnabled(False)
-            
+
         # Use cursor position to ensure menu is visible
         menu.exec(QCursor.pos())
 
@@ -1189,13 +1117,23 @@ class InspectorDock(QDockWidget):
             self._mark_viewport_dirty()
             return
         
+        skipped_canvas = False
         for entity in self.current_entities:
             if component_class not in entity.components:
+                if component_class is UICanvasComponent and canvas_would_conflict(entity):
+                    skipped_canvas = True
+                    continue
                 component = component_class(**kwargs)
                 # Set entity reference for components that need it
                 if hasattr(component, 'entity'):
                     component.entity = entity
                 entity.add_component(component)
+        if skipped_canvas:
+            QMessageBox.warning(
+                self, "UI Canvas",
+                "UICanvasComponent cannot be added here: a canvas cannot be "
+                "nested inside another canvas (or above one).",
+            )
         self.set_entities(self.current_entities)
         self._mark_viewport_dirty()
 
@@ -1405,6 +1343,340 @@ class {class_name}(ScriptComponent):
         # Backward compatibility, unused mostly now
         pass
 
+    def _create_entity_check(self, entities, getter, setter):
+        values = [bool(getter(entity)) for entity in entities]
+        check = QCheckBox()
+        first = values[0]
+        is_mixed = any(v != first for v in values)
+        if is_mixed:
+            check.setTristate(True)
+            check.setCheckState(Qt.CheckState.PartiallyChecked)
+            check.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
+        else:
+            check.setChecked(first)
+
+        def on_changed(state):
+            checked = state == Qt.CheckState.Checked.value
+            old_values = [bool(getter(entity)) for entity in entities]
+            for entity in entities:
+                setter(entity, checked)
+            check.setTristate(False)
+            check.setStyleSheet("")
+            mw = check.window()
+            if hasattr(mw, "undo_manager"):
+                cmd = EntityPropertyChangeCommand(entities, getter, setter, old_values, checked)
+                mw.undo_manager.push(cmd)
+
+        check.stateChanged.connect(on_changed)
+        return check
+
+    def _create_layer_widget(self, parent, entities):
+        world = entities[0].world if entities else None
+        layers = world.layers if world else ["Default"]
+
+        combo = NoScrollComboBox()
+        combo.addItems(layers)
+
+        current_layers = [e.layer for e in entities]
+        if not current_layers:
+            combo.setCurrentIndex(0)
+        else:
+            first_layer = current_layers[0]
+            is_mixed = any(l != first_layer for l in current_layers)
+            if is_mixed:
+                combo.addItem("Mixed...", "mixed")
+                combo.setCurrentText("Mixed...")
+            else:
+                if first_layer in layers:
+                    combo.setCurrentText(first_layer)
+                else:
+                    combo.setCurrentIndex(0)
+
+        def on_layer_changed(index):
+            new_layer = combo.currentText()
+            if new_layer == "Mixed...":
+                return
+            old_values = [e.layer for e in entities]
+            for entity in entities:
+                entity.set_layer(new_layer)
+            mw = combo.window()
+            if hasattr(mw, "undo_manager"):
+                cmd = EntityPropertyChangeCommand(
+                    entities,
+                    lambda e: e.layer,
+                    lambda e, v: e.set_layer(v),
+                    old_values,
+                    new_layer
+                )
+                mw.undo_manager.push(cmd)
+
+        combo.currentIndexChanged.connect(on_layer_changed)
+
+        layer_edit_btn = QPushButton("Edit Layers")
+
+        def open_layer_editor():
+            if not world:
+                return
+            dialog = QDialog(parent)
+            dialog.setWindowTitle("Edit Layers")
+            dialog.resize(300, 400)
+            layout = QVBoxLayout(dialog)
+
+            list_widget = QListWidget()
+            list_widget.addItems(world.layers)
+            layout.addWidget(list_widget)
+
+            def refresh_layer_combo():
+                current = entities[0].layer if entities else "Default"
+                combo.clear()
+                combo.addItems(world.layers)
+                if current in world.layers:
+                    combo.setCurrentText(current)
+                elif "Default" in world.layers:
+                    combo.setCurrentText("Default")
+
+            def sync_world_layers_from_list():
+                world.layers = [list_widget.item(i).text() for i in range(list_widget.count())]
+                refresh_layer_combo()
+
+            btn_layout = QHBoxLayout()
+            add_btn = QPushButton("Add")
+            del_btn = QPushButton("Remove")
+            up_btn = QPushButton("Up")
+            down_btn = QPushButton("Down")
+            btn_layout.addWidget(add_btn)
+            btn_layout.addWidget(del_btn)
+            btn_layout.addWidget(up_btn)
+            btn_layout.addWidget(down_btn)
+            layout.addLayout(btn_layout)
+
+            def add_layer():
+                name, ok = QInputDialog.getText(dialog, "Add Layer", "Layer Name:")
+                if ok and name:
+                    if name in world.layers:
+                        QMessageBox.warning(dialog, "Error", "Layer already exists")
+                        return
+                    world.layers.append(name)
+                    list_widget.addItem(name)
+                    refresh_layer_combo()
+
+            def remove_layer():
+                items = list_widget.selectedItems()
+                if not items:
+                    return
+                name = items[0].text()
+                if name == "Default":
+                    QMessageBox.warning(dialog, "Error", "Cannot delete Default layer")
+                    return
+                if name in world.layers:
+                    world.layers.remove(name)
+                    list_widget.takeItem(list_widget.row(items[0]))
+                    for ent in world.entities:
+                        if ent.layer == name:
+                            ent.set_layer("Default")
+                    refresh_layer_combo()
+
+            def move_layer_up():
+                row = list_widget.currentRow()
+                if row <= 0:
+                    return
+                item = list_widget.item(row)
+                if item.text() == "Default":
+                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
+                    return
+                previous_item = list_widget.item(row - 1)
+                if previous_item and previous_item.text() == "Default":
+                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
+                    return
+                moving = list_widget.takeItem(row)
+                list_widget.insertItem(row - 1, moving)
+                list_widget.setCurrentRow(row - 1)
+                sync_world_layers_from_list()
+
+            def move_layer_down():
+                row = list_widget.currentRow()
+                if row < 0 or row >= list_widget.count() - 1:
+                    return
+                item = list_widget.item(row)
+                if item.text() == "Default":
+                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
+                    return
+                next_item = list_widget.item(row + 1)
+                if next_item and next_item.text() == "Default":
+                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
+                    return
+                moving = list_widget.takeItem(row)
+                list_widget.insertItem(row + 1, moving)
+                list_widget.setCurrentRow(row + 1)
+                sync_world_layers_from_list()
+
+            add_btn.clicked.connect(add_layer)
+            del_btn.clicked.connect(remove_layer)
+            up_btn.clicked.connect(move_layer_up)
+            down_btn.clicked.connect(move_layer_down)
+
+            dialog.exec()
+
+        layer_edit_btn.clicked.connect(open_layer_editor)
+
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(combo)
+        layout.addWidget(layer_edit_btn)
+        return container
+
+    def _create_groups_widget(self, parent, entities):
+        if not entities:
+            return None
+
+        groups_edit = QLineEdit()
+        groups_edit.setReadOnly(True)
+
+        common_groups = set(entities[0].groups)
+        for e in entities[1:]:
+            common_groups &= e.groups
+        groups_edit.setText(", ".join(sorted(list(common_groups))))
+
+        edit_btn = QPushButton("Edit Groups")
+
+        def open_group_editor():
+            world = entities[0].world
+            if not world:
+                return
+
+            dialog = QDialog(parent)
+            dialog.setWindowTitle("Edit Groups")
+            dialog.resize(360, 460)
+            layout = QVBoxLayout(dialog)
+
+            list_widget = QListWidget()
+            layout.addWidget(list_widget)
+
+            btn_layout = QHBoxLayout()
+            add_group_btn = QPushButton("Create Group")
+            delete_group_btn = QPushButton("Delete Group")
+            select_members_btn = QPushButton("Select Members")
+            btn_layout.addWidget(add_group_btn)
+            btn_layout.addWidget(delete_group_btn)
+            btn_layout.addWidget(select_members_btn)
+            layout.addLayout(btn_layout)
+
+            def refresh_group_items():
+                all_groups = sorted(list(world.groups.keys()), key=lambda value: value.lower())
+                list_widget.clear()
+                for grp in all_groups:
+                    item = QListWidgetItem(f"{grp} ({len(world.groups.get(grp, set()))})")
+                    item.setData(Qt.ItemDataRole.UserRole, grp)
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    has_all = all(e.has_group(grp) for e in entities)
+                    has_any = any(e.has_group(grp) for e in entities)
+                    if has_all:
+                        item.setCheckState(Qt.CheckState.Checked)
+                    elif has_any:
+                        item.setCheckState(Qt.CheckState.PartiallyChecked)
+                    else:
+                        item.setCheckState(Qt.CheckState.Unchecked)
+                    list_widget.addItem(item)
+
+            def create_group():
+                name, ok = QInputDialog.getText(dialog, "Create Group", "Group Name:")
+                if not ok:
+                    return
+                name = str(name).strip()
+                if not name:
+                    return
+                for existing_name in world.groups.keys():
+                    if existing_name.lower() == name.lower():
+                        QMessageBox.warning(dialog, "Error", "Group already exists")
+                        return
+                world.groups[name] = set()
+                refresh_group_items()
+
+            def delete_group():
+                item = list_widget.currentItem()
+                if not item:
+                    return
+                grp = item.data(Qt.ItemDataRole.UserRole)
+                if grp not in world.groups:
+                    return
+                members = list(world.groups.get(grp, set()))
+                for member in members:
+                    member.remove_group(grp)
+                if grp in world.groups:
+                    del world.groups[grp]
+                refresh_group_items()
+                new_common = set(entities[0].groups)
+                for e in entities[1:]:
+                    new_common &= e.groups
+                groups_edit.setText(", ".join(sorted(list(new_common))))
+
+            def select_members():
+                item = list_widget.currentItem()
+                if not item:
+                    return
+                grp = item.data(Qt.ItemDataRole.UserRole)
+                members = sorted(list(world.groups.get(grp, set())), key=lambda e: e.name.lower())
+                mw = groups_edit.window()
+                if hasattr(mw, "on_viewport_entity_selected"):
+                    mw.on_viewport_entity_selected(members)
+
+            add_group_btn.clicked.connect(create_group)
+            delete_group_btn.clicked.connect(delete_group)
+            select_members_btn.clicked.connect(select_members)
+            refresh_group_items()
+
+            btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+            layout.addWidget(btn_box)
+
+            btn_box.accepted.connect(dialog.accept)
+            btn_box.rejected.connect(dialog.reject)
+
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                for i in range(list_widget.count()):
+                    item = list_widget.item(i)
+                    grp = item.data(Qt.ItemDataRole.UserRole)
+                    state = item.checkState()
+
+                    if state == Qt.CheckState.Checked:
+                        for e in entities:
+                            if not e.has_group(grp):
+                                e.add_group(grp)
+                    elif state == Qt.CheckState.Unchecked:
+                        for e in entities:
+                            if e.has_group(grp):
+                                e.remove_group(grp)
+
+                new_common = set(entities[0].groups)
+                for e in entities[1:]:
+                    new_common &= e.groups
+                groups_edit.setText(", ".join(sorted(list(new_common))))
+
+        edit_btn.clicked.connect(open_group_editor)
+
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(groups_edit)
+        layout.addWidget(edit_btn)
+        return container
+
+    def _add_entity_transform_rows(self, form, parent, entities):
+        if not entities:
+            return
+        form.addRow("Visible", self._create_entity_check(
+            entities,
+            lambda e: e.is_visible(),
+            lambda e, v: e.show() if v else e.hide()))
+        form.addRow("Process Physics", self._create_entity_check(
+            entities,
+            lambda e: e.is_physics_processing(),
+            lambda e, v: e.process_physics(v)))
+        form.addRow("Layer", self._create_layer_widget(parent, entities))
+        groups_widget = self._create_groups_widget(parent, entities)
+        if groups_widget is not None:
+            form.addRow("Groups", groups_widget)
+
     def add_transform_ui(self, transforms):
         if not isinstance(transforms, list):
             transforms = [transforms]
@@ -1470,34 +1742,6 @@ class {class_name}(ScriptComponent):
                 
             return spin
 
-        def create_entity_check(getter, setter):
-            entities = [t.entity for t in transforms if t.entity is not None]
-            values = [bool(getter(entity)) for entity in entities]
-            check = QCheckBox()
-            first = values[0]
-            is_mixed = any(v != first for v in values)
-            if is_mixed:
-                check.setTristate(True)
-                check.setCheckState(Qt.CheckState.PartiallyChecked)
-                check.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
-            else:
-                check.setChecked(first)
-
-            def on_changed(state):
-                checked = state == Qt.CheckState.Checked.value
-                old_values = [bool(getter(entity)) for entity in entities]
-                for entity in entities:
-                    setter(entity, checked)
-                check.setTristate(False)
-                check.setStyleSheet("")
-                mw = check.window()
-                if hasattr(mw, "undo_manager"):
-                    cmd = EntityPropertyChangeCommand(entities, getter, setter, old_values, checked)
-                    mw.undo_manager.push(cmd)
-
-            check.stateChanged.connect(on_changed)
-            return check
-
         x_spin = create_spin('x', -10000, 10000)
         y_spin = create_spin('y', -10000, 10000)
         rot_spin = create_spin('rotation', -360, 360)
@@ -1537,332 +1781,8 @@ class {class_name}(ScriptComponent):
         form.addRow("Rotation", rot_spin)
         form.addRow("Scale X", scale_x_spin)
         form.addRow("Scale Y", scale_y_spin)
-        form.addRow("Visible", create_entity_check(lambda e: e.is_visible(), lambda e, v: e.show() if v else e.hide()))
-        form.addRow("Process Physics", create_entity_check(lambda e: e.is_physics_processing(), lambda e, v: e.process_physics(v)))
-        
-        # Layer Management
-        def create_layer_combo():
-            combo = NoScrollComboBox()
-            
-            # Get layers from world
-            world = transforms[0].entity.world if transforms and transforms[0].entity else None
-            layers = world.layers if world else ["Default"]
-            combo.addItems(layers)
-            
-            # Set initial value
-            current_layers = [t.entity.layer for t in transforms if t.entity]
-            if not current_layers:
-                combo.setCurrentIndex(0)
-            else:
-                first_layer = current_layers[0]
-                is_mixed = any(l != first_layer for l in current_layers)
-                
-                if is_mixed:
-                    combo.addItem("Mixed...", "mixed")
-                    combo.setCurrentText("Mixed...")
-                else:
-                    if first_layer in layers:
-                        combo.setCurrentText(first_layer)
-                    else:
-                        combo.setCurrentIndex(0)
-            
-            def on_layer_changed(index):
-                new_layer = combo.currentText()
-                if new_layer == "Mixed...":
-                    return
-                    
-                old_values = [t.entity.layer for t in transforms if t.entity]
-                entities = [t.entity for t in transforms if t.entity]
-                
-                for entity in entities:
-                    entity.set_layer(new_layer)
-                    
-                mw = combo.window()
-                if hasattr(mw, "undo_manager"):
-                    # Use a lambda for getter/setter to adapt to EntityPropertyChangeCommand interface
-                    # Or simpler: custom command for layer change?
-                    # Let's reuse EntityPropertyChangeCommand but we need to pass methods
-                    cmd = EntityPropertyChangeCommand(
-                        entities, 
-                        lambda e: e.layer, 
-                        lambda e, v: e.set_layer(v), 
-                        old_values, 
-                        new_layer
-                    )
-                    mw.undo_manager.push(cmd)
-
-            combo.currentIndexChanged.connect(on_layer_changed)
-            return combo
-
-        layer_combo = create_layer_combo()
-        
-        # Layer Edit Button
-        layer_edit_btn = QPushButton("Edit Layers")
-        def open_layer_editor():
-            # Basic dialog to edit layers
-            # Ideally this should be a full dialog class, but inline for now
-            world = transforms[0].entity.world if transforms and transforms[0].entity else None
-            if not world:
-                return
-                
-            dialog = QDialog(group)
-            dialog.setWindowTitle("Edit Layers")
-            dialog.resize(300, 400)
-            layout = QVBoxLayout(dialog)
-            
-            list_widget = QListWidget()
-            list_widget.addItems(world.layers)
-            layout.addWidget(list_widget)
-
-            def refresh_layer_combo():
-                current = transforms[0].entity.layer
-                layer_combo.clear()
-                layer_combo.addItems(world.layers)
-                if current in world.layers:
-                    layer_combo.setCurrentText(current)
-                elif "Default" in world.layers:
-                    layer_combo.setCurrentText("Default")
-
-            def sync_world_layers_from_list():
-                world.layers = [list_widget.item(i).text() for i in range(list_widget.count())]
-                refresh_layer_combo()
-            
-            btn_layout = QHBoxLayout()
-            add_btn = QPushButton("Add")
-            del_btn = QPushButton("Remove")
-            up_btn = QPushButton("Up")
-            down_btn = QPushButton("Down")
-            btn_layout.addWidget(add_btn)
-            btn_layout.addWidget(del_btn)
-            btn_layout.addWidget(up_btn)
-            btn_layout.addWidget(down_btn)
-            layout.addLayout(btn_layout)
-            
-            def add_layer():
-                name, ok = QInputDialog.getText(dialog, "Add Layer", "Layer Name:")
-                if ok and name:
-                    if name in world.layers:
-                        QMessageBox.warning(dialog, "Error", "Layer already exists")
-                        return
-                    world.layers.append(name)
-                    list_widget.addItem(name)
-                    refresh_layer_combo()
-            
-            def remove_layer():
-                items = list_widget.selectedItems()
-                if not items:
-                    return
-                name = items[0].text()
-                if name == "Default":
-                    QMessageBox.warning(dialog, "Error", "Cannot delete Default layer")
-                    return
-                
-                # Check if used? Maybe just fallback to Default
-                if name in world.layers:
-                    world.layers.remove(name)
-                    list_widget.takeItem(list_widget.row(items[0]))
-                    
-                    # Move entities on this layer to Default
-                    for ent in world.entities:
-                        if ent.layer == name:
-                            ent.set_layer("Default")
-                            
-                    refresh_layer_combo()
-
-            def move_layer_up():
-                row = list_widget.currentRow()
-                if row <= 0:
-                    return
-                item = list_widget.item(row)
-                if item.text() == "Default":
-                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
-                    return
-                previous_item = list_widget.item(row - 1)
-                if previous_item and previous_item.text() == "Default":
-                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
-                    return
-                moving = list_widget.takeItem(row)
-                list_widget.insertItem(row - 1, moving)
-                list_widget.setCurrentRow(row - 1)
-                sync_world_layers_from_list()
-
-            def move_layer_down():
-                row = list_widget.currentRow()
-                if row < 0 or row >= list_widget.count() - 1:
-                    return
-                item = list_widget.item(row)
-                if item.text() == "Default":
-                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
-                    return
-                next_item = list_widget.item(row + 1)
-                if next_item and next_item.text() == "Default":
-                    QMessageBox.warning(dialog, "Error", "Default layer cannot be reordered")
-                    return
-                moving = list_widget.takeItem(row)
-                list_widget.insertItem(row + 1, moving)
-                list_widget.setCurrentRow(row + 1)
-                sync_world_layers_from_list()
-
-            add_btn.clicked.connect(add_layer)
-            del_btn.clicked.connect(remove_layer)
-            up_btn.clicked.connect(move_layer_up)
-            down_btn.clicked.connect(move_layer_down)
-            
-            dialog.exec()
-
-        layer_edit_btn.clicked.connect(open_layer_editor)
-        
-        layer_layout = QHBoxLayout()
-        layer_layout.addWidget(layer_combo)
-        layer_layout.addWidget(layer_edit_btn)
-        form.addRow("Layer", layer_layout)
-
-        # Groups Management
-        def create_groups_ui():
-            # Similar to layers but multi-select
-            # We can use a button to open a dialog or a list widget
-            # Let's use a readonly line edit + Edit button
-            
-            groups_edit = QLineEdit()
-            groups_edit.setReadOnly(True)
-            
-            entities = [t.entity for t in transforms if t.entity]
-            if not entities:
-                return None
-                
-            # Determine common groups
-            common_groups = set(entities[0].groups)
-            for e in entities[1:]:
-                common_groups &= e.groups
-            
-            groups_edit.setText(", ".join(sorted(list(common_groups))))
-            
-            edit_btn = QPushButton("Edit Groups")
-            
-            def open_group_editor():
-                world = entities[0].world
-                if not world:
-                    return
-                    
-                dialog = QDialog(group)
-                dialog.setWindowTitle("Edit Groups")
-                dialog.resize(360, 460)
-                layout = QVBoxLayout(dialog)
-
-                list_widget = QListWidget()
-                layout.addWidget(list_widget)
-
-                btn_layout = QHBoxLayout()
-                add_group_btn = QPushButton("Create Group")
-                delete_group_btn = QPushButton("Delete Group")
-                select_members_btn = QPushButton("Select Members")
-                btn_layout.addWidget(add_group_btn)
-                btn_layout.addWidget(delete_group_btn)
-                btn_layout.addWidget(select_members_btn)
-                layout.addLayout(btn_layout)
-
-                def refresh_group_items():
-                    all_groups = sorted(list(world.groups.keys()), key=lambda value: value.lower())
-                    list_widget.clear()
-                    for grp in all_groups:
-                        item = QListWidgetItem(f"{grp} ({len(world.groups.get(grp, set()))})")
-                        item.setData(Qt.ItemDataRole.UserRole, grp)
-                        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                        has_all = all(e.has_group(grp) for e in entities)
-                        has_any = any(e.has_group(grp) for e in entities)
-                        if has_all:
-                            item.setCheckState(Qt.CheckState.Checked)
-                        elif has_any:
-                            item.setCheckState(Qt.CheckState.PartiallyChecked)
-                        else:
-                            item.setCheckState(Qt.CheckState.Unchecked)
-                        list_widget.addItem(item)
-
-                def create_group():
-                    name, ok = QInputDialog.getText(dialog, "Create Group", "Group Name:")
-                    if not ok:
-                        return
-                    name = str(name).strip()
-                    if not name:
-                        return
-                    for existing_name in world.groups.keys():
-                        if existing_name.lower() == name.lower():
-                            QMessageBox.warning(dialog, "Error", "Group already exists")
-                            return
-                    world.groups[name] = set()
-                    refresh_group_items()
-
-                def delete_group():
-                    item = list_widget.currentItem()
-                    if not item:
-                        return
-                    grp = item.data(Qt.ItemDataRole.UserRole)
-                    if grp not in world.groups:
-                        return
-                    members = list(world.groups.get(grp, set()))
-                    for member in members:
-                        member.remove_group(grp)
-                    if grp in world.groups:
-                        del world.groups[grp]
-                    refresh_group_items()
-                    new_common = set(entities[0].groups)
-                    for e in entities[1:]:
-                        new_common &= e.groups
-                    groups_edit.setText(", ".join(sorted(list(new_common))))
-
-                def select_members():
-                    item = list_widget.currentItem()
-                    if not item:
-                        return
-                    grp = item.data(Qt.ItemDataRole.UserRole)
-                    members = sorted(list(world.groups.get(grp, set())), key=lambda e: e.name.lower())
-                    mw = groups_edit.window()
-                    if hasattr(mw, "on_viewport_entity_selected"):
-                        mw.on_viewport_entity_selected(members)
-
-                add_group_btn.clicked.connect(create_group)
-                delete_group_btn.clicked.connect(delete_group)
-                select_members_btn.clicked.connect(select_members)
-                refresh_group_items()
-                
-                btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-                layout.addWidget(btn_box)
-                
-                btn_box.accepted.connect(dialog.accept)
-                btn_box.rejected.connect(dialog.reject)
-                
-                if dialog.exec() == QDialog.DialogCode.Accepted:
-                    for i in range(list_widget.count()):
-                        item = list_widget.item(i)
-                        grp = item.data(Qt.ItemDataRole.UserRole)
-                        state = item.checkState()
-                        
-                        if state == Qt.CheckState.Checked:
-                            for e in entities:
-                                if not e.has_group(grp):
-                                    e.add_group(grp)
-                        elif state == Qt.CheckState.Unchecked:
-                            for e in entities:
-                                if e.has_group(grp):
-                                    e.remove_group(grp)
-                    
-                    new_common = set(entities[0].groups)
-                    for e in entities[1:]:
-                        new_common &= e.groups
-                    groups_edit.setText(", ".join(sorted(list(new_common))))
-
-            edit_btn.clicked.connect(open_group_editor)
-            
-            container = QWidget()
-            l = QHBoxLayout(container)
-            l.setContentsMargins(0,0,0,0)
-            l.addWidget(groups_edit)
-            l.addWidget(edit_btn)
-            return container
-
-        groups_ui = create_groups_ui()
-        if groups_ui:
-            form.addRow("Groups", groups_ui)
+        entities = [t.entity for t in transforms if t.entity is not None]
+        self._add_entity_transform_rows(form, group, entities)
 
         self._add_component_section("Transform", Transform, len(transforms), group)
 
@@ -2026,6 +1946,7 @@ class {class_name}(ScriptComponent):
         priority_spin = create_spin("priority", -1000, 1000, 1, is_int=True)
         zoom_spin = create_spin("zoom", 0.01, 20.0, 0.05)
         rotation_spin = create_spin("rotation", -360.0, 360.0, 1.0)
+        max_render_distance_spin = create_spin("max_render_distance", 0.0, 1000000.0, 10.0)
         viewport_x_spin = create_spin("viewport_x", 0.0, 1.0, 0.05)
         viewport_y_spin = create_spin("viewport_y", 0.0, 1.0, 0.05)
         viewport_w_spin = create_spin("viewport_width", 0.0, 1.0, 0.05)
@@ -2037,6 +1958,7 @@ class {class_name}(ScriptComponent):
         form.addRow("Priority", priority_spin)
         form.addRow("Zoom", zoom_spin)
         form.addRow("Rotation", rotation_spin)
+        form.addRow("Max Render Distance", max_render_distance_spin)
         form.addRow("Viewport X", viewport_x_spin)
         form.addRow("Viewport Y", viewport_y_spin)
         form.addRow("Viewport W", viewport_w_spin)
@@ -2595,10 +2517,11 @@ class {class_name}:
         
         self._add_component_section("SoundComponent", SoundComponent, len(sounds), group)
 
-    def _build_schema_ui(self, title, comp_type, components, fields):
+    def _build_schema_ui(self, title, comp_type, components, fields, field_hooks=None):
         if not isinstance(components, list):
             components = [components]
-        editor = ComponentEditor(components, comp_type, owner_widget=self)
+        editor = ComponentEditor(components, comp_type, owner_widget=self,
+                                 field_hooks=field_hooks)
         group = editor.build(fields)
         if hasattr(self, 'update_callbacks'):
             self.update_callbacks.append(editor.refresh)
@@ -3617,6 +3540,68 @@ class {class_name}:
 
     # -- Steering AI Inspector UIs -------------------------------------------
 
+    def add_ui_canvas_ui(self, components):
+        if not isinstance(components, list):
+            components = [components]
+        # Snapshot modes so the hook can detect screen<->world transitions
+        # (apply_value has already written the new value when the hook runs).
+        prev_modes = {id(c): c.mode for c in components}
+
+        def _design_size():
+            try:
+                vp = self.window().viewport
+                return vp.game_resolution
+            except Exception:
+                return (1280, 720)
+
+        def _on_mode_change(attr, new_val):
+            if attr != "mode":
+                return
+            for c in components:
+                old = prev_modes.get(id(c))
+                prev_modes[id(c)] = c.mode
+                entity = getattr(c, "entity", None)
+                if entity is None or old == new_val:
+                    continue
+                if new_val == UICanvasComponent.MODE_WORLD and old == UICanvasComponent.MODE_SCREEN:
+                    dw, dh = _design_size()
+                    ret = QMessageBox.question(
+                        self, "UI Canvas Mode",
+                        "Switch this canvas to World mode?\n\n"
+                        "Child positions are currently screen pixels; they will "
+                        "be re-centered so the layout's center sits at the "
+                        "world origin.\n\nReposition the children afterwards "
+                        "if needed.",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.Yes,
+                    )
+                    if ret == QMessageBox.StandardButton.Yes:
+                        from core import factories
+                        factories.offset_ui_descendants(entity, -dw / 2.0, -dh / 2.0)
+                        self._mark_viewport_dirty()
+                elif new_val == UICanvasComponent.MODE_SCREEN and old == UICanvasComponent.MODE_WORLD:
+                    dw, dh = _design_size()
+                    ret = QMessageBox.question(
+                        self, "UI Canvas Mode",
+                        "Switch this canvas to Screen mode?\n\n"
+                        "Child positions are currently world units; they will "
+                        "be re-centered so the layout's center sits at the "
+                        "screen center.\n\nReposition the children afterwards "
+                        "if needed.",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.Yes,
+                    )
+                    if ret == QMessageBox.StandardButton.Yes:
+                        from core import factories
+                        factories.offset_ui_descendants(entity, dw / 2.0, dh / 2.0)
+                        self._mark_viewport_dirty()
+
+        self._build_schema_ui("UICanvasComponent", UICanvasComponent, components, (
+            ComboField("mode", "Mode", ["screen", "world"]),
+            FloatField("pixels_per_unit", "Pixels per Unit", 1, 10000, 1),
+            IntField("sort_order", "Sort Order", -10000, 10000),
+        ), field_hooks={"mode": _on_mode_change})
+
     def add_steering_agent_ui(self, components):
         self._build_schema_ui("SteeringAgentComponent", SteeringAgentComponent, components, (
             FloatField("max_speed", "Max Speed", 0, 10000, 10),
@@ -3630,6 +3615,7 @@ class {class_name}:
             BoolField("enabled", "Enabled"),
             FloatField("target_x", "Target X", -100000, 100000, 1),
             FloatField("target_y", "Target Y", -100000, 100000, 1),
+            FloatField("target_z", "Target Z", -100000, 100000, 1),
             FloatField("weight", "Weight", 0, 100, 0.1),
         ))
 
@@ -3638,6 +3624,7 @@ class {class_name}:
             BoolField("enabled", "Enabled"),
             FloatField("target_x", "Target X", -100000, 100000, 1),
             FloatField("target_y", "Target Y", -100000, 100000, 1),
+            FloatField("target_z", "Target Z", -100000, 100000, 1),
             FloatField("weight", "Weight", 0, 100, 0.1),
             FloatField("panic_distance", "Panic Distance", 0, 10000, 10),
         ))
@@ -3647,6 +3634,7 @@ class {class_name}:
             BoolField("enabled", "Enabled"),
             FloatField("target_x", "Target X", -100000, 100000, 1),
             FloatField("target_y", "Target Y", -100000, 100000, 1),
+            FloatField("target_z", "Target Z", -100000, 100000, 1),
             FloatField("weight", "Weight", 0, 100, 0.1),
             FloatField("slow_radius", "Slow Radius", 1, 10000, 10),
         ))
@@ -3938,11 +3926,19 @@ class {class_name}:
         self._add_component_section("LightOccluder2D", LightOccluder2D, len(components), group)
 
     def add_transform3d_ui(self, transforms):
-        self._build_schema_ui("Transform3D", Transform3D, transforms, (
+        if not isinstance(transforms, list):
+            transforms = [transforms]
+        editor = ComponentEditor(transforms, Transform3D, owner_widget=self)
+        group = editor.build((
             Vec3Field("position", "Position", attrs=("x", "y", "z"), step=0.1, decimals=3),
             Vec3Field("rotation", "Rotation", attrs=("rotation_x", "rotation_y", "rotation_z"), min_val=-3600.0, max_val=3600.0, step=1.0, decimals=2),
             Vec3Field("scale", "Scale", attrs=("scale_x", "scale_y", "scale_z"), min_val=0.001, max_val=10000.0, step=0.1, decimals=3),
         ))
+        if hasattr(self, 'update_callbacks'):
+            self.update_callbacks.append(editor.refresh)
+        entities = [t.entity for t in transforms if t.entity is not None]
+        self._add_entity_transform_rows(editor.form, group, entities)
+        self._add_component_section("Transform3D", Transform3D, len(transforms), group)
 
     def add_camera3d_ui(self, cameras):
         self._build_schema_ui("Camera3D", Camera3D, cameras, (
@@ -3955,6 +3951,7 @@ class {class_name}:
             FloatField("ortho_size", "Ortho Size", 0.01, 10000.0, 0.5, decimals=2),
             FloatField("near", "Near Clip", 0.001, 1000.0, 0.05, decimals=3),
             FloatField("far", "Far Clip", 0.1, 100000.0, 10.0, decimals=1),
+            FloatField("max_render_distance", "Max Render Distance", 0.0, 1000000.0, 10.0, decimals=1),
             IntField("priority", "Priority", -100, 100, 1),
             ColorField("clear_color", "Clear Color", alpha=True),
         ))
@@ -4111,3 +4108,13 @@ class {class_name}:
             TextField("texture_path", "Texture Path", placeholder="Optional particle sprite"),
             FloatField("emitter_lifetime", "Emitter Lifetime", -1.0, 600.0, 0.1, decimals=2),
         ))
+
+    def add_lod_group_ui(self, components):
+        self._build_schema_ui("LOD Group", LODGroupComponent, components, (
+            BoolField("enabled", "Enabled"),
+            ComboField("mode", "Mode", ["distance", "screen_size"]),
+            FloatField("hysteresis", "Hysteresis", 0.0, 1.0, 0.01, decimals=2),
+        ))
+        from editor.ui.lod_levels_editor import LODLevelsEditor
+        levels_editor = LODLevelsEditor(components, owner_widget=self)
+        self._add_component_section("LOD Levels", LODGroupComponent, len(components), levels_editor)

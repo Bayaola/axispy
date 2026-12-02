@@ -33,6 +33,7 @@ uniform mat4 u_model;
 uniform mat4 u_view;
 uniform mat4 u_proj;
 uniform mat4 u_light_vp;
+uniform mat3 u_normal_mat;
 
 out vec3 v_world_pos;
 out vec3 v_normal;
@@ -42,8 +43,7 @@ out vec4 v_light_space_pos;
 void main() {
     vec4 world_pos = u_model * vec4(in_pos, 1.0);
     v_world_pos = world_pos.xyz;
-    mat3 normal_mat = transpose(inverse(mat3(u_model)));
-    v_normal = normalize(normal_mat * in_normal);
+    v_normal = normalize(u_normal_mat * in_normal);
     v_uv = in_uv;
     v_light_space_pos = u_light_vp * world_pos;
     gl_Position = u_proj * u_view * world_pos;
@@ -61,6 +61,10 @@ uniform sampler2D u_tex;
 uniform sampler2D u_shadow_map;
 
 uniform vec3 u_color;
+uniform float u_alpha;
+uniform int u_alpha_mode;
+uniform float u_alpha_cutoff;
+uniform int u_unlit;
 uniform vec3 u_camera_pos;
 uniform vec3 u_ambient_color;
 
@@ -114,7 +118,19 @@ vec3 eval_blinn_phong(vec3 l_dir, vec3 l_color, vec3 n, vec3 v, vec3 albedo) {{
 void main() {{
     vec4 texel = texture(u_tex, v_uv);
     vec3 albedo = texel.rgb * u_color;
+    float alpha = texel.a * u_alpha;
+    if (u_alpha_mode == 1 && alpha < u_alpha_cutoff) {{
+        discard;
+    }}
+    float out_alpha = (u_alpha_mode == 2) ? alpha : 1.0;
+    if (u_unlit != 0) {{
+        fragColor = vec4(albedo, out_alpha);
+        return;
+    }}
     vec3 n = normalize(v_normal);
+    if (!gl_FrontFacing) {{
+        n = -n;
+    }}
     vec3 v = normalize(u_camera_pos - v_world_pos);
 
     if (u_has_dir_light == 0 && u_num_point_lights == 0 && u_num_spot_lights == 0) {{
@@ -123,7 +139,7 @@ void main() {{
         float diff = max(dot(n, l), 0.0);
         float hemi = 0.5 + 0.5 * n.y;
         float lighting = 0.28 + 0.18 * hemi + 0.68 * diff;
-        fragColor = vec4(albedo * lighting, texel.a);
+        fragColor = vec4(albedo * lighting, out_alpha);
         return;
     }}
 
@@ -167,7 +183,7 @@ void main() {{
         }}
     }}
 
-    fragColor = vec4(total, texel.a);
+    fragColor = vec4(total, out_alpha);
 }}
 """
 
@@ -232,7 +248,7 @@ void main() {
 }
 """
 
-_SKINNED_VERT_SHADER = f"""
+_SKINNED_VERT_SHADER = """
 #version 330
 in vec3 in_pos;
 in vec3 in_normal;
@@ -240,61 +256,82 @@ in vec2 in_uv;
 in vec4 in_joints;
 in vec4 in_weights;
 
-uniform mat4 u_joint_mats[{MAX_SKIN_BONES}];
+uniform sampler2D u_bone_tex;
+uniform int u_num_bones;
 uniform mat4 u_model;
 uniform mat4 u_view;
 uniform mat4 u_proj;
 uniform mat4 u_light_vp;
+uniform mat3 u_normal_mat;
 
 out vec3 v_world_pos;
 out vec3 v_normal;
 out vec2 v_uv;
 out vec4 v_light_space_pos;
 
-void main() {{
+mat4 load_bone(int idx) {
+    int j = clamp(idx, 0, max(0, u_num_bones - 1));
+    return mat4(
+        texelFetch(u_bone_tex, ivec2(0, j), 0),
+        texelFetch(u_bone_tex, ivec2(1, j), 0),
+        texelFetch(u_bone_tex, ivec2(2, j), 0),
+        texelFetch(u_bone_tex, ivec2(3, j), 0)
+    );
+}
+
+void main() {
     mat4 skin = mat4(0.0);
     vec3 skinned_normal = vec3(0.0);
-    for (int i = 0; i < 4; ++i) {{
+    for (int i = 0; i < 4; ++i) {
         float w = in_weights[i];
         if (w <= 0.0001) continue;
         int j = int(in_joints[i] + 0.5);
-        j = clamp(j, 0, {MAX_SKIN_BONES - 1});
-        mat4 bone = u_joint_mats[j];
+        mat4 bone = load_bone(j);
         skin += bone * w;
         skinned_normal += mat3(bone) * in_normal * w;
-    }}
+    }
     vec4 local_pos = skin * vec4(in_pos, 1.0);
     vec4 world_pos = u_model * local_pos;
     v_world_pos = world_pos.xyz;
-    mat3 normal_mat = transpose(inverse(mat3(u_model)));
-    v_normal = normalize(normal_mat * normalize(skinned_normal + vec3(0.0001)));
+    vec3 safe_norm = length(skinned_normal) > 1e-6 ? normalize(skinned_normal) : vec3(0.0, 1.0, 0.0);
+    v_normal = normalize(u_normal_mat * safe_norm);
     v_uv = in_uv;
     v_light_space_pos = u_light_vp * world_pos;
     gl_Position = u_proj * u_view * world_pos;
-}}
+}
 """
 
-_SKINNED_SHADOW_VERT_SHADER = f"""
+_SKINNED_SHADOW_VERT_SHADER = """
 #version 330
 in vec3 in_pos;
 in vec4 in_joints;
 in vec4 in_weights;
 
-uniform mat4 u_joint_mats[{MAX_SKIN_BONES}];
+uniform sampler2D u_bone_tex;
+uniform int u_num_bones;
 uniform mat4 u_model;
 uniform mat4 u_light_vp;
 
-void main() {{
+mat4 load_bone(int idx) {
+    int j = clamp(idx, 0, max(0, u_num_bones - 1));
+    return mat4(
+        texelFetch(u_bone_tex, ivec2(0, j), 0),
+        texelFetch(u_bone_tex, ivec2(1, j), 0),
+        texelFetch(u_bone_tex, ivec2(2, j), 0),
+        texelFetch(u_bone_tex, ivec2(3, j), 0)
+    );
+}
+
+void main() {
     mat4 skin = mat4(0.0);
-    for (int i = 0; i < 4; ++i) {{
+    for (int i = 0; i < 4; ++i) {
         float w = in_weights[i];
         if (w <= 0.0001) continue;
         int j = int(in_joints[i] + 0.5);
-        j = clamp(j, 0, {MAX_SKIN_BONES - 1});
-        skin += u_joint_mats[j] * w;
-    }}
+        skin += load_bone(j) * w;
+    }
     gl_Position = u_light_vp * u_model * (skin * vec4(in_pos, 1.0));
-}}
+}
 """
 
 _PARTICLE_VERT_SHADER = """
@@ -330,6 +367,37 @@ out vec4 fragColor;
 void main() {
     vec4 texel = texture(u_tex, v_uv);
     fragColor = vec4(texel.rgb * v_color.rgb, texel.a * v_color.a);
+}
+"""
+
+_UI_VERT_SHADER = """
+#version 330
+in vec3 in_pos;
+in vec2 in_uv;
+
+uniform mat4 u_model;
+uniform mat4 u_view;
+uniform mat4 u_proj;
+uniform vec4 u_color;
+
+out vec2 v_uv;
+out vec4 v_color;
+
+void main() {
+    v_uv = in_uv;
+    v_color = u_color;
+    gl_Position = u_proj * u_view * u_model * vec4(in_pos, 1.0);
+}
+"""
+
+_UI_FRAG_SHADER = """
+#version 330
+in vec2 v_uv;
+in vec4 v_color;
+uniform sampler2D u_tex;
+out vec4 fragColor;
+void main() {
+    fragColor = texture(u_tex, v_uv) * v_color;
 }
 """
 
@@ -600,6 +668,10 @@ class Renderer3D:
             vertex_shader=_PARTICLE_VERT_SHADER,
             fragment_shader=_PARTICLE_FRAG_SHADER,
         )
+        self.ui_program = self.ctx.program(
+            vertex_shader=_UI_VERT_SHADER,
+            fragment_shader=_UI_FRAG_SHADER,
+        )
 
         # Fullscreen quad for 2D UI overlay compositing
         quad_data = np.array(
@@ -619,6 +691,28 @@ class Renderer3D:
             [(self._quad_vbo, "2f 2f", "in_pos", "in_uv")],
         )
 
+        # Unit quad in the XY plane for world-space UI widgets
+        ui_quad_data = np.array(
+            [
+                -0.5, -0.5, 0.0, 0.0, 0.0,
+                 0.5, -0.5, 0.0, 1.0, 0.0,
+                 0.5,  0.5, 0.0, 1.0, 1.0,
+                -0.5, -0.5, 0.0, 0.0, 0.0,
+                 0.5,  0.5, 0.0, 1.0, 1.0,
+                -0.5,  0.5, 0.0, 0.0, 1.0,
+            ],
+            dtype=np.float32,
+        )
+        self._ui_quad_vbo = self.ctx.buffer(ui_quad_data.tobytes())
+        self._ui_quad_vao = self.ctx.vertex_array(
+            self.ui_program,
+            [(self._ui_quad_vbo, "3f 2f", "in_pos", "in_uv")],
+        )
+
+        # Dynamic textures for per-frame UI raster uploads (key -> texture)
+        self._dynamic_textures: OrderedDict[tuple, object] = OrderedDict()
+        self._dynamic_texture_max = 256
+
         self._mesh_vbos: dict[str, object] = {}
         self._mesh_pos_vbos: dict[str, object] = {}
         self._mesh_vaos: dict[str, object] = {}
@@ -631,15 +725,27 @@ class Renderer3D:
         self._skinned_vaos: dict[str, object] = {}
         self._skinned_shadow_vaos: dict[str, object] = {}
 
+        # Local-space bounding spheres for culling: (cx, cy, cz, radius).
+        self._mesh_bounds: dict[str, tuple[float, float, float, float]] = {}
+        self._skinned_bounds: dict[str, tuple[float, float, float, float]] = {}
+
         # Particle billboard dynamic buffer
         self._particle_vbo = None
         self._particle_vao = None
         self._particle_capacity = 0
         self._particle_texture = self._create_particle_texture()
 
-        self._texture_cache: OrderedDict[tuple[int, int, int], object] = OrderedDict()
-        self._texture_keys_by_surf_id: dict[int, set[tuple[int, int, int]]] = {}
-        self._tracked_surf_ids: set[int] = set()
+        self._texture_cache: OrderedDict[tuple, object] = OrderedDict()
+        self._texture_keys_by_ref: dict = {}
+        self._tracked_surf_refs: set = set()
+        self._gltf_texture_cache: OrderedDict = OrderedDict()
+        self._gltf_mat_cache: OrderedDict = OrderedDict()
+        # Cached bone-palette textures & bytes keyed by a stable identifier.
+        self._bone_bytes_cache: "OrderedDict[object, bytes]" = OrderedDict()
+        self._bone_bytes_cache_max = 256
+        self._bone_tex_cache: "OrderedDict[object, tuple[object, int]]" = OrderedDict()
+        self._bone_tex_cache_max = 256
+        self._dynamic_bone_textures: dict[int, object] = {}
         self._white_texture = self._create_solid_texture((255, 255, 255, 255))
         self._checker_texture = self._create_checker_texture()
         self._overlay_texture = None
@@ -724,9 +830,9 @@ class Renderer3D:
         tex.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
         return tex
 
-    def _evict_surface_id(self, surf_id: int) -> None:
-        self._tracked_surf_ids.discard(surf_id)
-        keys = self._texture_keys_by_surf_id.pop(surf_id, None)
+    def _evict_surface_ref(self, surf_ref) -> None:
+        self._tracked_surf_refs.discard(surf_ref)
+        keys = self._texture_keys_by_ref.pop(surf_ref, None)
         if keys:
             for key in keys:
                 tex = self._texture_cache.pop(key, None)
@@ -742,8 +848,10 @@ class Renderer3D:
         w, h = surface.get_size()
         if w <= 0 or h <= 0:
             return self._checker_texture if fallback_checker else self._white_texture
-        surf_id = id(surface)
-        key = (surf_id, w, h)
+        # Key by weakref (not id()): a recycled id() must never alias a live
+        # surface's cached texture.
+        surf_ref = weakref.ref(surface)
+        key = (surf_ref, w, h)
         cached = self._texture_cache.get(key)
         if cached is not None:
             self._texture_cache.move_to_end(key)
@@ -754,12 +862,12 @@ class Renderer3D:
         tex.build_mipmaps()
         tex.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
         self._texture_cache[key] = tex
-        self._texture_keys_by_surf_id.setdefault(surf_id, set()).add(key)
+        self._texture_keys_by_ref.setdefault(surf_ref, set()).add(key)
 
-        if surf_id not in self._tracked_surf_ids:
-            self._tracked_surf_ids.add(surf_id)
+        if surf_ref not in self._tracked_surf_refs:
+            self._tracked_surf_refs.add(surf_ref)
             try:
-                weakref.finalize(surface, self._evict_surface_id, surf_id)
+                weakref.finalize(surface, self._evict_surface_ref, surf_ref)
             except TypeError:
                 pass
 
@@ -769,12 +877,12 @@ class Renderer3D:
                 old_tex.release()
             except Exception:
                 pass
-            old_id = old_key[0]
-            key_set = self._texture_keys_by_surf_id.get(old_id)
+            old_ref = old_key[0]
+            key_set = self._texture_keys_by_ref.get(old_ref)
             if key_set is not None:
                 key_set.discard(old_key)
                 if not key_set:
-                    del self._texture_keys_by_surf_id[old_id]
+                    del self._texture_keys_by_ref[old_ref]
         return tex
 
     # -- Mesh VAO cache ------------------------------------------------------
@@ -809,6 +917,7 @@ class Renderer3D:
             pos_vbo = self.ctx.buffer(np.ascontiguousarray(verts[:, 0:3], dtype=np.float32).tobytes())
             self._mesh_vbos[key] = vbo
             self._mesh_pos_vbos[key] = pos_vbo
+            self._mesh_bounds[key] = self._compute_bounding_sphere(verts[:, 0:3])
         return key, vbo
 
     def get_mesh_vao(self, primitive: str = "cube", mesh_path: str | None = None):
@@ -867,6 +976,7 @@ class Renderer3D:
             pos_vbo = self.ctx.buffer(slim.tobytes())
             self._skinned_vbos[key] = vbo
             self._skinned_pos_vbos[key] = pos_vbo
+            self._skinned_bounds[key] = self._compute_bounding_sphere(verts[:, 0:3])
         return key, vbo, pos_vbo
 
     def get_skinned_mesh_vao(self, mesh_path: str, mesh_name: str | None = None):
@@ -910,6 +1020,88 @@ class Renderer3D:
                 parts.append(cls._IDENTITY_BONE_BYTES)
         return b"".join(parts)
 
+    def _cached_bone_bytes(self, cache_key, bone_matrices) -> bytes:
+        """Return cached bone-palette bytes for *cache_key*, packing on a miss.
+
+        When *cache_key* is None (no stable identity available) the bytes are
+        packed every call. For static/bind-pose meshes the caller passes a
+        stable key so the 48-matrix palette is packed once and reused.
+        """
+        if cache_key is None:
+            return self._bone_palette_bytes(bone_matrices)
+        cached = self._bone_bytes_cache.get(cache_key)
+        if cached is not None:
+            self._bone_bytes_cache.move_to_end(cache_key)
+            return cached
+        packed = self._bone_palette_bytes(bone_matrices)
+        self._bone_bytes_cache[cache_key] = packed
+        self._bone_bytes_cache.move_to_end(cache_key)
+        while len(self._bone_bytes_cache) > self._bone_bytes_cache_max:
+            self._bone_bytes_cache.popitem(last=False)
+        return packed
+
+    def invalidate_bone_cache(self, cache_key) -> None:
+        """Drop a cached bone palette (e.g. when an animation frame advances)."""
+        if cache_key is not None:
+            self._bone_bytes_cache.pop(cache_key, None)
+            entry = self._bone_tex_cache.pop(cache_key, None)
+            if entry is not None:
+                try:
+                    entry[0].release()
+                except Exception:
+                    pass
+
+    def _get_bone_texture(self, cache_key, bone_matrices) -> tuple[object, int]:
+        """Return ``(RGBA32F bone texture of shape (4, num_bones), num_bones)``."""
+        mats = list(bone_matrices) if bone_matrices else [Matrix4.identity()]
+        num_bones = len(mats)
+        if cache_key is not None:
+            cached = self._bone_tex_cache.get(cache_key)
+            if cached is not None and cached[1] == num_bones:
+                self._bone_tex_cache.move_to_end(cache_key)
+                return cached
+            if cached is not None:
+                try:
+                    cached[0].release()
+                except Exception:
+                    pass
+                del self._bone_tex_cache[cache_key]
+            packed = b"".join(m.to_gl_bytes() for m in mats)
+            tex = self.ctx.texture((4, num_bones), 4, packed, dtype="f4")
+            tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+            self._bone_tex_cache[cache_key] = (tex, num_bones)
+            self._bone_tex_cache.move_to_end(cache_key)
+            while len(self._bone_tex_cache) > self._bone_tex_cache_max:
+                _, (old_tex, _) = self._bone_tex_cache.popitem(last=False)
+                try:
+                    old_tex.release()
+                except Exception:
+                    pass
+            return tex, num_bones
+
+        packed = b"".join(m.to_gl_bytes() for m in mats)
+        tex = self._dynamic_bone_textures.get(num_bones)
+        if tex is None:
+            tex = self.ctx.texture((4, num_bones), 4, packed, dtype="f4")
+            tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+            self._dynamic_bone_textures[num_bones] = tex
+        else:
+            tex.write(packed)
+        return tex, num_bones
+
+    def _apply_cull_mode(self, double_sided: bool, model: Matrix4) -> None:
+        if double_sided:
+            self.ctx.disable(moderngl.CULL_FACE)
+            return
+        self.ctx.enable(moderngl.CULL_FACE)
+        m = model._m
+        det = (
+            float(m[0, 0]) * (float(m[1, 1]) * float(m[2, 2]) - float(m[1, 2]) * float(m[2, 1]))
+            - float(m[0, 1]) * (float(m[1, 0]) * float(m[2, 2]) - float(m[1, 2]) * float(m[2, 0]))
+            + float(m[0, 2]) * (float(m[1, 0]) * float(m[2, 1]) - float(m[1, 1]) * float(m[2, 0]))
+        )
+        self.ctx.front_face = "cw" if det < 0.0 else "ccw"
+
     # -- Offscreen FBO target ------------------------------------------------
 
     def ensure_fbo(self, width: int, height: int):
@@ -939,17 +1131,28 @@ class Renderer3D:
         self._fbo_depth = None
         self._fbo_size = (0, 0)
 
-    def read_fbo_to_surface(self, target_surface: pygame.Surface) -> None:
+    def read_fbo_to_surface(self, target_surface: pygame.Surface, blit: bool = True):
+        """Read the FBO into *target_surface*; returns the contiguous RGB array.
+
+        The returned ``(h, w, 3)`` uint8 array lets callers (e.g. the editor
+        viewport) wrap the pixels in a QImage without another full-surface copy.
+        When *blit* is False the pixels are still read back but the extra
+        ``frombuffer`` + ``blit`` composite into *target_surface* is skipped —
+        used when the caller knows no CPU overlays will need the surface copy.
+        """
         if self._fbo is None or target_surface is None:
-            return
+            return None
         w, h = self._fbo_size
         sw, sh = target_surface.get_size()
         if w != sw or h != sh or w <= 0 or h <= 0:
-            return
+            return None
         raw = self._fbo.read(components=3, alignment=1)
         arr = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))[::-1]
-        img = pygame.image.frombuffer(np.ascontiguousarray(arr).tobytes(), (w, h), "RGB")
-        target_surface.blit(img, (0, 0))
+        rgb = np.ascontiguousarray(arr)
+        if blit:
+            img = pygame.image.frombuffer(rgb, (w, h), "RGB")
+            target_surface.blit(img, (0, 0))
+        return rgb
 
     # -- Shadow Pass & Lighting Uniforms -------------------------------------
 
@@ -1082,6 +1285,96 @@ class Renderer3D:
     def set_viewport(self, x: int, y: int, width: int, height: int) -> None:
         self.ctx.viewport = (int(x), int(y), max(1, int(width)), max(1, int(height)))
 
+    def set_view_projection(self, view: Matrix4, proj: Matrix4) -> None:
+        """Set the per-view view/projection matrices and fixed texture units.
+
+        These are constant for every draw within a single camera view, so they
+        are uploaded once here instead of on every ``draw_mesh`` /
+        ``draw_skinned_mesh`` call. Also binds the shadow map to unit 1 and the
+        diffuse sampler to unit 0 for the whole frame.
+        """
+        view_bytes = view.to_gl_bytes()
+        proj_bytes = proj.to_gl_bytes()
+        for prog in (self.mesh_program, self.skinned_mesh_program):
+            prog["u_view"].write(view_bytes)
+            prog["u_proj"].write(proj_bytes)
+            prog["u_tex"].value = 0
+            prog["u_shadow_map"].value = 1
+        self._shadow_depth.use(location=1)
+
+    @staticmethod
+    def _normal_matrix_bytes(model: Matrix4) -> bytes:
+        """Return column-major float32 bytes for the inverse-transpose 3x3 of *model*.
+
+        Used to transform normals correctly under non-uniform scaling. Computed
+        once per draw on the CPU rather than per-vertex in the shader.
+        """
+        m = model._m
+        # Inverse-transpose of the upper 3x3: inv = adjugate/det, but for a
+        # pure rotation*scale matrix we can use the closed form:
+        #   (M^-1)^T = (M^T)^-1
+        # For a general 4x4, compute the 3x3 inverse-transpose directly.
+        a00, a01, a02 = float(m[0, 0]), float(m[0, 1]), float(m[0, 2])
+        a10, a11, a12 = float(m[1, 0]), float(m[1, 1]), float(m[1, 2])
+        a20, a21, a22 = float(m[2, 0]), float(m[2, 1]), float(m[2, 2])
+        det = (
+            a00 * (a11 * a22 - a12 * a21)
+            - a01 * (a10 * a22 - a12 * a20)
+            + a02 * (a10 * a21 - a11 * a20)
+        )
+        if abs(det) < 1e-12:
+            return np.eye(3, dtype=np.float32).T.tobytes()
+        inv_det = 1.0 / det
+        # Inverse of the 3x3 (row-major), then transpose for column-major upload
+        n00 = (a11 * a22 - a12 * a21) * inv_det
+        n01 = (a02 * a21 - a01 * a22) * inv_det
+        n02 = (a01 * a12 - a02 * a11) * inv_det
+        n10 = (a12 * a20 - a10 * a22) * inv_det
+        n11 = (a00 * a22 - a02 * a20) * inv_det
+        n12 = (a02 * a10 - a00 * a12) * inv_det
+        n20 = (a10 * a21 - a11 * a20) * inv_det
+        n21 = (a01 * a20 - a00 * a21) * inv_det
+        n22 = (a00 * a11 - a01 * a10) * inv_det
+        # Column-major order for GLSL mat3
+        return np.array(
+            [n00, n10, n20, n01, n11, n21, n02, n12, n22],
+            dtype=np.float32,
+        ).tobytes()
+
+    @staticmethod
+    def _compute_bounding_sphere(positions) -> tuple[float, float, float, float]:
+        """Compute a tight-ish bounding sphere from an (N,3) position array.
+
+        Uses the centroid as the sphere center and the max distance as the
+        radius. This is cheap (single pass + mean) and good enough for frustum
+        culling; the Ritter/Eberly optimal sphere would be marginally tighter
+        at higher cost.
+        """
+        if positions is None or len(positions) == 0:
+            return (0.0, 0.0, 0.0, 1.0)
+        pos = np.asarray(positions, dtype=np.float32)
+        if pos.ndim != 2 or pos.shape[1] < 3:
+            return (0.0, 0.0, 0.0, 1.0)
+        center = pos.mean(axis=0)
+        diff = pos - center
+        dist_sq = np.einsum("ij,ij->i", diff, diff)
+        radius = float(np.sqrt(dist_sq.max())) if dist_sq.size > 0 else 1.0
+        if radius < 1e-6:
+            radius = 0.05
+        return (float(center[0]), float(center[1]), float(center[2]), radius)
+
+    def get_mesh_bounds(self, primitive: str = "cube", mesh_path: str | None = None):
+        """Return local-space bounding sphere (cx,cy,cz,r) for a mesh, or None."""
+        self._ensure_mesh_vbo(primitive=primitive, mesh_path=mesh_path)
+        key = f"file:{mesh_path}" if mesh_path else f"prim:{(primitive or 'cube').lower()}"
+        return self._mesh_bounds.get(key)
+
+    def get_skinned_mesh_bounds(self, mesh_path: str, mesh_name: str | None = None):
+        """Return local-space bounding sphere for a skinned mesh, or None."""
+        self._ensure_skinned_vbo(mesh_path, mesh_name=mesh_name)
+        key = self._skinned_key(mesh_path, mesh_name)
+        return self._skinned_bounds.get(key)
+
     def draw_mesh(
         self,
         model: Matrix4,
@@ -1094,35 +1387,46 @@ class Renderer3D:
         double_sided: bool = False,
         use_checker_fallback: bool = True,
         receive_shadows: bool = True,
+        transparent: bool = False,
     ) -> None:
         vao = self.get_mesh_vao(primitive=primitive, mesh_path=mesh_path)
         if vao is None:
             return
         tex = self.get_texture(texture_surface, fallback_checker=use_checker_fallback)
         tex.use(location=0)
-        self._shadow_depth.use(location=1)
 
         self.mesh_program["u_model"].write(model.to_gl_bytes())
-        self.mesh_program["u_view"].write(view.to_gl_bytes())
-        self.mesh_program["u_proj"].write(proj.to_gl_bytes())
-        self.mesh_program["u_tex"].value = 0
-        self.mesh_program["u_shadow_map"].value = 1
+        self.mesh_program["u_normal_mat"].write(self._normal_matrix_bytes(model))
         self.mesh_program["u_receive_shadows"].value = 1 if receive_shadows else 0
         self.mesh_program["u_color"].value = (
             color[0] / 255.0,
             color[1] / 255.0,
             color[2] / 255.0,
         )
+        self.mesh_program["u_alpha"].value = 1.0
+        self.mesh_program["u_alpha_mode"].value = 2 if transparent else 0
+        self.mesh_program["u_alpha_cutoff"].value = 0.5
+        self.mesh_program["u_unlit"].value = 0
 
         self.ctx.enable(moderngl.DEPTH_TEST)
-        self.ctx.disable(moderngl.BLEND)
-        if double_sided:
-            self.ctx.disable(moderngl.CULL_FACE)
+        if transparent:
+            # Transparent: blend over what's behind, but don't write depth so
+            # further transparent surfaces still compose correctly. Caller is
+            # responsible for back-to-front sorting.
+            self.ctx.depth_mask = False
+            self.ctx.enable(moderngl.BLEND)
+            self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
         else:
-            self.ctx.enable(moderngl.CULL_FACE)
-            self.ctx.front_face = "ccw"
+            # Opaque: skip the blend unit entirely (cheaper) and write depth.
+            self.ctx.depth_mask = True
+            self.ctx.disable(moderngl.BLEND)
+        self._apply_cull_mode(double_sided, model)
 
         vao.render(moderngl.TRIANGLES)
+        # Restore defaults so subsequent draws (lines, particles, UI) behave.
+        self.ctx.front_face = "ccw"
+        self.ctx.depth_mask = True
+        self.ctx.disable(moderngl.BLEND)
 
     # -- Skinned mesh & particle drawing --------------------------------------
 
@@ -1133,17 +1437,44 @@ class Renderer3D:
         bone_matrices,
         model: Matrix4,
         double_sided: bool = False,
+        bone_cache_key=None,
     ) -> None:
         vao = self.get_skinned_shadow_vao(mesh_path, mesh_name)
         if vao is None:
             return
-        if double_sided:
-            self.ctx.disable(moderngl.CULL_FACE)
-        else:
-            self.ctx.enable(moderngl.CULL_FACE)
-        self.skinned_shadow_program["u_joint_mats"].write(self._bone_palette_bytes(bone_matrices))
+        self._apply_cull_mode(double_sided, model)
+        bone_tex, num_bones = self._get_bone_texture(bone_cache_key, bone_matrices)
+        bone_tex.use(location=2)
+        self.skinned_shadow_program["u_bone_tex"].value = 2
+        self.skinned_shadow_program["u_num_bones"].value = num_bones
         self.skinned_shadow_program["u_model"].write(model.to_gl_bytes())
         vao.render(moderngl.TRIANGLES)
+        self.ctx.front_face = "ccw"
+
+    def _get_gltf_material_info(self, mesh_path: str, mesh_name: str | None) -> tuple:
+        cache_key = (mesh_path, mesh_name)
+        info = self._gltf_mat_cache.get(cache_key)
+        if info is None:
+            asset = load_gltf_asset(mesh_path)
+            gmesh = asset.find_mesh(mesh_name) if asset is not None else None
+            if gmesh is not None:
+                info = (
+                    gmesh.texture,
+                    gmesh.base_color_factor,
+                    gmesh.double_sided,
+                    gmesh.alpha_mode,
+                    gmesh.alpha_cutoff,
+                    gmesh.unlit,
+                )
+            else:
+                info = (None, (1.0, 1.0, 1.0, 1.0), False, "OPAQUE", 0.5, False)
+            self._gltf_mat_cache[cache_key] = info
+            self._gltf_mat_cache.move_to_end(cache_key)
+            while len(self._gltf_mat_cache) > 512:
+                self._gltf_mat_cache.popitem(last=False)
+        else:
+            self._gltf_mat_cache.move_to_end(cache_key)
+        return info
 
     def draw_skinned_mesh(
         self,
@@ -1158,44 +1489,62 @@ class Renderer3D:
         double_sided: bool = False,
         use_checker_fallback: bool = False,
         receive_shadows: bool = True,
+        transparent: bool = False,
+        bone_cache_key=None,
     ) -> None:
         vao = self.get_skinned_mesh_vao(mesh_path, mesh_name)
         if vao is None:
             return
-        # Prefer the glTF material texture, then explicit override, then checker
-        asset = load_gltf_asset(mesh_path)
-        gmesh = asset.find_mesh(mesh_name) if asset is not None else None
-        gltf_texture = gmesh.texture if gmesh is not None else None
+        gltf_texture, bcf, mat_double_sided, mat_alpha_mode, mat_alpha_cutoff, mat_unlit = (
+            self._get_gltf_material_info(mesh_path, mesh_name)
+        )
         tex = self.get_texture(
             texture_surface if texture_surface is not None else gltf_texture,
             fallback_checker=use_checker_fallback,
         )
         tex.use(location=0)
-        self._shadow_depth.use(location=1)
 
         prog = self.skinned_mesh_program
-        prog["u_joint_mats"].write(self._bone_palette_bytes(bone_matrices))
+        bone_tex, num_bones = self._get_bone_texture(bone_cache_key, bone_matrices)
+        bone_tex.use(location=2)
+        prog["u_bone_tex"].value = 2
+        prog["u_num_bones"].value = num_bones
         prog["u_model"].write(model.to_gl_bytes())
-        prog["u_view"].write(view.to_gl_bytes())
-        prog["u_proj"].write(proj.to_gl_bytes())
-        prog["u_tex"].value = 0
-        prog["u_shadow_map"].value = 1
+        prog["u_normal_mat"].write(self._normal_matrix_bytes(model))
         prog["u_receive_shadows"].value = 1 if receive_shadows else 0
         prog["u_color"].value = (
-            color[0] / 255.0,
-            color[1] / 255.0,
-            color[2] / 255.0,
+            (color[0] / 255.0) * bcf[0],
+            (color[1] / 255.0) * bcf[1],
+            (color[2] / 255.0) * bcf[2],
         )
+        prog["u_alpha"].value = bcf[3]
+        if transparent or mat_alpha_mode == "BLEND":
+            alpha_mode_int = 2
+            is_transparent = True
+        elif mat_alpha_mode == "MASK":
+            alpha_mode_int = 1
+            is_transparent = False
+        else:
+            alpha_mode_int = 0
+            is_transparent = False
+        prog["u_alpha_mode"].value = alpha_mode_int
+        prog["u_alpha_cutoff"].value = mat_alpha_cutoff
+        prog["u_unlit"].value = 1 if mat_unlit else 0
 
         self.ctx.enable(moderngl.DEPTH_TEST)
-        self.ctx.disable(moderngl.BLEND)
-        if double_sided:
-            self.ctx.disable(moderngl.CULL_FACE)
+        if is_transparent:
+            self.ctx.depth_mask = False
+            self.ctx.enable(moderngl.BLEND)
+            self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
         else:
-            self.ctx.enable(moderngl.CULL_FACE)
-            self.ctx.front_face = "ccw"
+            self.ctx.depth_mask = True
+            self.ctx.disable(moderngl.BLEND)
+        self._apply_cull_mode(bool(double_sided or mat_double_sided), model)
 
         vao.render(moderngl.TRIANGLES)
+        self.ctx.front_face = "ccw"
+        self.ctx.depth_mask = True
+        self.ctx.disable(moderngl.BLEND)
 
     def draw_particles(
         self,
@@ -1285,6 +1634,77 @@ class Renderer3D:
         self.ctx.disable(moderngl.CULL_FACE)
         self._line_vao.render(moderngl.LINES, vertices=len(arr))
 
+    def get_texture_dynamic(self, surface: pygame.Surface, cache_key) -> object:
+        """Return a texture for *surface* that is re-uploaded every call.
+
+        Unlike ``get_texture`` (which caches permanently by surface id), this
+        is for surfaces whose pixels change per-frame, e.g. rasterized UI.
+        *cache_key* should be a stable per-widget identifier (e.g. entity).
+        """
+        w, h = surface.get_size()
+        key = (cache_key, w, h)
+        cached = self._dynamic_textures.get(key)
+        raw = pygame.image.tobytes(surface, "RGBA", True)
+        if cached is not None:
+            tex, cw, ch = cached
+            if (cw, ch) == (w, h):
+                tex.write(raw)
+                self._dynamic_textures.move_to_end(key)
+                return tex
+            try:
+                tex.release()
+            except Exception:
+                pass
+            del self._dynamic_textures[key]
+        tex = self.ctx.texture((w, h), 4, raw)
+        tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        self._dynamic_textures[key] = (tex, w, h)
+        self._dynamic_textures.move_to_end(key)
+        while len(self._dynamic_textures) > self._dynamic_texture_max:
+            old_key, (old_tex, _, _) = self._dynamic_textures.popitem(last=False)
+            try:
+                old_tex.release()
+            except Exception:
+                pass
+        return tex
+
+    def draw_ui_quad(
+        self,
+        model: Matrix4,
+        view: Matrix4,
+        proj: Matrix4,
+        texture_surface: pygame.Surface,
+        cache_key=None,
+        color: tuple[int, int, int, int] = (255, 255, 255, 255),
+    ) -> None:
+        """Draw an unlit, alpha-blended textured quad for world-space UI."""
+        if texture_surface is None:
+            return
+        w, h = texture_surface.get_size()
+        if w <= 0 or h <= 0:
+            return
+        tex = self.get_texture_dynamic(texture_surface, cache_key if cache_key is not None else id(texture_surface))
+        tex.use(location=0)
+
+        prog = self.ui_program
+        prog["u_model"].write(model.to_gl_bytes())
+        prog["u_view"].write(view.to_gl_bytes())
+        prog["u_proj"].write(proj.to_gl_bytes())
+        prog["u_tex"].value = 0
+        prog["u_color"].value = (
+            color[0] / 255.0,
+            color[1] / 255.0,
+            color[2] / 255.0,
+            (color[3] / 255.0) if len(color) >= 4 else 1.0,
+        )
+
+        self.ctx.enable(moderngl.DEPTH_TEST)
+        self.ctx.disable(moderngl.CULL_FACE)
+        self.ctx.enable(moderngl.BLEND)
+        self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
+        self._ui_quad_vao.render(moderngl.TRIANGLES)
+        self.ctx.disable(moderngl.BLEND)
+
     def draw_overlay_surface(self, surface: pygame.Surface | None) -> None:
         """Composite an RGBA pygame.Surface (e.g. 2D UI) over the current framebuffer."""
         if surface is None:
@@ -1316,9 +1736,16 @@ class Renderer3D:
 
     def release(self) -> None:
         self._release_fbo()
+        for tex, _, _ in self._dynamic_textures.values():
+            try:
+                tex.release()
+            except Exception:
+                pass
+        self._dynamic_textures.clear()
         for obj in (
             self._shadow_fbo, self._shadow_depth, self._line_vao, self._line_vbo,
             self._particle_vao, self._particle_vbo, self._particle_texture,
+            self._ui_quad_vao, self._ui_quad_vbo,
         ):
             if obj is not None:
                 try:
@@ -1387,8 +1814,25 @@ class Renderer3D:
             except Exception:
                 pass
         self._texture_cache.clear()
-        self._texture_keys_by_surf_id.clear()
-        self._tracked_surf_ids.clear()
+        self._texture_keys_by_ref.clear()
+        self._tracked_surf_refs.clear()
+        self._gltf_texture_cache.clear()
+        self._gltf_mat_cache.clear()
+        self._bone_bytes_cache.clear()
+        for tex, _ in list(self._bone_tex_cache.values()):
+            try:
+                tex.release()
+            except Exception:
+                pass
+        self._bone_tex_cache.clear()
+        for tex in list(self._dynamic_bone_textures.values()):
+            try:
+                tex.release()
+            except Exception:
+                pass
+        self._dynamic_bone_textures.clear()
+        self._mesh_bounds.clear()
+        self._skinned_bounds.clear()
         for obj in (
             self._white_texture,
             self._checker_texture,
@@ -1402,6 +1846,7 @@ class Renderer3D:
             self.skinned_mesh_program,
             self.skinned_shadow_program,
             self.particle_program,
+            self.ui_program,
         ):
             if obj is not None:
                 try:
