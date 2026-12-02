@@ -158,23 +158,38 @@ class TestRuntimePlayer:
         player.stretch_aspect = "keep"
         player.stretch_scale = "fractional"
 
-        # 1. Fullscreen 3D init passes (0, 0) to pygame.display.set_mode
+        # 1. Direct OpenGL fullscreen 3D init (non-Windows) uses borderless desktop fullscreen
+        monkeypatch.setattr("core.player.sys.platform", "linux")
         monkeypatch.setenv("SDL_VIDEODRIVER", "windows")
         set_mode_calls = []
+        desktop_fs_calls = []
         fake_screen = pygame.Surface((1920, 1080))
         monkeypatch.setattr(
             pygame.display,
             "set_mode",
             lambda size, flags=0: set_mode_calls.append((size, flags)) or fake_screen,
         )
+        from pygame._sdl2 import video as _sdl2_video
+        class _FakeWindow:
+            @staticmethod
+            def from_display_module():
+                return type(
+                    "_FakeWindowInst",
+                    (),
+                    {"set_fullscreen": lambda self, desktop=False: desktop_fs_calls.append(desktop)},
+                )()
+
+        monkeypatch.setattr(_sdl2_video, "Window", _FakeWindow)
         monkeypatch.setattr(
             "core.player.Renderer3D.create_from_current_context",
             staticmethod(lambda: object()),
         )
         player.window_fullscreen = True
         player._init_display()
-        assert set_mode_calls[-1][0] == (0, 0)
-        assert set_mode_calls[-1][1] & pygame.FULLSCREEN
+        assert desktop_fs_calls == [True]
+        assert set_mode_calls[-1][1] & pygame.OPENGL
+        assert not (set_mode_calls[-1][1] & pygame.FULLSCREEN)
+        assert not (set_mode_calls[-1][1] & pygame.RESIZABLE)
 
         # 2. _sync_3d_viewport respects fit + keep on wider window (1600x720 -> 1280x720 centered)
         player._create_systems()
@@ -197,3 +212,43 @@ class TestRuntimePlayer:
         assert player.presentation_rect == pygame.Rect(0, 0, 1600, 720)
         assert player.render3d_system.viewport_rect == (0, 0, 1600, 720)
         assert player.render_surface.get_size() == (1600, 720)
+
+    def test_windows_3d_fullscreen_uses_gpu_renderer_and_fbo(self, tmp_path, isolated_runtime_env, monkeypatch):
+        _, scene_path = _create_sample_project(tmp_path)
+        player = RuntimePlayer(str(scene_path), web_mode=False)
+        player._resolve_project_dir()
+        player._read_config()
+        player.use_3d_mode = True
+        player.window_fullscreen = True
+        player.design_width = 1280
+        player.design_height = 720
+        player.stretch_mode = "fit"
+
+        monkeypatch.setattr("core.player.sys.platform", "win32")
+        monkeypatch.setenv("SDL_VIDEODRIVER", "windows")
+
+        gpu_calls = []
+
+        class _FakeGPURenderer:
+            window_size = (1920, 1080)
+
+        monkeypatch.setattr("core.player.GPURenderer.is_available", staticmethod(lambda: True))
+        monkeypatch.setattr(
+            "core.player.GPURenderer.create",
+            staticmethod(lambda **kwargs: gpu_calls.append(kwargs) or _FakeGPURenderer()),
+        )
+        monkeypatch.setattr(
+            "core.player.Renderer3D.create_from_current_context",
+            staticmethod(lambda: pytest.fail("Should not create fullscreen WGL window on Windows")),
+        )
+
+        player._init_display()
+        assert player.renderer_3d is None
+        assert player.gpu_renderer is not None
+        assert gpu_calls and gpu_calls[-1]["fullscreen"] is True
+
+        player._create_systems()
+        player.scene = player._load_scene(str(scene_path))
+        assert player.render3d_system.use_fbo is True
+        assert player.render_surface.get_size() == (1280, 720)
+        assert player._can_render_direct_gpu() is False

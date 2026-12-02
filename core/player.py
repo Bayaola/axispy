@@ -255,9 +255,18 @@ class RuntimePlayer:
                 pass
         return False
 
+    def _use_gpu_for_3d_fullscreen(self) -> bool:
+        return (
+            self.use_3d_mode
+            and self.window_fullscreen
+            and sys.platform == "win32"
+            and os.environ.get("SDL_VIDEODRIVER", "").lower() != "dummy"
+            and GPURenderer.is_available()
+        )
+
     def _should_use_gpu(self) -> bool:
         if self.use_3d_mode:
-            return False
+            return self._use_gpu_for_3d_fullscreen()
         if self.web_mode or not GPURenderer.is_available():
             return False
         if self.gpu_acceleration is not None:
@@ -289,7 +298,11 @@ class RuntimePlayer:
             except Exception as e:
                 _player_logger.warning("Failed to load game icon", path=self.game_icon_path, error=str(e))
 
-        if self.use_3d_mode and os.environ.get("SDL_VIDEODRIVER", "").lower() != "dummy":
+        if (
+            self.use_3d_mode
+            and not self._use_gpu_for_3d_fullscreen()
+            and os.environ.get("SDL_VIDEODRIVER", "").lower() != "dummy"
+        ):
             try:
                 pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
                 pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
@@ -298,12 +311,35 @@ class RuntimePlayer:
                 )
                 pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
                 self.flags = pygame.OPENGL | pygame.DOUBLEBUF
-                if self.window_resizable:
+                if self.window_resizable and not self.window_fullscreen:
                     self.flags |= pygame.RESIZABLE
+
+                def _set_gl_mode(size: tuple[int, int], flags: int):
+                    try:
+                        return pygame.display.set_mode(size, flags, vsync=1)
+                    except (TypeError, pygame.error):
+                        return pygame.display.set_mode(size, flags)
+
                 if self.window_fullscreen:
-                    self.flags |= pygame.FULLSCREEN
-                target_size = (0, 0) if self.window_fullscreen else (self.window_width, self.window_height)
-                self.screen = pygame.display.set_mode(target_size, self.flags)
+                    used_desktop_fs = False
+                    try:
+                        from pygame._sdl2 import video as _sdl2_video
+                        if hasattr(_sdl2_video, "Window") and hasattr(_sdl2_video.Window, "from_display_module"):
+                            self.screen = _set_gl_mode((self.window_width, self.window_height), self.flags)
+                            _sdl2_video.Window.from_display_module().set_fullscreen(desktop=True)
+                            used_desktop_fs = True
+                    except Exception:
+                        used_desktop_fs = False
+                    if not used_desktop_fs:
+                        desktop_sizes = pygame.display.get_desktop_sizes() if hasattr(pygame.display, "get_desktop_sizes") else []
+                        if desktop_sizes and desktop_sizes[0][0] > 0 and desktop_sizes[0][1] > 0:
+                            self.flags |= pygame.NOFRAME
+                            self.screen = _set_gl_mode(desktop_sizes[0], self.flags)
+                        else:
+                            self.flags |= pygame.FULLSCREEN
+                            self.screen = _set_gl_mode((0, 0), self.flags)
+                else:
+                    self.screen = _set_gl_mode((self.window_width, self.window_height), self.flags)
                 if icon_surface is not None:
                     try:
                         pygame.display.set_icon(icon_surface)
@@ -626,6 +662,8 @@ class RuntimePlayer:
         self.render_system.surface = self.render_surface
         self.lighting_system.surface = self.render_surface
         self.ui_system.viewport_size = self.render_surface.get_size()
+        if self.render3d_system is not None and self.render3d_system.use_fbo:
+            self.render3d_system.target_surface = self.render_surface
 
     def _sync_3d_viewport(self):
         if self.renderer_3d is None or self.render3d_system is None:
@@ -644,6 +682,8 @@ class RuntimePlayer:
             self.ui_system.viewport_size = (target_w, target_h)
 
     def _can_render_direct_gpu(self) -> bool:
+        if self.use_3d_mode:
+            return False
         if self.gpu_renderer is None or self.render_system is None or self.scene is None:
             return False
         if self.physics_debug_mode or DebugOverlay.enabled:
