@@ -17,7 +17,12 @@ from core.ecs import Entity, System
 from core.gpu_3d_renderer import Renderer3D
 from core.logger import get_logger
 from core.math3d import Matrix4, Vector3
-from core.ui_raster import build_world_ui_quad, measure_ui_entity, render_ui_entity_surface
+from core.ui_raster import (
+    build_world_ui_quad,
+    get_ui_surface_version,
+    measure_ui_entity,
+    render_ui_entity_surface,
+)
 
 _r3d_sys_logger = get_logger("render3d_system")
 _IDENTITY_PALETTE = [Matrix4.identity()]
@@ -73,33 +78,31 @@ _PARTICLE_CORNER_UV = np.array(
 
 
 def _build_particle_vertices(emitter: ParticleEmitter3D) -> np.ndarray | None:
-    """Expand live particles into the (N, 12) billboard vertex layout."""
-    particles = getattr(emitter, "_particles", None)
-    if not particles:
+    """Expand live particles into the (N*6, 12) billboard vertex layout via vectorized NumPy."""
+    state = getattr(emitter, "_particle_state", None)
+    if state is None:
         return None
-    count = len(particles)
-    corners = np.tile(_PARTICLE_CORNER_UV, (count, 1))  # (count*6, 4)
-    centers = np.empty((count * 6, 3), dtype=np.float32)
-    sizes = np.empty((count * 6, 1), dtype=np.float32)
-    colors = np.empty((count * 6, 4), dtype=np.float32)
-    for i, p in enumerate(particles):
-        life = max(p["lifetime"], 1e-5)
-        t = min(1.0, max(0.0, p["age"] / life))
-        size = p["size0"] + (p["size1"] - p["size0"]) * t
-        c0 = emitter.start_color
-        c1 = emitter.end_color
-        color = tuple(
-            (c0[k] + (c1[k] - c0[k]) * t) / 255.0 for k in range(4)
-        )
-        sl = slice(i * 6, (i + 1) * 6)
-        centers[sl, :] = p["pos"].to_tuple()
-        sizes[sl, 0] = size
-        colors[sl, :] = color
+    count = int(state.get("alive", 0))
+    if count <= 0:
+        return None
+
+    life = np.maximum(state["life"][:count], 1e-5)
+    t = np.clip(state["age"][:count] / life, 0.0, 1.0)
+    s0 = state["size0"][:count]
+    s1 = state["size1"][:count]
+    sizes = s0 + (s1 - s0) * t
+
+    c0 = np.asarray(emitter.start_color, dtype=np.float32) * (1.0 / 255.0)
+    c1 = np.asarray(emitter.end_color, dtype=np.float32) * (1.0 / 255.0)
+    colors = c0 + (c1 - c0) * t[:, None]
+
+    centers = np.column_stack((state["px"][:count], state["py"][:count], state["pz"][:count]))
+
     out = np.empty((count * 6, 12), dtype=np.float32)
-    out[:, 0:3] = centers
-    out[:, 3:7] = corners
-    out[:, 7] = sizes[:, 0]
-    out[:, 8:12] = colors
+    out[:, 0:3] = np.repeat(centers, 6, axis=0)
+    out[:, 3:7] = np.tile(_PARTICLE_CORNER_UV, (count, 1))
+    out[:, 7] = np.repeat(sizes, 6)
+    out[:, 8:12] = np.repeat(colors, 6, axis=0)
     return out
 
 
@@ -430,6 +433,7 @@ class Render3DSystem(System):
         self.interpolation_alpha = 1.0
         self.clear_color: tuple[int, int, int, int] = (33, 33, 45, 255)
         self.viewport_size: tuple[int, int] | None = None
+        self.viewport_rect: tuple[int, int, int, int] | None = None
 
         # Editor camera override when use_camera_components is False
         self.editor_eye = Vector3(0.0, 1.5, 4.0)
@@ -510,6 +514,15 @@ class Render3DSystem(System):
 
     def get_camera_views(self, entities: list[Entity], width: int, height: int) -> list[dict]:
         """Collect active Camera3D views sorted by priority, or fallback to editor/default view."""
+        if self.viewport_rect is not None:
+            base_x, base_y, base_w, base_h = self.viewport_rect
+            base_x = int(base_x)
+            base_y = int(base_y)
+            base_w = max(1, int(base_w))
+            base_h = max(1, int(base_h))
+        else:
+            base_x, base_y, base_w, base_h = 0, 0, max(1, int(width)), max(1, int(height))
+
         views: list[dict] = []
         if self.use_camera_components:
             cameras: list[tuple[int, Camera3D]] = []
@@ -524,10 +537,10 @@ class Render3DSystem(System):
                 cameras.append((cam.priority, cam))
             cameras.sort(key=lambda item: item[0])
             for _, cam in cameras:
-                vx = int(cam.viewport_x * width)
-                vy = int(cam.viewport_y * height)
-                vw = max(1, int(cam.viewport_width * width))
-                vh = max(1, int(cam.viewport_height * height))
+                vx = base_x + int(cam.viewport_x * base_w)
+                vy = base_y + int(cam.viewport_y * base_h)
+                vw = max(1, int(cam.viewport_width * base_w))
+                vh = max(1, int(cam.viewport_height * base_h))
                 aspect = vw / max(1, vh)
                 cam_tr = cam.entity.get_component(Transform3D) if cam.entity is not None else None
                 cam_pos = cam_tr.world_position.to_tuple() if cam_tr is not None else (0.0, 0.0, 0.0)
@@ -543,11 +556,11 @@ class Render3DSystem(System):
                 )
 
         if not views:
-            aspect = width / max(1, height)
+            aspect = base_w / max(1, base_h)
             views.append(
                 {
                     "camera": None,
-                    "viewport": (0, 0, width, height),
+                    "viewport": (base_x, base_y, base_w, base_h),
                     "view": Matrix4.look_at(self.editor_eye, self.editor_target, self.editor_up),
                     "proj": Matrix4.perspective(self.editor_fov, aspect, self.editor_near, self.editor_far),
                     "clear_color": self.clear_color,
@@ -824,6 +837,8 @@ class Render3DSystem(System):
                     if (shadow_max_render_distance > 0.0
                             and not _within_render_distance(center, radius, shadow_cam, shadow_max_render_distance)):
                         continue
+                else:
+                    eff = None
                 renderer.draw_shadow_mesh(
                     model=wm,
                     primitive=mesh.primitive,
@@ -858,12 +873,34 @@ class Render3DSystem(System):
                     bone_cache_key=bone_key,
                 )
 
+        # Rasterize world-space UI surfaces once per frame (not per camera view).
+        ui3d_surfs = {}
+        for ui_entity, _ui_model, _ui_center, _ui_radius in ui3d_draws:
+            surf = render_ui_entity_surface(ui_entity)
+            if surf is not None:
+                ui3d_surfs[id(ui_entity)] = (surf, get_ui_surface_version(ui_entity))
+
         primary_clear = views[0]["clear_color"] if views else self.clear_color
-        renderer.begin_target(width, height, clear_color=primary_clear, use_fbo=self.use_fbo)
+        has_subrect = (
+            self.viewport_rect is not None
+            and tuple(int(v) for v in self.viewport_rect) != (0, 0, width, height)
+        )
+        if has_subrect:
+            renderer.begin_target(width, height, clear_color=(0, 0, 0, 255), use_fbo=self.use_fbo)
+            px, py, pw, ph = (int(v) for v in self.viewport_rect)
+            gl_py = height - (py + ph)
+            sx0 = max(0, px)
+            sy0 = max(0, gl_py)
+            sx1 = min(width, px + pw)
+            sy1 = min(height, gl_py + ph)
+            renderer.set_scissor((sx0, sy0, max(0, sx1 - sx0), max(0, sy1 - sy0)))
+            renderer.clear_target(primary_clear)
+        else:
+            renderer.begin_target(width, height, clear_color=primary_clear, use_fbo=self.use_fbo)
 
         for view_info in views:
             vx, vy, vw, vh = view_info["viewport"]
-            gl_y = max(0, height - (vy + vh))
+            gl_y = height - (vy + vh)
             renderer.set_viewport(vx, gl_y, vw, vh)
             view_mat = view_info["view"]
             proj_mat = view_info["proj"]
@@ -920,6 +957,14 @@ class Render3DSystem(System):
                     transparent_meshes.append(entry)
                 else:
                     opaque_meshes.append(entry)
+
+            if len(opaque_meshes) > 1:
+                opaque_meshes.sort(
+                    key=lambda e: (
+                        ((e[4]["mesh_path"] if e[4] is not None else e[0].mesh_path) or e[0].primitive or ""),
+                        id(e[4]["texture_surface"] if e[4] is not None else e[0].get_texture_surface()),
+                    )
+                )
 
             for mesh, tr, wm, _center, eff in opaque_meshes:
                 if eff is not None and eff.get("impostor"):
@@ -1095,13 +1140,15 @@ class Render3DSystem(System):
                     continue
                 if not frustum.contains(ui_center, ui_radius):
                     continue
-                surf = render_ui_entity_surface(ui_entity)
-                if surf is None:
+                ui_entry = ui3d_surfs.get(id(ui_entity))
+                if ui_entry is None:
                     continue
+                surf, ui_ver = ui_entry
                 renderer.draw_ui_quad(
                     ui_model, view_mat, proj_mat,
                     texture_surface=surf,
                     cache_key=ui_entity,
+                    version=ui_ver,
                 )
 
             if self.show_editor_grid:
@@ -1133,6 +1180,9 @@ class Render3DSystem(System):
                         proj_mat,
                         depth_test=True,
                     )
+
+        if has_subrect:
+            renderer.set_scissor(None)
 
         if self.use_fbo and self.target_surface is not None:
             self.last_frame_rgb = renderer.read_fbo_to_surface(

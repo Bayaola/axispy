@@ -687,6 +687,9 @@ class MainWindow(QMainWindow):
     def create_empty_entity(self):
         entity = self.scene.world.create_entity("New Entity")
         self._add_default_transform(entity)
+        if hasattr(self, "undo_manager"):
+            from editor.undo_manager import CreateEntitiesCommand
+            self.undo_manager.push(CreateEntitiesCommand(self.scene.world, [entity]))
         self.hierarchy_dock.refresh()
         self.viewport.mark_dirty()
 
@@ -777,6 +780,9 @@ class MainWindow(QMainWindow):
             entity.name = self.hierarchy_dock.get_unique_name(entity.name, entity.parent)
         except Exception:
             pass
+        if hasattr(self, "undo_manager"):
+            from editor.undo_manager import CreateEntitiesCommand
+            self.undo_manager.push(CreateEntitiesCommand(self.scene.world, [entity]))
         self.hierarchy_dock.refresh()
         self.hierarchy_dock.select_entity(entity)
         self.on_entity_selected()
@@ -817,6 +823,9 @@ class MainWindow(QMainWindow):
             )
         except Exception:
             pass
+        if hasattr(self, "undo_manager"):
+            from editor.undo_manager import CreateEntitiesCommand
+            self.undo_manager.push(CreateEntitiesCommand(self.scene.world, [entity]))
         self.hierarchy_dock.refresh()
         self.hierarchy_dock.select_entity(entity)
         self.on_entity_selected()

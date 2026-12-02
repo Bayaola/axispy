@@ -139,10 +139,11 @@ class Physics3DSystem(System):
     COLLIDER_TYPES = (BoxCollider3D, SphereCollider3D, CapsuleCollider3D, MeshCollider3D)
     required_components = (Transform3D,) + COLLIDER_TYPES
 
-    def __init__(self, gravity=None, cell_size: float = 4.0):
+    def __init__(self, gravity=None, cell_size: float = 4.0, solver_iterations: int = 4):
         super().__init__()
         self.gravity = gravity if gravity is not None else Vector3(0.0, -9.81, 0.0)
         self.cell_size = max(0.5, float(cell_size))
+        self.solver_iterations = max(1, int(solver_iterations))
         self._bodies: list[_Body3D] = []
         self._body_map: dict[Entity, _Body3D] = {}
         self._active_contacts: set = set()
@@ -150,6 +151,10 @@ class Physics3DSystem(System):
         self._last_physics_version: int = -1
         self._mesh_bounds_cache: OrderedDict[str, Vector3] = OrderedDict()
         self._mesh_bounds_cache_max: int = 128
+        self._grid: dict[tuple[int, int, int], list[int]] = {}
+        self._large_bodies: list[int] = []
+        self._grid_dirty: bool = True
+        self._max_cells_per_body: int = 64
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -159,6 +164,9 @@ class Physics3DSystem(System):
         self._bodies = []
         self._body_map = {}
         self._last_physics_version = -1
+        self._grid.clear()
+        self._large_bodies.clear()
+        self._grid_dirty = True
 
     def reset(self):
         """Clear runtime contact state (call on scene change)."""
@@ -246,6 +254,7 @@ class Physics3DSystem(System):
         self._body_map = body_map
         self._last_world_ref = self.world
         self._last_physics_version = getattr(self.world, "_physics_cache_version", -1) if self.world else -1
+        self._grid_dirty = True
         return bodies
 
     def _get_bodies(self, entities: list[Entity]) -> tuple[list[_Body3D], dict[Entity, _Body3D]]:
@@ -253,9 +262,11 @@ class Physics3DSystem(System):
             self._collect_bodies(entities)
         return self._bodies, self._body_map
 
-    def _sync_shapes(self, bodies: list[_Body3D]):
+    def _sync_shapes(self, bodies: list[_Body3D], include_static: bool = True):
         """Refresh world-space transform + collider shape for every body."""
         for body in bodies:
+            if not include_static and body.is_static:
+                continue
             tr = body.transform
             wm = tr.world_matrix
             body.world_pos = Vector3(float(wm._m[0, 3]), float(wm._m[1, 3]), float(wm._m[2, 3]))
@@ -434,9 +445,9 @@ class Physics3DSystem(System):
                 accel = accel + (rb.force / rb.mass)
                 vel = vel + accel * dt
                 if rb.linear_damping > 0.0:
-                    vel = vel * max(0.0, 1.0 - rb.linear_damping * dt)
+                    vel = vel * math.exp(-rb.linear_damping * dt)
                 if not rb.freeze_rotation and rb.angular_damping > 0.0:
-                    ang = ang * max(0.0, 1.0 - rb.angular_damping * dt)
+                    ang = ang * math.exp(-rb.angular_damping * dt)
                 if rb.freeze_rotation:
                     ang = Vector3.zero()
                 else:
@@ -484,9 +495,11 @@ class Physics3DSystem(System):
     # Broadphase
     # ------------------------------------------------------------------
 
-    def _broadphase_pairs(self, bodies: list[_Body3D]) -> list[tuple[_Body3D, _Body3D]]:
+    def _rebuild_spatial_grid(self, bodies: list[_Body3D]):
         cell = self.cell_size
         grid: dict[tuple[int, int, int], list[int]] = {}
+        large: list[int] = []
+        max_cells = self._max_cells_per_body
         for i, body in enumerate(bodies):
             mn, mx = body.aabb_min, body.aabb_max
             x0 = int(math.floor(mn.x / cell))
@@ -495,10 +508,25 @@ class Physics3DSystem(System):
             x1 = int(math.floor(mx.x / cell))
             y1 = int(math.floor(mx.y / cell))
             z1 = int(math.floor(mx.z / cell))
+            if (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > max_cells:
+                large.append(i)
+                continue
             for cx in range(x0, x1 + 1):
                 for cy in range(y0, y1 + 1):
                     for cz in range(z0, z1 + 1):
                         grid.setdefault((cx, cy, cz), []).append(i)
+        self._grid = grid
+        self._large_bodies = large
+        self._grid_dirty = False
+
+    def _ensure_spatial_grid(self, bodies: list[_Body3D]):
+        if self._grid_dirty:
+            self._rebuild_spatial_grid(bodies)
+
+    def _broadphase_pairs(self, bodies: list[_Body3D]) -> list[tuple[_Body3D, _Body3D]]:
+        self._ensure_spatial_grid(bodies)
+        grid = self._grid
+        large = self._large_bodies
 
         seen: set[tuple[int, int]] = set()
         pairs: list[tuple[_Body3D, _Body3D]] = []
@@ -513,7 +541,28 @@ class Physics3DSystem(System):
                     if key in seen:
                         continue
                     bb = bodies[ib]
-                    # AABB overlap reject
+                    if ba.is_static and bb.is_static:
+                        continue
+                    if (ba.aabb_max.x < bb.aabb_min.x or ba.aabb_min.x > bb.aabb_max.x
+                            or ba.aabb_max.y < bb.aabb_min.y or ba.aabb_min.y > bb.aabb_max.y
+                            or ba.aabb_max.z < bb.aabb_min.z or ba.aabb_min.z > bb.aabb_max.z):
+                        continue
+                    seen.add(key)
+                    pairs.append((ba, bb))
+
+        if large:
+            num_bodies = len(bodies)
+            for ia in large:
+                ba = bodies[ia]
+                for ib in range(num_bodies):
+                    if ia == ib:
+                        continue
+                    key = (ia, ib) if ia < ib else (ib, ia)
+                    if key in seen:
+                        continue
+                    bb = bodies[ib]
+                    if ba.is_static and bb.is_static:
+                        continue
                     if (ba.aabb_max.x < bb.aabb_min.x or ba.aabb_min.x > bb.aabb_max.x
                             or ba.aabb_max.y < bb.aabb_min.y or ba.aabb_min.y > bb.aabb_max.y
                             or ba.aabb_max.z < bb.aabb_min.z or ba.aabb_min.z > bb.aabb_max.z):
@@ -832,7 +881,7 @@ class Physics3DSystem(System):
 
         ra = a.rigidbody if a.is_dynamic else None
         rb = b.rigidbody if b.is_dynamic else None
-        e = min(
+        e = max(
             (getattr(ra, "restitution", 0.0) if ra else 0.0),
             (getattr(rb, "restitution", 0.0) if rb else 0.0),
         )
@@ -899,15 +948,17 @@ class Physics3DSystem(System):
             self._active_contacts.clear()
             return
 
-        # Integrate velocities into world transforms, then refresh shapes.
-        self._sync_shapes(bodies)
+        # Integrate velocities into world transforms, then refresh non-static shapes.
+        self._sync_shapes(bodies, include_static=True)
         self._integrate(dt, bodies)
-        self._sync_shapes(bodies)
+        self._sync_shapes(bodies, include_static=False)
+        self._rebuild_spatial_grid(bodies)
 
         current_contacts: set[tuple[int, int]] = set()
         contact_info: dict[tuple[int, int], dict] = {}
         id_to_entity = {e.id: e for e in entities}
 
+        active_resolve_pairs: list[tuple[_Body3D, _Body3D]] = []
         for a, b in self._broadphase_pairs(bodies):
             # Mask filter (same semantics as 2D physics)
             if not (a.category_mask & b.collision_mask) or not (b.category_mask & a.collision_mask):
@@ -923,6 +974,14 @@ class Physics3DSystem(System):
             if a.is_trigger or b.is_trigger:
                 continue
             self._resolve_contact(a, b, contact)
+            active_resolve_pairs.append((a, b))
+
+        if self.solver_iterations > 1 and len(active_resolve_pairs) > 1:
+            for _ in range(1, self.solver_iterations):
+                for a, b in active_resolve_pairs:
+                    c2 = self._generate_contact(a, b)
+                    if c2 is not None:
+                        self._resolve_contact(a, b, c2)
 
         # Write corrected world positions back into entity transforms
         for body in bodies:
@@ -1009,14 +1068,9 @@ class Physics3DSystem(System):
         """
         if len(bodies) <= 32 or max_distance == float("inf"):
             return bodies
+        self._ensure_spatial_grid(bodies)
         cell = self.cell_size
-        grid: dict[tuple[int, int, int], list[int]] = {}
-        for i, body in enumerate(bodies):
-            mn, mx = body.aabb_min, body.aabb_max
-            for cx in range(int(math.floor(mn.x / cell)), int(math.floor(mx.x / cell)) + 1):
-                for cy in range(int(math.floor(mn.y / cell)), int(math.floor(mx.y / cell)) + 1):
-                    for cz in range(int(math.floor(mn.z / cell)), int(math.floor(mx.z / cell)) + 1):
-                        grid.setdefault((cx, cy, cz), []).append(i)
+        grid = self._grid
 
         ex = origin.x + direction.x * max_distance
         ey = origin.y + direction.y * max_distance
@@ -1044,6 +1098,10 @@ class Physics3DSystem(System):
 
         seen: set[int] = set()
         result: list[_Body3D] = []
+        for i in self._large_bodies:
+            if i not in seen:
+                seen.add(i)
+                result.append(bodies[i])
         for _ in range(200000):
             for i in grid.get((cx, cy, cz), ()):
                 if i not in seen:
@@ -1205,6 +1263,32 @@ class Physics3DSystem(System):
             normal = delta / dist
         return {"point": seg_pt + normal * body.radius, "normal": normal, "distance": t}
 
+    def _query_aabb_candidates(self, bodies: list[_Body3D], q_min: Vector3, q_max: Vector3):
+        if len(bodies) <= 32:
+            return bodies
+        self._ensure_spatial_grid(bodies)
+        cell = self.cell_size
+        x0 = int(math.floor(q_min.x / cell))
+        y0 = int(math.floor(q_min.y / cell))
+        z0 = int(math.floor(q_min.z / cell))
+        x1 = int(math.floor(q_max.x / cell))
+        y1 = int(math.floor(q_max.y / cell))
+        z1 = int(math.floor(q_max.z / cell))
+        grid = self._grid
+        seen: set[int] = set()
+        candidates: list[_Body3D] = []
+        for i in self._large_bodies:
+            seen.add(i)
+            candidates.append(bodies[i])
+        for cx in range(x0, x1 + 1):
+            for cy in range(y0, y1 + 1):
+                for cz in range(z0, z1 + 1):
+                    for i in grid.get((cx, cy, cz), ()):
+                        if i not in seen:
+                            seen.add(i)
+                            candidates.append(bodies[i])
+        return candidates
+
     def overlap_sphere(self, center, radius: float,
                        category_mask: int = 0xFFFFFFFF) -> list[Entity]:
         """Return entities whose colliders overlap a world-space sphere."""
@@ -1214,7 +1298,7 @@ class Physics3DSystem(System):
         results: list[Entity] = []
         probe_min = Vector3(c.x - r, c.y - r, c.z - r)
         probe_max = Vector3(c.x + r, c.y + r, c.z + r)
-        for body in bodies:
+        for body in self._query_aabb_candidates(bodies, probe_min, probe_max):
             if not (body.category_mask & category_mask):
                 continue
             if (body.aabb_max.x < probe_min.x or body.aabb_min.x > probe_max.x
@@ -1235,7 +1319,7 @@ class Physics3DSystem(System):
         results: list[Entity] = []
         q_min = Vector3(c.x - h.x, c.y - h.y, c.z - h.z)
         q_max = Vector3(c.x + h.x, c.y + h.y, c.z + h.z)
-        for body in bodies:
+        for body in self._query_aabb_candidates(bodies, q_min, q_max):
             if not (body.category_mask & category_mask):
                 continue
             if (body.aabb_max.x < q_min.x or body.aabb_min.x > q_max.x

@@ -187,46 +187,75 @@ class PhysicsSystem(System):
             ]
 
     def _get_local_polygon_decomp(self, polygon: PolygonCollider2D, scale_x: float, scale_y: float, total_rot: float):
-        """Return cached (local_pts, local_convex_parts, local_cx, local_cy, min_lx, min_ly, max_lx, max_ly)."""
+        """Return (local_pts, local_convex_parts, local_cx, local_cy, min_lx, min_ly, max_lx, max_ly).
+
+        Ear-clipping decomposition is cached in unrotated local space so continuously
+        rotating concave polygons never re-run O(V^3) triangulation.
+        """
         pts_key = tuple((float(p.x), float(p.y)) for p in polygon.points)
-        key = (pts_key, float(scale_x), float(scale_y), round(float(total_rot) % 360.0, 4))
-        cached = self._polygon_decomp_cache.get(key)
-        if cached is not None:
-            self._polygon_decomp_cache.move_to_end(key)
-            return cached
-
-        if abs(total_rot) < 0.001 or abs(total_rot - 360.0) < 0.001:
-            local_pts = [Vector2(px * scale_x, py * scale_y) for px, py in pts_key]
+        sx_f = float(scale_x)
+        sy_f = float(scale_y)
+        base_key = (pts_key, sx_f, sy_f)
+        base_cached = self._polygon_decomp_cache.get(base_key)
+        if base_cached is not None:
+            self._polygon_decomp_cache.move_to_end(base_key)
         else:
-            rad = math.radians(total_rot)
-            cos_a = math.cos(rad)
-            sin_a = math.sin(rad)
-            local_pts = []
-            for px, py in pts_key:
-                sx = px * scale_x
-                sy = py * scale_y
-                local_pts.append(Vector2((sx * cos_a) - (sy * sin_a), (sx * sin_a) + (sy * cos_a)))
+            base_pts = [Vector2(px * sx_f, py * sy_f) for px, py in pts_key]
+            base_convex_parts = self._decompose_polygon(base_pts)
+            base_center = self._compute_polygon_center(base_pts)
+            min_lx = min(p.x for p in base_pts)
+            min_ly = min(p.y for p in base_pts)
+            max_lx = max(p.x for p in base_pts)
+            max_ly = max(p.y for p in base_pts)
+            base_cached = (
+                base_pts,
+                base_convex_parts,
+                base_center.x,
+                base_center.y,
+                min_lx,
+                min_ly,
+                max_lx,
+                max_ly,
+            )
+            self._polygon_decomp_cache[base_key] = base_cached
+            if len(self._polygon_decomp_cache) > self._polygon_decomp_cache_max:
+                self._polygon_decomp_cache.popitem(last=False)
 
-        local_convex_parts = self._decompose_polygon(local_pts)
-        local_center = self._compute_polygon_center(local_pts)
+        rot_mod = float(total_rot) % 360.0
+        if rot_mod < 0.001 or abs(rot_mod - 360.0) < 0.001:
+            return base_cached
+
+        rad = math.radians(rot_mod)
+        cos_a = math.cos(rad)
+        sin_a = math.sin(rad)
+        base_pts, base_parts, base_cx, base_cy, _, _, _, _ = base_cached
+        local_pts = [
+            Vector2((p.x * cos_a) - (p.y * sin_a), (p.x * sin_a) + (p.y * cos_a))
+            for p in base_pts
+        ]
+        local_convex_parts = [
+            [
+                Vector2((p.x * cos_a) - (p.y * sin_a), (p.x * sin_a) + (p.y * cos_a))
+                for p in part
+            ]
+            for part in base_parts
+        ]
+        local_cx = (base_cx * cos_a) - (base_cy * sin_a)
+        local_cy = (base_cx * sin_a) + (base_cy * cos_a)
         min_lx = min(p.x for p in local_pts)
         min_ly = min(p.y for p in local_pts)
         max_lx = max(p.x for p in local_pts)
         max_ly = max(p.y for p in local_pts)
-        result = (
+        return (
             local_pts,
             local_convex_parts,
-            local_center.x,
-            local_center.y,
+            local_cx,
+            local_cy,
             min_lx,
             min_ly,
             max_lx,
             max_ly,
         )
-        self._polygon_decomp_cache[key] = result
-        if len(self._polygon_decomp_cache) > self._polygon_decomp_cache_max:
-            self._polygon_decomp_cache.popitem(last=False)
-        return result
 
     def _sync_body_entry(self, entry: dict, group_sig_changed: bool) -> bool:
         """Synchronize an entity's cached _Body in-place. Returns True if AABB changed."""
@@ -445,6 +474,10 @@ class PhysicsSystem(System):
                 if not other_body:
                     continue
 
+                o_min_x, o_min_y, o_max_x, o_max_y = other_body.aabb
+                if max_x < o_min_x or min_x > o_max_x or max_y < o_min_y or min_y > o_max_y:
+                    continue
+
                 contact = self._check_collision(body, other_body)
                 if not contact:
                     continue
@@ -537,7 +570,7 @@ class PhysicsSystem(System):
             rigidbody.velocity.y += acceleration.y * dt
 
             if rigidbody.linear_damping > 0.0:
-                damping_factor = max(0.0, 1.0 - rigidbody.linear_damping * dt)
+                damping_factor = math.exp(-rigidbody.linear_damping * dt)
                 rigidbody.velocity.x *= damping_factor
                 rigidbody.velocity.y *= damping_factor
 
@@ -548,7 +581,7 @@ class PhysicsSystem(System):
                     angular_acceleration = rigidbody.torque / rigidbody.mass
                     rigidbody.angular_velocity += angular_acceleration * dt
                 if rigidbody.angular_damping > 0.0:
-                    angular_damping_factor = max(0.0, 1.0 - rigidbody.angular_damping * dt)
+                    angular_damping_factor = math.exp(-rigidbody.angular_damping * dt)
                     rigidbody.angular_velocity *= angular_damping_factor
 
             transform.x += rigidbody.velocity.x * dt
@@ -1121,7 +1154,7 @@ class PhysicsSystem(System):
             restitution_values.append(rigidbody_a.elasticity)
         if rigidbody_b:
             restitution_values.append(rigidbody_b.elasticity)
-        restitution = min(restitution_values) if restitution_values else 0.0
+        restitution = max(restitution_values) if restitution_values else 0.0
 
         total_inverse_mass = inv_mass_a + inv_mass_b
         if penetration > 0.0:
@@ -1318,7 +1351,6 @@ class PhysicsSystem(System):
         if mag < 1e-12:
             return []
         d = Vector2(direction.x / mag, direction.y / mag)
-        end = Vector2(origin.x + d.x * max_distance, origin.y + d.y * max_distance)
 
         bodies, body_map = self._get_bodies(self.world.entities if self.world else [])
 
@@ -1363,13 +1395,25 @@ class PhysicsSystem(System):
 
     def _ray_grid_entities(self, origin: Vector2, d: Vector2, max_distance: float):
         """Yield entities in grid cells traversed by the ray (Amanatides-Woo DDA)."""
+        cells = self.grid.cells
+        if not cells:
+            return
         cs = self.grid.cell_size
         cx = int(math.floor(origin.x / cs))
         cy = int(math.floor(origin.y / cs))
-        ex = origin.x + d.x * max_distance
-        ey = origin.y + d.y * max_distance
-        tcx = int(math.floor(ex / cs))
-        tcy = int(math.floor(ey / cs))
+
+        finite_dist = math.isfinite(max_distance)
+        if finite_dist:
+            ex = origin.x + d.x * max_distance
+            ey = origin.y + d.y * max_distance
+            tcx = int(math.floor(ex / cs))
+            tcy = int(math.floor(ey / cs))
+        else:
+            tcx = tcy = 0
+            xs = [k[0] for k in cells]
+            ys = [k[1] for k in cells]
+            min_cx, max_cx = min(xs), max(xs)
+            min_cy, max_cy = min(ys), max(ys)
 
         step_x = 1 if d.x > 1e-12 else (-1 if d.x < -1e-12 else 0)
         step_y = 1 if d.y > 1e-12 else (-1 if d.y < -1e-12 else 0)
@@ -1389,16 +1433,20 @@ class PhysicsSystem(System):
         t_delta_y = cs / abs(d.y) if abs(d.y) > 1e-12 else float("inf")
 
         seen: set[Entity] = set()
-        cells = self.grid.cells
         # Safety bound on traversed cells for degenerate/huge max_distance.
         for _ in range(100000):
+            if not finite_dist:
+                if (step_x > 0 and cx > max_cx) or (step_x < 0 and cx < min_cx) or (step_x == 0 and (cx < min_cx or cx > max_cx)):
+                    break
+                if (step_y > 0 and cy > max_cy) or (step_y < 0 and cy < min_cy) or (step_y == 0 and (cy < min_cy or cy > max_cy)):
+                    break
             bucket = cells.get((cx, cy))
             if bucket:
                 for entity in bucket:
                     if entity not in seen:
                         seen.add(entity)
                         yield entity
-            if cx == tcx and cy == tcy:
+            if finite_dist and cx == tcx and cy == tcy:
                 break
             if t_max_x < t_max_y:
                 cx += step_x
@@ -1461,25 +1509,31 @@ class PhysicsSystem(System):
             ty_min = min(ty1, ty2)
             ty_max = max(ty1, ty2)
 
-        t_enter = max(tx_min, ty_min)
+        if tx_min > ty_min:
+            t_enter = tx_min
+            enter_axis = 0
+        else:
+            t_enter = ty_min
+            enter_axis = 1
         t_exit = min(tx_max, ty_max)
         if t_enter > t_exit or t_exit < 0:
             return None
-        t = t_enter if t_enter >= 0 else t_exit
+        if t_enter >= 0:
+            t = t_enter
+            if enter_axis == 0:
+                normal = Vector2(-1.0, 0.0) if d.x > 0 else Vector2(1.0, 0.0)
+            else:
+                normal = Vector2(0.0, -1.0) if d.y > 0 else Vector2(0.0, 1.0)
+        else:
+            t = t_exit
+            if tx_max < ty_max:
+                normal = Vector2(1.0, 0.0) if d.x > 0 else Vector2(-1.0, 0.0)
+            else:
+                normal = Vector2(0.0, 1.0) if d.y > 0 else Vector2(0.0, -1.0)
         if t > max_dist:
             return None
         px = origin.x + d.x * t
         py = origin.y + d.y * t
-        # Compute normal from which face was hit
-        eps = 1e-4
-        if abs(px - min_x) < eps:
-            normal = Vector2(-1, 0)
-        elif abs(px - max_x) < eps:
-            normal = Vector2(1, 0)
-        elif abs(py - min_y) < eps:
-            normal = Vector2(0, -1)
-        else:
-            normal = Vector2(0, 1)
         return {"point": Vector2(px, py), "normal": normal, "distance": t}
 
     def _ray_polygon(self, origin: Vector2, d: Vector2, max_dist: float,

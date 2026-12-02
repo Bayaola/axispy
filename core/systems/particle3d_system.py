@@ -48,37 +48,50 @@ class Particle3DSystem(System):
             emitter._pending_bursts -= 1
 
         # Continuous emission
+        state = emitter._ensure_state()
         if emitter.emitting and emitter.emission_rate > 0.0:
             emitter._rate_carry += emitter.emission_rate * dt
             while emitter._rate_carry >= 1.0:
                 emitter._rate_carry -= 1.0
-                if len(emitter._particles) >= emitter.max_particles:
+                if state["alive"] >= state["max"]:
                     emitter._rate_carry = 0.0
                     break
                 emitter.emit_now(origin, rot)
 
-        # Integrate particles (world-space simulation)
+        # Integrate particles (vectorized NumPy SoA in world space)
+        alive = state["alive"]
+        if alive <= 0:
+            return
+        age = state["age"][:alive]
+        life = state["life"][:alive]
+        age += dt
+        keep = age < life
+        if not keep.all():
+            new_alive = int(keep.sum())
+            if new_alive == 0:
+                state["alive"] = 0
+                return
+            for k in ("px", "py", "pz", "vx", "vy", "vz", "age", "life", "size0", "size1"):
+                arr = state[k]
+                arr[:new_alive] = arr[:alive][keep]
+            alive = new_alive
+            state["alive"] = alive
+
         gravity = emitter.gravity
-        damping = emitter.damping
-        damping_factor = max(0.0, 1.0 - damping * dt)
-        alive = emitter._particles
-        i = 0
-        while i < len(alive):
-            p = alive[i]
-            p["age"] += dt
-            if p["age"] >= p["lifetime"]:
-                alive[i] = alive[-1]
-                alive.pop()
-                continue
-            vel = p["vel"]
-            vel.x += gravity.x * dt
-            vel.y += gravity.y * dt
-            vel.z += gravity.z * dt
-            vel.x *= damping_factor
-            vel.y *= damping_factor
-            vel.z *= damping_factor
-            pos = p["pos"]
-            pos.x += vel.x * dt
-            pos.y += vel.y * dt
-            pos.z += vel.z * dt
-            i += 1
+        damping_factor = max(0.0, 1.0 - emitter.damping * dt)
+        vx = state["vx"][:alive]
+        vy = state["vy"][:alive]
+        vz = state["vz"][:alive]
+        if gravity.x != 0.0:
+            vx += gravity.x * dt
+        if gravity.y != 0.0:
+            vy += gravity.y * dt
+        if gravity.z != 0.0:
+            vz += gravity.z * dt
+        if damping_factor != 1.0:
+            vx *= damping_factor
+            vy *= damping_factor
+            vz *= damping_factor
+        state["px"][:alive] += vx * dt
+        state["py"][:alive] += vy * dt
+        state["pz"][:alive] += vz * dt

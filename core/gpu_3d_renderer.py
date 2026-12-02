@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import math
 import os
+import struct
 import weakref
 import numpy as np
 import pygame
@@ -1094,11 +1095,11 @@ class Renderer3D:
             self.ctx.disable(moderngl.CULL_FACE)
             return
         self.ctx.enable(moderngl.CULL_FACE)
-        m = model._m
+        d = model._d
         det = (
-            float(m[0, 0]) * (float(m[1, 1]) * float(m[2, 2]) - float(m[1, 2]) * float(m[2, 1]))
-            - float(m[0, 1]) * (float(m[1, 0]) * float(m[2, 2]) - float(m[1, 2]) * float(m[2, 0]))
-            + float(m[0, 2]) * (float(m[1, 0]) * float(m[2, 1]) - float(m[1, 1]) * float(m[2, 0]))
+            d[0] * (d[5] * d[10] - d[6] * d[9])
+            - d[1] * (d[4] * d[10] - d[6] * d[8])
+            + d[2] * (d[4] * d[9] - d[5] * d[8])
         )
         self.ctx.front_face = "cw" if det < 0.0 else "ccw"
 
@@ -1285,6 +1286,20 @@ class Renderer3D:
     def set_viewport(self, x: int, y: int, width: int, height: int) -> None:
         self.ctx.viewport = (int(x), int(y), max(1, int(width)), max(1, int(height)))
 
+    def set_scissor(self, rect: tuple[int, int, int, int] | None) -> None:
+        if rect is None:
+            self.ctx.scissor = None
+            return
+        x, y, w, h = rect
+        self.ctx.scissor = (int(x), int(y), max(0, int(w)), max(0, int(h)))
+
+    def clear_target(self, clear_color: tuple[int, int, int, int] = (33, 33, 45, 255)) -> None:
+        r = clear_color[0] / 255.0
+        g = clear_color[1] / 255.0
+        b = clear_color[2] / 255.0
+        a = (clear_color[3] / 255.0) if len(clear_color) >= 4 else 1.0
+        self.ctx.clear(r, g, b, a, depth=1.0)
+
     def set_view_projection(self, view: Matrix4, proj: Matrix4) -> None:
         """Set the per-view view/projection matrices and fixed texture units.
 
@@ -1302,30 +1317,24 @@ class Renderer3D:
             prog["u_shadow_map"].value = 1
         self._shadow_depth.use(location=1)
 
-    @staticmethod
-    def _normal_matrix_bytes(model: Matrix4) -> bytes:
-        """Return column-major float32 bytes for the inverse-transpose 3x3 of *model*.
+    _NORMAL_MAT_STRUCT = struct.Struct("<9f")
+    _IDENTITY_NORMAL_BYTES = struct.pack("<9f", 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 
-        Used to transform normals correctly under non-uniform scaling. Computed
-        once per draw on the CPU rather than per-vertex in the shader.
-        """
-        m = model._m
-        # Inverse-transpose of the upper 3x3: inv = adjugate/det, but for a
-        # pure rotation*scale matrix we can use the closed form:
-        #   (M^-1)^T = (M^T)^-1
-        # For a general 4x4, compute the 3x3 inverse-transpose directly.
-        a00, a01, a02 = float(m[0, 0]), float(m[0, 1]), float(m[0, 2])
-        a10, a11, a12 = float(m[1, 0]), float(m[1, 1]), float(m[1, 2])
-        a20, a21, a22 = float(m[2, 0]), float(m[2, 1]), float(m[2, 2])
+    @classmethod
+    def _normal_matrix_bytes(cls, model: Matrix4) -> bytes:
+        """Return column-major float32 bytes for the inverse-transpose 3x3 of *model*."""
+        d = model._d
+        a00, a01, a02 = d[0], d[1], d[2]
+        a10, a11, a12 = d[4], d[5], d[6]
+        a20, a21, a22 = d[8], d[9], d[10]
         det = (
             a00 * (a11 * a22 - a12 * a21)
             - a01 * (a10 * a22 - a12 * a20)
             + a02 * (a10 * a21 - a11 * a20)
         )
         if abs(det) < 1e-12:
-            return np.eye(3, dtype=np.float32).T.tobytes()
+            return cls._IDENTITY_NORMAL_BYTES
         inv_det = 1.0 / det
-        # Inverse of the 3x3 (row-major), then transpose for column-major upload
         n00 = (a11 * a22 - a12 * a21) * inv_det
         n01 = (a02 * a21 - a01 * a22) * inv_det
         n02 = (a01 * a12 - a02 * a11) * inv_det
@@ -1335,11 +1344,9 @@ class Renderer3D:
         n20 = (a10 * a21 - a11 * a20) * inv_det
         n21 = (a01 * a20 - a00 * a21) * inv_det
         n22 = (a00 * a11 - a01 * a10) * inv_det
-        # Column-major order for GLSL mat3
-        return np.array(
-            [n00, n10, n20, n01, n11, n21, n02, n12, n22],
-            dtype=np.float32,
-        ).tobytes()
+        return cls._NORMAL_MAT_STRUCT.pack(
+            n00, n10, n20, n01, n11, n21, n02, n12, n22
+        )
 
     @staticmethod
     def _compute_bounding_sphere(positions) -> tuple[float, float, float, float]:
@@ -1592,6 +1599,7 @@ class Renderer3D:
         prog["u_tex"].value = 0
 
         self.ctx.enable(moderngl.DEPTH_TEST)
+        self.ctx.depth_mask = False
         self.ctx.disable(moderngl.CULL_FACE)
         self.ctx.enable(moderngl.BLEND)
         if additive:
@@ -1599,6 +1607,7 @@ class Renderer3D:
         else:
             self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
         self._particle_vao.render(moderngl.TRIANGLES, vertices=len(arr))
+        self.ctx.depth_mask = True
         self.ctx.disable(moderngl.BLEND)
 
     def draw_lines(
@@ -1634,8 +1643,8 @@ class Renderer3D:
         self.ctx.disable(moderngl.CULL_FACE)
         self._line_vao.render(moderngl.LINES, vertices=len(arr))
 
-    def get_texture_dynamic(self, surface: pygame.Surface, cache_key) -> object:
-        """Return a texture for *surface* that is re-uploaded every call.
+    def get_texture_dynamic(self, surface: pygame.Surface, cache_key, version: int | None = None) -> object:
+        """Return a texture for *surface* that is re-uploaded when *version* changes.
 
         Unlike ``get_texture`` (which caches permanently by surface id), this
         is for surfaces whose pixels change per-frame, e.g. rasterized UI.
@@ -1644,11 +1653,16 @@ class Renderer3D:
         w, h = surface.get_size()
         key = (cache_key, w, h)
         cached = self._dynamic_textures.get(key)
-        raw = pygame.image.tobytes(surface, "RGBA", True)
         if cached is not None:
-            tex, cw, ch = cached
+            tex, cw, ch = cached[0], cached[1], cached[2]
+            prev_ver = cached[3] if len(cached) >= 4 else None
             if (cw, ch) == (w, h):
+                if version is not None and prev_ver == version:
+                    self._dynamic_textures.move_to_end(key)
+                    return tex
+                raw = pygame.image.tobytes(surface, "RGBA", True)
                 tex.write(raw)
+                self._dynamic_textures[key] = (tex, w, h, version)
                 self._dynamic_textures.move_to_end(key)
                 return tex
             try:
@@ -1656,12 +1670,14 @@ class Renderer3D:
             except Exception:
                 pass
             del self._dynamic_textures[key]
+        raw = pygame.image.tobytes(surface, "RGBA", True)
         tex = self.ctx.texture((w, h), 4, raw)
         tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
-        self._dynamic_textures[key] = (tex, w, h)
+        self._dynamic_textures[key] = (tex, w, h, version)
         self._dynamic_textures.move_to_end(key)
         while len(self._dynamic_textures) > self._dynamic_texture_max:
-            old_key, (old_tex, _, _) = self._dynamic_textures.popitem(last=False)
+            old_key, old_val = self._dynamic_textures.popitem(last=False)
+            old_tex = old_val[0]
             try:
                 old_tex.release()
             except Exception:
@@ -1676,6 +1692,7 @@ class Renderer3D:
         texture_surface: pygame.Surface,
         cache_key=None,
         color: tuple[int, int, int, int] = (255, 255, 255, 255),
+        version: int | None = None,
     ) -> None:
         """Draw an unlit, alpha-blended textured quad for world-space UI."""
         if texture_surface is None:
@@ -1683,7 +1700,11 @@ class Renderer3D:
         w, h = texture_surface.get_size()
         if w <= 0 or h <= 0:
             return
-        tex = self.get_texture_dynamic(texture_surface, cache_key if cache_key is not None else id(texture_surface))
+        tex = self.get_texture_dynamic(
+            texture_surface,
+            cache_key if cache_key is not None else id(texture_surface),
+            version=version,
+        )
         tex.use(location=0)
 
         prog = self.ui_program

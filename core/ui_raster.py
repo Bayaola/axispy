@@ -37,9 +37,16 @@ def _get_text_surface(font_path, font_size: int, text: str, color) -> pygame.Sur
     if cached is not None:
         return cached
     if not pygame.font.get_init():
+        _font_cache.clear()
         pygame.font.init()
     font = _get_font(font_path, int(font_size))
-    surf = font.render(str(text), True, color_key)
+    try:
+        surf = font.render(str(text), True, color_key)
+    except pygame.error:
+        _font_cache.clear()
+        pygame.font.init()
+        font = _get_font(font_path, int(font_size))
+        surf = font.render(str(text), True, color_key)
     _surface_cache[key] = surf
     if len(_surface_cache) > _SURFACE_CACHE_MAX:
         _surface_cache.pop(next(iter(_surface_cache)))
@@ -88,11 +95,63 @@ def measure_ui_entity(entity) -> tuple[float, float]:
     return width, height
 
 
+def _ui_state_sig(entity, w: int, h: int) -> tuple:
+    comps = entity.components
+    img = comps.get(ImageRenderer)
+    img_sig = (id(img.image), int(img.width), int(img.height)) if img is not None else None
+    btn = comps.get(ButtonComponent)
+    btn_sig = (
+        int(btn.width), int(btn.height),
+        tuple(btn.normal_color), tuple(btn.hover_color), tuple(btn.pressed_color),
+        bool(btn.is_pressed), bool(btn.is_hovered),
+        btn.text, tuple(btn.text_color),
+    ) if btn is not None else None
+    inp = comps.get(TextInputComponent)
+    inp_sig = (
+        int(inp.width), int(inp.height),
+        bool(inp.is_focused), tuple(inp.bg_color),
+        tuple(inp.focus_border_color), tuple(inp.border_color),
+        inp.text, inp.placeholder,
+        tuple(inp.text_color), tuple(inp.placeholder_color),
+    ) if inp is not None else None
+    sld = comps.get(SliderComponent)
+    sld_sig = (
+        int(sld.width), int(sld.height),
+        float(sld.min_value), float(sld.max_value), float(sld.value),
+        tuple(sld.bg_color), tuple(sld.fill_color), tuple(sld.handle_color),
+    ) if sld is not None else None
+    pb = comps.get(ProgressBarComponent)
+    pb_sig = (
+        int(pb.width), int(pb.height),
+        float(pb.min_value), float(pb.max_value), float(pb.value),
+        tuple(pb.bg_color), tuple(pb.fill_color),
+    ) if pb is not None else None
+    chk = comps.get(CheckBoxComponent)
+    chk_sig = (
+        int(chk.size), bool(chk.checked),
+        tuple(chk.box_color), tuple(chk.check_color),
+        chk.label, tuple(chk.text_color),
+    ) if chk is not None else None
+    txt = comps.get(TextRenderer)
+    txt_sig = (
+        txt.text, txt.font_name, int(txt.font_size), tuple(txt.color),
+    ) if txt is not None else None
+    return (w, h, img_sig, btn_sig, inp_sig, sld_sig, pb_sig, chk_sig, txt_sig)
+
+
+def get_ui_surface_version(entity) -> int:
+    cached = getattr(entity, "_ui_raster", None)
+    if cached is not None and len(cached) >= 5:
+        return int(cached[4])
+    return 0
+
+
 def render_ui_entity_surface(entity) -> pygame.Surface | None:
     """Rasterize all UI widgets on *entity* into a transparent surface.
 
     The surface is cached on the entity (``_ui_raster``) and redrawn in place
-    so its identity — and therefore GPU texture uploads — stays stable.
+    only when widget state or dimensions change, keeping both surface identity
+    and GPU texture uploads minimal.
     Returns None when the entity has no measurable UI widgets.
     """
     w_px, h_px = measure_ui_entity(entity)
@@ -101,13 +160,19 @@ def render_ui_entity_surface(entity) -> pygame.Surface | None:
     w = max(1, int(w_px))
     h = max(1, int(h_px))
 
+    sig = _ui_state_sig(entity, w, h)
     cached = getattr(entity, "_ui_raster", None)
+    if cached is not None and len(cached) >= 5 and cached[1] == w and cached[2] == h and cached[3] == sig:
+        return cached[0]
+
+    prev_version = int(cached[4]) if (cached is not None and len(cached) >= 5) else 0
+    new_version = prev_version + 1
     if cached is not None and cached[1] == w and cached[2] == h:
         surf = cached[0]
         surf.fill((0, 0, 0, 0))
     else:
         surf = pygame.Surface((w, h), pygame.SRCALPHA)
-        entity._ui_raster = (surf, w, h)
+    entity._ui_raster = (surf, w, h, sig, new_version)
 
     comps = entity.components
 

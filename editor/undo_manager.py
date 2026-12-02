@@ -185,31 +185,42 @@ class DuplicateEntitiesCommand(Command):
     def __init__(self, world, new_entities):
         self.world = world
         self.new_entities = list(new_entities)
-        # Capture parents to restore hierarchy on redo
-        self.parents = {e: e.parent for e in new_entities}
-    
+        # Capture full subtree in pre-order (parents before children) so redo
+        # re-registers every child entity, component, group, and parent link.
+        self._subtree = []
+        seen = set()
+
+        def _collect(ent):
+            if ent in seen:
+                return
+            seen.add(ent)
+            self._subtree.append((ent, ent.parent))
+            for child in getattr(ent, "children", ()):
+                _collect(child)
+
+        for e in self.new_entities:
+            _collect(e)
+
     def execute(self):
-        for entity in self.new_entities:
-            # Add to world if not already there
-            if entity not in getattr(self.world, '_entity_set', self.world.entities):
-                # To properly register it, we use create_entity logic or append
-                # But since it's already instantiated, we append and add to index
+        entity_set = getattr(self.world, "_entity_set", None)
+        for entity, parent in self._subtree:
+            already_present = (
+                entity in entity_set
+                if entity_set is not None
+                else entity in self.world.entities
+            )
+            if not already_present:
                 self.world.entities.append(entity)
                 self.world._register_entity(entity)
                 self.world._sync_entity_indices()
-                
-                # Register components
-                for component in entity.components.values():
+
+                for component in entity.all_components():
                     self.world.on_component_added(entity, component)
-                    
-                # Register groups
+
                 for group in entity.groups:
                     self.world.on_entity_group_changed(entity, group, added=True)
-            
-            # Restore parent connection
-            parent = self.parents.get(entity)
-            if parent:
-                # add_child sets entity.parent = parent and adds to children list
+
+            if parent is not None and parent is not entity:
                 if entity not in parent.children:
                     parent.add_child(entity)
             else:
@@ -219,6 +230,34 @@ class DuplicateEntitiesCommand(Command):
         for entity in self.new_entities:
             if entity in getattr(self.world, '_entity_set', self.world.entities):
                 self.world.destroy_entity(entity)
+
+    def redo(self):
+        self.execute()
+
+
+class CreateEntitiesCommand(DuplicateEntitiesCommand):
+    """Undoable command for newly created/spawned entities (and their subtrees)."""
+    pass
+
+
+class RenameEntityCommand(Command):
+    def __init__(self, world, entity, old_name: str, new_name: str):
+        self.world = world
+        self.entity = entity
+        self.old_name = old_name
+        self.new_name = new_name
+
+    def _apply(self, name: str):
+        if self.world and hasattr(self.world, "rename_entity"):
+            self.world.rename_entity(self.entity, name)
+        else:
+            self.entity.name = name
+
+    def execute(self):
+        self._apply(self.new_name)
+
+    def undo(self):
+        self._apply(self.old_name)
 
     def redo(self):
         self.execute()

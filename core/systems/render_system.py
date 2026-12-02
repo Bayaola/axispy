@@ -974,6 +974,15 @@ class RenderSystem(System):
         half_win_w = cell_w * 0.5 * cam_zoom * pres_sx
         half_win_h = cell_h * 0.5 * cam_zoom * pres_sy
 
+        frame_textures = None
+        if hasattr(gpu, "get_texture"):
+            frame_textures = [gpu.get_texture(f) for f in frames]
+            for tex in frame_textures:
+                if tex is not None:
+                    tex.alpha = 255
+                    tex.color = (255, 255, 255)
+                    tex.blend_mode = pygame.BLENDMODE_BLEND
+
         for layer in tilemap.layers:
             if not getattr(layer, "visible", True):
                 continue
@@ -1001,8 +1010,12 @@ class RenderSystem(System):
                     y0 = int(math.floor(win_cy - half_win_h))
                     x1 = int(math.ceil(win_cx + half_win_w))
                     y1 = int(math.ceil(win_cy + half_win_h))
-                    dest_rect = pygame.Rect(x0, y0, max(1, x1 - x0), max(1, y1 - y0))
-                    gpu.draw_sprite(frames[frame_index], dest_rect, angle=-cam_rotation)
+                    dest_rect = (x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+                    tex = frame_textures[frame_index] if frame_textures is not None else None
+                    if tex is not None:
+                        tex.draw(dstrect=dest_rect, angle=-cam_rotation)
+                    else:
+                        gpu.draw_sprite(frames[frame_index], pygame.Rect(*dest_rect), angle=-cam_rotation)
 
     def _render_particles_gpu(
         self,
@@ -1117,12 +1130,17 @@ class RenderSystem(System):
                     gpu.fill_rect(pygame.Rect(int(wx - radius), int(wy - radius), side, side), (r, g, b, a))
                     continue
 
-                design_radius = max(1, int(size * cam_zoom * 0.5))
-                particle_surface = self._get_particle_surface(design_radius, r, g, b, a)
+                base_surface = getattr(self, "_gpu_particle_base_surface", None)
+                if base_surface is None:
+                    base_surface = pygame.Surface((64, 64), pygame.SRCALPHA)
+                    pygame.draw.circle(base_surface, (255, 255, 255, 255), (32, 32), 31)
+                    self._gpu_particle_base_surface = base_surface
                 side = max(1, radius * 2)
                 gpu.draw_sprite(
-                    particle_surface,
+                    base_surface,
                     pygame.Rect(int(wx - radius), int(wy - radius), side, side),
+                    alpha=a,
+                    color=(r, g, b),
                     blend_mode=blend_mode,
                 )
 

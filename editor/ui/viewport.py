@@ -1199,7 +1199,11 @@ class PygameViewport(QWidget):
                 primary_capture_polygon
             )
         if self.scene:
-            self.scene.update(1/60.0)
+            if self.ui_system and self.scene.world._system_has_work(self.ui_system):
+                self.ui_system.update(0.0, self.scene.world.entities)
+            if self.animation3d_system and self.scene.world._system_has_work(self.animation3d_system):
+                self.animation3d_system.update(0.0, self.scene.world.entities)
+            self.scene.world.render(1 / 60.0, 1.0)
             
         # Draw game resolution boundary and render UI inside it
         if is_3d:
@@ -1623,7 +1627,14 @@ class PygameViewport(QWidget):
             zoom
         )
 
+    def hideEvent(self, event):
+        if hasattr(self, "timer") and self.timer.isActive() and not self.simulating:
+            self.timer.stop()
+        super().hideEvent(event)
+
     def showEvent(self, event):
+        if hasattr(self, "timer") and not self.timer.isActive():
+            self.timer.start(16)
         self.mark_dirty()
         super().showEvent(event)
 

@@ -1,6 +1,6 @@
 from PyQt6.QtWidgets import QDockWidget, QTreeView, QListView, QWidget, QVBoxLayout, QHBoxLayout, QMenu, QMessageBox, QSplitter, QAbstractItemView, QInputDialog, QComboBox, QSlider, QLabel, QStackedWidget, QPushButton, QFileIconProvider
 from PyQt6.QtGui import QFileSystemModel, QKeySequence, QShortcut, QIcon
-from PyQt6.QtCore import Qt, QDir, QSortFilterProxyModel, QSize, QFileInfo
+from PyQt6.QtCore import Qt, QDir, QSortFilterProxyModel, QSize, QFileInfo, QTimer
 import qtawesome as qta
 from core.components import AnimatorComponent
 from core.serializer import SceneSerializer
@@ -305,7 +305,17 @@ class AssetManagerDock(QDockWidget):
         self.list_view.setIconSize(icon_size)
         self.icon_view.setIconSize(icon_size)
         self.icon_view.setGridSize(QSize(size + 40, size + 40))
-        self._save_ui_preferences()
+        self._schedule_save_ui_preferences()
+
+    def _schedule_save_ui_preferences(self):
+        timer = getattr(self, "_save_prefs_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(250)
+            timer.timeout.connect(self._save_ui_preferences)
+            self._save_prefs_timer = timer
+        timer.start()
 
     def set_current_root_path(self, path: str):
         normalized = os.path.normpath(path)
@@ -621,6 +631,11 @@ class AssetManagerDock(QDockWidget):
                 # Passed MainWindow reference in constructor
                 if self.main_window and self.main_window.scene:
                     entity = SceneSerializer.entity_from_json(json_str, self.main_window.scene.world)
+                    if entity and hasattr(self.main_window, "undo_manager"):
+                        from editor.undo_manager import CreateEntitiesCommand
+                        self.main_window.undo_manager.push(
+                            CreateEntitiesCommand(self.main_window.scene.world, [entity])
+                        )
                     self.main_window.hierarchy_dock.refresh()
                     print(f"Instantiated prefab from {path}")
         except Exception as e:
@@ -630,26 +645,15 @@ class AssetManagerDock(QDockWidget):
         if self.main_window:
             try:
                 with open(path, "r") as f:
-                    # Basic check if it looks like a scene
                     content = f.read()
-                    if '"entities":' in content: 
-                        new_scene = SceneSerializer.from_json(content)
-                        self.main_window.scene = new_scene
-                        self.main_window.current_scene_path = path
-                        self.main_window.viewport.bind_scene(new_scene)
-                        
-                        self.main_window.hierarchy_dock.scene = new_scene
-                        self.main_window.hierarchy_dock.refresh()
-                        self.main_window.inspector_dock.set_entity(None)
-                        
-                        # Ensure project settings (bg color) are applied
-                        self.main_window.load_project_settings()
-                        
-                        print(f"Loaded scene from {path}")
-                    else:
-                        # Try to instantiate as prefab if it's not a scene?
-                        # Or just warn
-                        print("File does not look like a scene (might be a prefab)")
-                        self.instantiate_prefab(path)
+                if '"entities":' in content:
+                    if hasattr(self.main_window, "_confirm_discard_scene_changes"):
+                        if not self.main_window._confirm_discard_scene_changes():
+                            return
+                    if hasattr(self.main_window, "_load_scene_from_path"):
+                        self.main_window._load_scene_from_path(path, show_error=True)
+                        return
+                # Maybe it's a prefab?
+                self.instantiate_prefab(path)
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to load scene: {e}")

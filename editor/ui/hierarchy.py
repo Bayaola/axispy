@@ -3,7 +3,7 @@ from PyQt6.QtCore import Qt, QMimeData, QSize
 from PyQt6.QtGui import QDrag, QKeySequence, QShortcut, QIcon, QPixmap
 from core.components import CameraComponent, Camera3D
 from core.serializer import SceneSerializer
-from editor.undo_manager import DeleteEntitiesCommand, DuplicateEntitiesCommand
+from editor.undo_manager import DeleteEntitiesCommand, DuplicateEntitiesCommand, CreateEntitiesCommand, RenameEntityCommand
 import qtawesome as qta
 import tempfile, os
 from editor.ui.engine_settings import theme_icon_color, theme_arrow_color
@@ -398,7 +398,15 @@ class HierarchyDock(QDockWidget):
                     item.setText(0, final_name)
                     self.tree.blockSignals(False)
                 
-                entity.name = final_name
+                old_name = entity.name
+                if self.scene and self.scene.world and hasattr(self.scene.world, "rename_entity"):
+                    self.scene.world.rename_entity(entity, final_name)
+                else:
+                    entity.name = final_name
+                if self.main_window and hasattr(self.main_window, "undo_manager"):
+                    self.main_window.undo_manager.push(
+                        RenameEntityCommand(self.scene.world if self.scene else None, entity, old_name, final_name)
+                    )
                 
                 # Update inspector if it's the selected entity
                 if self.main_window and hasattr(self.main_window, 'inspector_dock'):
@@ -496,6 +504,8 @@ class HierarchyDock(QDockWidget):
             QMessageBox.critical(self, "Create Failed", str(e))
             return
         entity.name = self.get_unique_name(entity.name, entity.parent)
+        if self.main_window and hasattr(self.main_window, "undo_manager"):
+            self.main_window.undo_manager.push(CreateEntitiesCommand(self.scene.world, [entity]))
         self.refresh()
         self.select_entity(entity)
         self._mark_viewport_dirty()
@@ -514,6 +524,8 @@ class HierarchyDock(QDockWidget):
             dimension=self._scene_dimension(),
         )
         parent_entity.add_child(child)
+        if self.main_window and hasattr(self.main_window, "undo_manager"):
+            self.main_window.undo_manager.push(CreateEntitiesCommand(self.scene.world, [child]))
         self.refresh()
         self._mark_viewport_dirty()
 
@@ -544,6 +556,8 @@ class HierarchyDock(QDockWidget):
             name=self.get_unique_name("New Entity", None),
             dimension=self._scene_dimension(),
         )
+        if self.main_window and hasattr(self.main_window, "undo_manager"):
+            self.main_window.undo_manager.push(CreateEntitiesCommand(self.scene.world, [entity]))
         self.refresh()
         self._mark_viewport_dirty()
 
@@ -551,12 +565,28 @@ class HierarchyDock(QDockWidget):
         items = self.tree.selectedItems()
         if not items:
             return
-            
-        new_selection = []
+
+        selected_entities = []
         for item in items:
-            entity = self._get_entity_from_item(item)
-            if not entity:
-                continue
+            ent = self._get_entity_from_item(item)
+            if ent:
+                selected_entities.append(ent)
+        selected_set = set(selected_entities)
+        # Skip descendants whose ancestor is also selected (duplicating the ancestor copies them).
+        top_entities = []
+        for ent in selected_entities:
+            anc = ent.parent
+            has_selected_ancestor = False
+            while anc is not None:
+                if anc in selected_set:
+                    has_selected_ancestor = True
+                    break
+                anc = anc.parent
+            if not has_selected_ancestor:
+                top_entities.append(ent)
+
+        new_selection = []
+        for entity in top_entities:
             
             # Serialize to JSON then deserialize to create a deep copy
             data = SceneSerializer.entity_to_json(entity)
