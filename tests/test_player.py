@@ -143,3 +143,57 @@ class TestRuntimePlayer:
         assert frame_counter["n"] >= 2
         assert player._resolve_scene_change_path("level2") == os.path.abspath(str(second))
         assert player._resolve_scene_change_path("missing_scene") == ""
+
+    def test_3d_viewport_resize_fullscreen_and_stretch_aspect(self, tmp_path, isolated_runtime_env, monkeypatch):
+        from core.systems.render3d_system import Render3DSystem
+
+        _, scene_path = _create_sample_project(tmp_path)
+        player = RuntimePlayer(str(scene_path), web_mode=False)
+        player._resolve_project_dir()
+        player._read_config()
+        player.use_3d_mode = True
+        player.design_width = 1280
+        player.design_height = 720
+        player.stretch_mode = "fit"
+        player.stretch_aspect = "keep"
+        player.stretch_scale = "fractional"
+
+        # 1. Fullscreen 3D init passes (0, 0) to pygame.display.set_mode
+        monkeypatch.setenv("SDL_VIDEODRIVER", "windows")
+        set_mode_calls = []
+        fake_screen = pygame.Surface((1920, 1080))
+        monkeypatch.setattr(
+            pygame.display,
+            "set_mode",
+            lambda size, flags=0: set_mode_calls.append((size, flags)) or fake_screen,
+        )
+        monkeypatch.setattr(
+            "core.player.Renderer3D.create_from_current_context",
+            staticmethod(lambda: object()),
+        )
+        player.window_fullscreen = True
+        player._init_display()
+        assert set_mode_calls[-1][0] == (0, 0)
+        assert set_mode_calls[-1][1] & pygame.FULLSCREEN
+
+        # 2. _sync_3d_viewport respects fit + keep on wider window (1600x720 -> 1280x720 centered)
+        player._create_systems()
+        monkeypatch.setattr(pygame.display, "get_window_size", lambda: (1600, 720))
+        player._sync_3d_viewport()
+        assert player.presentation_rect == pygame.Rect(160, 0, 1280, 720)
+        assert player.render3d_system.viewport_size == (1600, 720)
+        assert player.render3d_system.viewport_rect == (160, 0, 1280, 720)
+        assert player.render_surface.get_size() == (1280, 720)
+        assert player.window_to_render(50, 360) is None
+        assert player.window_to_render(160, 0) == pytest.approx((0.0, 0.0))
+
+        # 3. Render3DSystem.get_camera_views respects viewport_rect
+        views = player.render3d_system.get_camera_views([], 1600, 720)
+        assert views[0]["viewport"] == (160, 0, 1280, 720)
+
+        # 4. stretch_mode="disabled" fills full drawable size
+        player.stretch_mode = "disabled"
+        player._sync_3d_viewport()
+        assert player.presentation_rect == pygame.Rect(0, 0, 1600, 720)
+        assert player.render3d_system.viewport_rect == (0, 0, 1600, 720)
+        assert player.render_surface.get_size() == (1600, 720)

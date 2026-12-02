@@ -269,6 +269,13 @@ class RuntimePlayer:
     def _display_size(self) -> tuple[int, int]:
         if self.gpu_renderer is not None and self.screen is None:
             return self.gpu_renderer.window_size
+        if self.renderer_3d is not None:
+            try:
+                dw, dh = pygame.display.get_window_size()
+                if dw > 0 and dh > 0:
+                    return (int(dw), int(dh))
+            except Exception:
+                pass
         if self.screen is not None:
             return self.screen.get_size()
         return (self.window_width, self.window_height)
@@ -295,7 +302,8 @@ class RuntimePlayer:
                     self.flags |= pygame.RESIZABLE
                 if self.window_fullscreen:
                     self.flags |= pygame.FULLSCREEN
-                self.screen = pygame.display.set_mode((self.window_width, self.window_height), self.flags)
+                target_size = (0, 0) if self.window_fullscreen else (self.window_width, self.window_height)
+                self.screen = pygame.display.set_mode(target_size, self.flags)
                 if icon_surface is not None:
                     try:
                         pygame.display.set_icon(icon_surface)
@@ -547,11 +555,16 @@ class RuntimePlayer:
 
     def update_presentation_rect(self):
         screen_w, screen_h = self._display_size()
-        if not self.use_virtual_surface:
+        if self.renderer_3d is not None:
+            if self.stretch_mode == "disabled":
+                self.presentation_rect = pygame.Rect(0, 0, screen_w, screen_h)
+                return
+            base_w, base_h = max(1, self.design_width), max(1, self.design_height)
+        elif not self.use_virtual_surface:
             self.presentation_rect = pygame.Rect(0, 0, screen_w, screen_h)
             return
-
-        base_w, base_h = self.render_surface.get_size()
+        else:
+            base_w, base_h = self.render_surface.get_size()
         mode = self.stretch_mode if self.stretch_mode in ("stretch", "fit", "crop") else "fit"
         keep_aspect = self.stretch_aspect != "ignore"
         integer_scale = self.stretch_scale == "integer"
@@ -579,7 +592,7 @@ class RuntimePlayer:
         self.presentation_rect = pygame.Rect(offset_x, offset_y, target_w, target_h)
 
     def window_to_render(self, window_x, window_y):
-        if not self.use_virtual_surface:
+        if not self.use_virtual_surface and self.renderer_3d is None:
             return window_x, window_y
         if self.presentation_rect.width <= 0 or self.presentation_rect.height <= 0:
             return None
@@ -613,6 +626,22 @@ class RuntimePlayer:
         self.render_system.surface = self.render_surface
         self.lighting_system.surface = self.render_surface
         self.ui_system.viewport_size = self.render_surface.get_size()
+
+    def _sync_3d_viewport(self):
+        if self.renderer_3d is None or self.render3d_system is None:
+            return
+        self.update_presentation_rect()
+        disp_w, disp_h = self._display_size()
+        pres = self.presentation_rect
+        target_w = max(1, int(pres.width))
+        target_h = max(1, int(pres.height))
+        self.render3d_system.viewport_size = (max(1, int(disp_w)), max(1, int(disp_h)))
+        self.render3d_system.viewport_rect = (int(pres.x), int(pres.y), target_w, target_h)
+        if self.render_surface is None or self.render_surface.get_size() != (target_w, target_h):
+            self.render_surface = pygame.Surface((target_w, target_h), pygame.SRCALPHA)
+            self.render_system.surface = self.render_surface
+            self.lighting_system.surface = self.render_surface
+            self.ui_system.viewport_size = (target_w, target_h)
 
     def _can_render_direct_gpu(self) -> bool:
         if self.gpu_renderer is None or self.render_system is None or self.scene is None:
@@ -995,7 +1024,7 @@ class RuntimePlayer:
 
     def _editor_bar_window_rect(self):
         """Window-space rect covered by the editor control bar."""
-        if self.use_virtual_surface:
+        if self.use_virtual_surface or self.renderer_3d is not None:
             pres = self.presentation_rect
             if pres.height <= 0 or self.render_surface is None:
                 return pygame.Rect(0, 0, 0, 0)
@@ -1118,6 +1147,8 @@ class RuntimePlayer:
         disp_w, disp_h = self._display_size()
         self.presentation_rect = pygame.Rect(0, 0, disp_w, disp_h)
         self.update_presentation_rect()
+        if self.renderer_3d is not None:
+            self._sync_3d_viewport()
         Input.set_mouse_mapper(self.window_to_render)
         self.scene.world.sync_interpolation_state()
 
@@ -1166,12 +1197,7 @@ class RuntimePlayer:
                     self.running = False
                 elif event.type == pygame.VIDEORESIZE and self.window_resizable:
                     if self.renderer_3d is not None:
-                        self.screen = pygame.display.set_mode((event.w, event.h), self.flags)
-                        self.render3d_system.viewport_size = (max(1, event.w), max(1, event.h))
-                        self.render_surface = pygame.Surface((max(1, event.w), max(1, event.h)), pygame.SRCALPHA)
-                        self.render_system.surface = self.render_surface
-                        self.lighting_system.surface = self.render_surface
-                        self.ui_system.viewport_size = self.render_surface.get_size()
+                        self._sync_3d_viewport()
                     elif self.gpu_renderer is None:
                         self.screen = pygame.display.set_mode((event.w, event.h), self.flags)
                         if not self.use_virtual_surface:
@@ -1183,11 +1209,17 @@ class RuntimePlayer:
                 elif event.type in (
                     getattr(pygame, "WINDOWSIZECHANGED", -1),
                     getattr(pygame, "WINDOWRESIZED", -1),
-                ) and self.gpu_renderer is not None and self.window_resizable:
-                    self._resize_gpu_render_surface()
-                    self.update_presentation_rect()
+                    getattr(pygame, "WINDOWMAXIMIZED", -1),
+                    getattr(pygame, "WINDOWRESTORED", -1),
+                ) and self.window_resizable:
+                    if self.renderer_3d is not None:
+                        self._sync_3d_viewport()
+                    elif self.gpu_renderer is not None:
+                        self._resize_gpu_render_surface()
+                        self.update_presentation_rect()
                 elif self._editor_controls and event.type == pygame.MOUSEMOTION:
-                    self._editor_mouse_pos = event.pos
+                    mapped = self.window_to_render(event.pos[0], event.pos[1])
+                    self._editor_mouse_pos = mapped if mapped is not None else (-1, -1)
                 elif (
                     self._editor_controls
                     and event.type == pygame.MOUSEBUTTONDOWN
@@ -1237,8 +1269,8 @@ class RuntimePlayer:
             self._update_editor_cursor()
             DebugOverlay.update(frame_dt, self.scene.world)
             if self.renderer_3d is not None:
+                self._sync_3d_viewport()
                 self.render_surface.fill((0, 0, 0, 0))
-                self.render3d_system.viewport_size = self._display_size()
                 self.scene.world.render(frame_dt, alpha)
                 self._scene_transition.draw(self.render_surface)
                 DebugOverlay.draw(self.render_surface)
@@ -1250,6 +1282,10 @@ class RuntimePlayer:
                     or bool(self._editor_controls)
                 )
                 if overlay_dirty:
+                    disp_w, disp_h = self._display_size()
+                    pres = self.presentation_rect
+                    gl_y = disp_h - (pres.y + pres.height)
+                    self.renderer_3d.set_viewport(pres.x, gl_y, max(1, pres.width), max(1, pres.height))
                     self.renderer_3d.draw_overlay_surface(self.render_surface)
                 pygame.display.flip()
             elif self._can_render_direct_gpu() and not self._editor_controls:

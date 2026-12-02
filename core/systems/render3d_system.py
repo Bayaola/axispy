@@ -433,6 +433,7 @@ class Render3DSystem(System):
         self.interpolation_alpha = 1.0
         self.clear_color: tuple[int, int, int, int] = (33, 33, 45, 255)
         self.viewport_size: tuple[int, int] | None = None
+        self.viewport_rect: tuple[int, int, int, int] | None = None
 
         # Editor camera override when use_camera_components is False
         self.editor_eye = Vector3(0.0, 1.5, 4.0)
@@ -513,6 +514,15 @@ class Render3DSystem(System):
 
     def get_camera_views(self, entities: list[Entity], width: int, height: int) -> list[dict]:
         """Collect active Camera3D views sorted by priority, or fallback to editor/default view."""
+        if self.viewport_rect is not None:
+            base_x, base_y, base_w, base_h = self.viewport_rect
+            base_x = int(base_x)
+            base_y = int(base_y)
+            base_w = max(1, int(base_w))
+            base_h = max(1, int(base_h))
+        else:
+            base_x, base_y, base_w, base_h = 0, 0, max(1, int(width)), max(1, int(height))
+
         views: list[dict] = []
         if self.use_camera_components:
             cameras: list[tuple[int, Camera3D]] = []
@@ -527,10 +537,10 @@ class Render3DSystem(System):
                 cameras.append((cam.priority, cam))
             cameras.sort(key=lambda item: item[0])
             for _, cam in cameras:
-                vx = int(cam.viewport_x * width)
-                vy = int(cam.viewport_y * height)
-                vw = max(1, int(cam.viewport_width * width))
-                vh = max(1, int(cam.viewport_height * height))
+                vx = base_x + int(cam.viewport_x * base_w)
+                vy = base_y + int(cam.viewport_y * base_h)
+                vw = max(1, int(cam.viewport_width * base_w))
+                vh = max(1, int(cam.viewport_height * base_h))
                 aspect = vw / max(1, vh)
                 cam_tr = cam.entity.get_component(Transform3D) if cam.entity is not None else None
                 cam_pos = cam_tr.world_position.to_tuple() if cam_tr is not None else (0.0, 0.0, 0.0)
@@ -546,11 +556,11 @@ class Render3DSystem(System):
                 )
 
         if not views:
-            aspect = width / max(1, height)
+            aspect = base_w / max(1, base_h)
             views.append(
                 {
                     "camera": None,
-                    "viewport": (0, 0, width, height),
+                    "viewport": (base_x, base_y, base_w, base_h),
                     "view": Matrix4.look_at(self.editor_eye, self.editor_target, self.editor_up),
                     "proj": Matrix4.perspective(self.editor_fov, aspect, self.editor_near, self.editor_far),
                     "clear_color": self.clear_color,
@@ -871,11 +881,26 @@ class Render3DSystem(System):
                 ui3d_surfs[id(ui_entity)] = (surf, get_ui_surface_version(ui_entity))
 
         primary_clear = views[0]["clear_color"] if views else self.clear_color
-        renderer.begin_target(width, height, clear_color=primary_clear, use_fbo=self.use_fbo)
+        has_subrect = (
+            self.viewport_rect is not None
+            and tuple(int(v) for v in self.viewport_rect) != (0, 0, width, height)
+        )
+        if has_subrect:
+            renderer.begin_target(width, height, clear_color=(0, 0, 0, 255), use_fbo=self.use_fbo)
+            px, py, pw, ph = (int(v) for v in self.viewport_rect)
+            gl_py = height - (py + ph)
+            sx0 = max(0, px)
+            sy0 = max(0, gl_py)
+            sx1 = min(width, px + pw)
+            sy1 = min(height, gl_py + ph)
+            renderer.set_scissor((sx0, sy0, max(0, sx1 - sx0), max(0, sy1 - sy0)))
+            renderer.clear_target(primary_clear)
+        else:
+            renderer.begin_target(width, height, clear_color=primary_clear, use_fbo=self.use_fbo)
 
         for view_info in views:
             vx, vy, vw, vh = view_info["viewport"]
-            gl_y = max(0, height - (vy + vh))
+            gl_y = height - (vy + vh)
             renderer.set_viewport(vx, gl_y, vw, vh)
             view_mat = view_info["view"]
             proj_mat = view_info["proj"]
@@ -1155,6 +1180,9 @@ class Render3DSystem(System):
                         proj_mat,
                         depth_test=True,
                     )
+
+        if has_subrect:
+            renderer.set_scissor(None)
 
         if self.use_fbo and self.target_surface is not None:
             self.last_frame_rgb = renderer.read_fbo_to_surface(

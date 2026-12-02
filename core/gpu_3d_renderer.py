@@ -1286,6 +1286,20 @@ class Renderer3D:
     def set_viewport(self, x: int, y: int, width: int, height: int) -> None:
         self.ctx.viewport = (int(x), int(y), max(1, int(width)), max(1, int(height)))
 
+    def set_scissor(self, rect: tuple[int, int, int, int] | None) -> None:
+        if rect is None:
+            self.ctx.scissor = None
+            return
+        x, y, w, h = rect
+        self.ctx.scissor = (int(x), int(y), max(0, int(w)), max(0, int(h)))
+
+    def clear_target(self, clear_color: tuple[int, int, int, int] = (33, 33, 45, 255)) -> None:
+        r = clear_color[0] / 255.0
+        g = clear_color[1] / 255.0
+        b = clear_color[2] / 255.0
+        a = (clear_color[3] / 255.0) if len(clear_color) >= 4 else 1.0
+        self.ctx.clear(r, g, b, a, depth=1.0)
+
     def set_view_projection(self, view: Matrix4, proj: Matrix4) -> None:
         """Set the per-view view/projection matrices and fixed texture units.
 
