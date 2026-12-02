@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import random
+import numpy as np
 
 from core.ecs import Component
 from core.math3d import Vector3
@@ -90,19 +91,93 @@ class ParticleEmitter3D(Component):
         self.texture_path = texture_path
         self.emitter_lifetime = float(emitter_lifetime)
 
-        self._particles: list[dict] = []
+        self._particle_state: dict | None = None
         self._rate_carry = 0.0
         self._burst_timer = 0.0
         self._pending_bursts = 1 if self.one_shot and self.burst_count > 0 and self.emitting else 0
         self._elapsed = 0.0
         self._rng = random.Random()
 
+    def _ensure_state(self) -> dict:
+        cap = max(1, int(self.max_particles))
+        state = self._particle_state
+        if state is not None and state["max"] == cap:
+            return state
+        new_state = {
+            "alive": 0,
+            "max": cap,
+            "px": np.zeros(cap, dtype=np.float32),
+            "py": np.zeros(cap, dtype=np.float32),
+            "pz": np.zeros(cap, dtype=np.float32),
+            "vx": np.zeros(cap, dtype=np.float32),
+            "vy": np.zeros(cap, dtype=np.float32),
+            "vz": np.zeros(cap, dtype=np.float32),
+            "age": np.zeros(cap, dtype=np.float32),
+            "life": np.ones(cap, dtype=np.float32),
+            "size0": np.ones(cap, dtype=np.float32),
+            "size1": np.ones(cap, dtype=np.float32),
+        }
+        if state is not None and state["alive"] > 0:
+            keep = min(state["alive"], cap)
+            new_state["alive"] = keep
+            for k in ("px", "py", "pz", "vx", "vy", "vz", "age", "life", "size0", "size1"):
+                new_state[k][:keep] = state[k][:keep]
+        self._particle_state = new_state
+        return new_state
+
+    @property
+    def _particles(self) -> list[dict]:
+        """Compatibility view returning particle dicts from the SoA buffers."""
+        state = self._particle_state
+        if state is None or state["alive"] <= 0:
+            return []
+        alive = state["alive"]
+        px, py, pz = state["px"], state["py"], state["pz"]
+        vx, vy, vz = state["vx"], state["vy"], state["vz"]
+        age, life = state["age"], state["life"]
+        s0, s1 = state["size0"], state["size1"]
+        return [
+            {
+                "pos": Vector3(float(px[i]), float(py[i]), float(pz[i])),
+                "vel": Vector3(float(vx[i]), float(vy[i]), float(vz[i])),
+                "age": float(age[i]),
+                "lifetime": float(life[i]),
+                "size0": float(s0[i]),
+                "size1": float(s1[i]),
+            }
+            for i in range(alive)
+        ]
+
+    @_particles.setter
+    def _particles(self, value: list[dict]) -> None:
+        items = list(value) if value else []
+        if len(items) > self.max_particles:
+            self.max_particles = len(items)
+        state = self._ensure_state()
+        n = min(len(items), state["max"])
+        state["alive"] = n
+        for i in range(n):
+            p = items[i]
+            pos = p["pos"]
+            vel = p.get("vel", Vector3.zero())
+            state["px"][i] = float(pos.x)
+            state["py"][i] = float(pos.y)
+            state["pz"][i] = float(pos.z)
+            state["vx"][i] = float(vel.x)
+            state["vy"][i] = float(vel.y)
+            state["vz"][i] = float(vel.z)
+            state["age"][i] = float(p.get("age", 0.0))
+            state["life"][i] = float(p.get("lifetime", 1.0))
+            state["size0"][i] = float(p.get("size0", 1.0))
+            state["size1"][i] = float(p.get("size1", 1.0))
+
     # -- Control -------------------------------------------------------------
 
     def start(self, reset: bool = False) -> None:
         self.emitting = True
         if reset:
-            self._particles.clear()
+            if self._particle_state is not None:
+                self._particle_state["alive"] = 0
             self._rate_carry = 0.0
             self._burst_timer = 0.0
             self._elapsed = 0.0
@@ -111,8 +186,8 @@ class ParticleEmitter3D(Component):
 
     def stop(self, clear_particles: bool = False) -> None:
         self.emitting = False
-        if clear_particles:
-            self._particles.clear()
+        if clear_particles and self._particle_state is not None:
+            self._particle_state["alive"] = 0
 
     def trigger_burst(self, count: int = 1) -> None:
         self._pending_bursts += max(1, int(count))
@@ -145,7 +220,9 @@ class ParticleEmitter3D(Component):
         return (right * local.x + base * local.y + up * local.z).normalize()
 
     def _spawn(self, origin: Vector3, base_rotation=None) -> None:
-        if len(self._particles) >= self.max_particles:
+        state = self._ensure_state()
+        idx = state["alive"]
+        if idx >= state["max"]:
             return
         rng = self._rng
         direction = self._random_direction(rng)
@@ -153,8 +230,6 @@ class ParticleEmitter3D(Component):
             direction = base_rotation * direction
         speed = rng.uniform(self.speed_min, self.speed_max)
         velocity = direction * speed
-        if not self.local_space:
-            velocity = velocity + self.gravity * 0.0  # gravity applied during integration
         lifetime = rng.uniform(self.lifetime_min, self.lifetime_max)
         radius = rng.uniform(0.0, self.emission_radius) if self.emission_radius > 0.0 else 0.0
         pos = origin.copy()
@@ -165,14 +240,17 @@ class ParticleEmitter3D(Component):
             pos = pos + off
         size0 = rng.uniform(self.start_size_min, self.start_size_max)
         size1 = rng.uniform(self.end_size_min, self.end_size_max)
-        self._particles.append({
-            "pos": pos,
-            "vel": velocity,
-            "age": 0.0,
-            "lifetime": lifetime,
-            "size0": size0,
-            "size1": size1,
-        })
+        state["px"][idx] = pos.x
+        state["py"][idx] = pos.y
+        state["pz"][idx] = pos.z
+        state["vx"][idx] = velocity.x
+        state["vy"][idx] = velocity.y
+        state["vz"][idx] = velocity.z
+        state["age"][idx] = 0.0
+        state["life"][idx] = lifetime
+        state["size0"][idx] = size0
+        state["size1"][idx] = size1
+        state["alive"] = idx + 1
 
     def emit_now(self, origin: Vector3, base_rotation=None) -> None:
         """Spawn a single particle (used by bursts and external triggers)."""

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import struct
 import numpy as np
 
 
@@ -357,15 +358,25 @@ class Quaternion:
     def to_euler(self) -> tuple[float, float, float]:
         """Return (pitch_deg, yaw_deg, roll_deg) matching YXZ intrinsic order."""
         q = self.normalized()
-        m = q.to_matrix4()._m
+        x, y, z, w = q.x, q.y, q.z, q.w
+        xx, yy, zz = x * x, y * y, z * z
+        xy, xz, yz = x * y, x * z, y * z
+        wx, wy, wz = w * x, w * y, w * z
+        m12 = 2.0 * (yz - wx)
         # For R = Ry(yaw) * Rx(pitch) * Rz(roll), m[1, 2] = -sin(pitch)
-        sin_p = max(-1.0, min(1.0, -float(m[1, 2])))
+        sin_p = max(-1.0, min(1.0, -m12))
         pitch = math.asin(sin_p)
         if abs(sin_p) < 0.999999:
-            yaw = math.atan2(float(m[0, 2]), float(m[2, 2]))
-            roll = math.atan2(float(m[1, 0]), float(m[1, 1]))
+            m02 = 2.0 * (xz + wy)
+            m22 = 1.0 - 2.0 * (xx + yy)
+            m10 = 2.0 * (xy + wz)
+            m11 = 1.0 - 2.0 * (xx + zz)
+            yaw = math.atan2(m02, m22)
+            roll = math.atan2(m10, m11)
         else:
-            yaw = math.atan2(-float(m[2, 0]), float(m[0, 0]))
+            m20 = 2.0 * (xz - wy)
+            m00 = 1.0 - 2.0 * (yy + zz)
+            yaw = math.atan2(-m20, m00)
             roll = 0.0
         return (math.degrees(pitch), math.degrees(yaw), math.degrees(roll))
 
@@ -375,16 +386,12 @@ class Quaternion:
         xx, yy, zz = x * x, y * y, z * z
         xy, xz, yz = x * y, x * z, y * z
         wx, wy, wz = w * x, w * y, w * z
-        m = np.array(
-            [
-                [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy), 0.0],
-                [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx), 0.0],
-                [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy), 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-            dtype=np.float64,
-        )
-        return Matrix4(m)
+        return Matrix4._from_list([
+            1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy), 0.0,
+            2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx), 0.0,
+            2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy), 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ])
 
     @classmethod
     def slerp(cls, a: "Quaternion", b: "Quaternion", t: float) -> "Quaternion":
@@ -416,75 +423,192 @@ class Quaternion:
         ).normalized()
 
 
+_IDENTITY_16 = (
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+)
+_GL_STRUCT_16F = struct.Struct("<16f")
+
+
 class Matrix4:
     """Row-major 4x4 transformation matrix with OpenGL column-major upload helper."""
 
-    __slots__ = ("_m",)
+    __slots__ = ("_d", "_np_cache")
 
     def __init__(self, data=None):
+        self._np_cache = None
         if data is None:
-            self._m = np.eye(4, dtype=np.float64)
+            self._d = list(_IDENTITY_16)
         elif isinstance(data, Matrix4):
-            self._m = data._m.copy()
+            self._d = data._d.copy()
+        elif isinstance(data, (list, tuple)) and len(data) == 16 and not isinstance(data[0], (list, tuple)):
+            self._d = [float(x) for x in data]
         else:
             arr = np.asarray(data, dtype=np.float64)
             if arr.shape != (4, 4):
                 raise ValueError(f"Matrix4 requires shape (4, 4), got {arr.shape}")
-            self._m = arr.copy()
+            self._d = [float(x) for x in arr.ravel()]
+
+    @classmethod
+    def _from_list(cls, d: list[float]) -> "Matrix4":
+        obj = cls.__new__(cls)
+        obj._d = d
+        obj._np_cache = None
+        return obj
+
+    @property
+    def _m(self) -> np.ndarray:
+        cache = self._np_cache
+        if cache is None:
+            d = self._d
+            cache = np.array(
+                [
+                    [d[0], d[1], d[2], d[3]],
+                    [d[4], d[5], d[6], d[7]],
+                    [d[8], d[9], d[10], d[11]],
+                    [d[12], d[13], d[14], d[15]],
+                ],
+                dtype=np.float64,
+            )
+            self._np_cache = cache
+        return cache
 
     def __repr__(self) -> str:
-        return f"Matrix4({self._m.tolist()})"
+        d = self._d
+        rows = [d[0:4], d[4:8], d[8:12], d[12:16]]
+        return f"Matrix4({rows})"
 
     def __eq__(self, other) -> bool:
         if isinstance(other, Matrix4):
-            return bool(np.allclose(self._m, other._m, atol=1e-9))
+            a = self._d
+            b = other._d
+            for i in range(16):
+                if abs(a[i] - b[i]) > 1e-9 + 1e-8 * abs(b[i]):
+                    return False
+            return True
         return NotImplemented
 
     def copy(self) -> "Matrix4":
-        return Matrix4(self._m)
+        return Matrix4._from_list(self._d.copy())
 
     def __mul__(self, other):
         if isinstance(other, Matrix4):
-            return Matrix4(self._m @ other._m)
+            a = self._d
+            b = other._d
+            return Matrix4._from_list([
+                a[0]*b[0]  + a[1]*b[4]  + a[2]*b[8]   + a[3]*b[12],
+                a[0]*b[1]  + a[1]*b[5]  + a[2]*b[9]   + a[3]*b[13],
+                a[0]*b[2]  + a[1]*b[6]  + a[2]*b[10]  + a[3]*b[14],
+                a[0]*b[3]  + a[1]*b[7]  + a[2]*b[11]  + a[3]*b[15],
+
+                a[4]*b[0]  + a[5]*b[4]  + a[6]*b[8]   + a[7]*b[12],
+                a[4]*b[1]  + a[5]*b[5]  + a[6]*b[9]   + a[7]*b[13],
+                a[4]*b[2]  + a[5]*b[6]  + a[6]*b[10]  + a[7]*b[14],
+                a[4]*b[3]  + a[5]*b[7]  + a[6]*b[11]  + a[7]*b[15],
+
+                a[8]*b[0]  + a[9]*b[4]  + a[10]*b[8]  + a[11]*b[12],
+                a[8]*b[1]  + a[9]*b[5]  + a[10]*b[9]  + a[11]*b[13],
+                a[8]*b[2]  + a[9]*b[6]  + a[10]*b[10] + a[11]*b[14],
+                a[8]*b[3]  + a[9]*b[7]  + a[10]*b[11] + a[11]*b[15],
+
+                a[12]*b[0] + a[13]*b[4] + a[14]*b[8]  + a[15]*b[12],
+                a[12]*b[1] + a[13]*b[5] + a[14]*b[9]  + a[15]*b[13],
+                a[12]*b[2] + a[13]*b[6] + a[14]*b[10] + a[15]*b[14],
+                a[12]*b[3] + a[13]*b[7] + a[14]*b[11] + a[15]*b[15],
+            ])
         if isinstance(other, Vector3):
             return self.transform_point(other)
         return NotImplemented
 
     def transform_point(self, v: Vector3) -> Vector3:
-        x = self._m[0, 0] * v.x + self._m[0, 1] * v.y + self._m[0, 2] * v.z + self._m[0, 3]
-        y = self._m[1, 0] * v.x + self._m[1, 1] * v.y + self._m[1, 2] * v.z + self._m[1, 3]
-        z = self._m[2, 0] * v.x + self._m[2, 1] * v.y + self._m[2, 2] * v.z + self._m[2, 3]
-        w = self._m[3, 0] * v.x + self._m[3, 1] * v.y + self._m[3, 2] * v.z + self._m[3, 3]
+        d = self._d
+        vx, vy, vz = v.x, v.y, v.z
+        x = d[0] * vx + d[1] * vy + d[2] * vz + d[3]
+        y = d[4] * vx + d[5] * vy + d[6] * vz + d[7]
+        z = d[8] * vx + d[9] * vy + d[10] * vz + d[11]
+        w = d[12] * vx + d[13] * vy + d[14] * vz + d[15]
         if w != 0.0 and w != 1.0:
             inv_w = 1.0 / w
             return Vector3(x * inv_w, y * inv_w, z * inv_w)
         return Vector3(x, y, z)
 
     def transform_direction(self, v: Vector3) -> Vector3:
+        d = self._d
+        vx, vy, vz = v.x, v.y, v.z
         return Vector3(
-            self._m[0, 0] * v.x + self._m[0, 1] * v.y + self._m[0, 2] * v.z,
-            self._m[1, 0] * v.x + self._m[1, 1] * v.y + self._m[1, 2] * v.z,
-            self._m[2, 0] * v.x + self._m[2, 1] * v.y + self._m[2, 2] * v.z,
+            d[0] * vx + d[1] * vy + d[2] * vz,
+            d[4] * vx + d[5] * vy + d[6] * vz,
+            d[8] * vx + d[9] * vy + d[10] * vz,
         )
 
     def inverse(self) -> "Matrix4":
-        return Matrix4(np.linalg.inv(self._m))
+        m = self._d
+        m00, m01, m02, m03 = m[0], m[1], m[2], m[3]
+        m10, m11, m12, m13 = m[4], m[5], m[6], m[7]
+        m20, m21, m22, m23 = m[8], m[9], m[10], m[11]
+        m30, m31, m32, m33 = m[12], m[13], m[14], m[15]
+
+        b00 = m00 * m11 - m01 * m10
+        b01 = m00 * m12 - m02 * m10
+        b02 = m00 * m13 - m03 * m10
+        b03 = m01 * m12 - m02 * m11
+        b04 = m01 * m13 - m03 * m11
+        b05 = m02 * m13 - m03 * m12
+        b06 = m20 * m31 - m21 * m30
+        b07 = m20 * m32 - m22 * m30
+        b08 = m20 * m33 - m23 * m30
+        b09 = m21 * m32 - m22 * m31
+        b10 = m21 * m33 - m23 * m31
+        b11 = m22 * m33 - m23 * m32
+
+        det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06
+        if abs(det) < 1e-18:
+            return Matrix4(np.linalg.inv(self._m))
+        inv_det = 1.0 / det
+        return Matrix4._from_list([
+            (m11 * b11 - m12 * b10 + m13 * b09) * inv_det,
+            (m02 * b10 - m01 * b11 - m03 * b09) * inv_det,
+            (m31 * b05 - m32 * b04 + m33 * b03) * inv_det,
+            (m22 * b04 - m21 * b05 - m23 * b03) * inv_det,
+            (m12 * b08 - m10 * b11 - m13 * b07) * inv_det,
+            (m00 * b11 - m02 * b08 + m03 * b07) * inv_det,
+            (m32 * b02 - m30 * b05 - m33 * b01) * inv_det,
+            (m20 * b05 - m22 * b02 + m23 * b01) * inv_det,
+            (m10 * b10 - m11 * b08 + m13 * b06) * inv_det,
+            (m01 * b08 - m00 * b10 - m03 * b06) * inv_det,
+            (m30 * b04 - m31 * b02 + m33 * b00) * inv_det,
+            (m21 * b02 - m20 * b04 - m23 * b00) * inv_det,
+            (m11 * b07 - m10 * b09 - m12 * b06) * inv_det,
+            (m00 * b09 - m01 * b07 + m02 * b06) * inv_det,
+            (m31 * b01 - m30 * b03 - m32 * b00) * inv_det,
+            (m20 * b03 - m21 * b01 + m22 * b00) * inv_det,
+        ])
 
     def transposed(self) -> "Matrix4":
-        return Matrix4(self._m.T)
+        d = self._d
+        return Matrix4._from_list([
+            d[0], d[4], d[8], d[12],
+            d[1], d[5], d[9], d[13],
+            d[2], d[6], d[10], d[14],
+            d[3], d[7], d[11], d[15],
+        ])
 
     def to_quaternion(self) -> "Quaternion":
         """Extract rotation as a quaternion. Assumes the upper 3x3 is rotation*scale."""
-        m = self._m
-        # Normalize basis columns to remove scale before extraction
-        sx = math.sqrt(float(m[0, 0]) ** 2 + float(m[1, 0]) ** 2 + float(m[2, 0]) ** 2)
-        sy = math.sqrt(float(m[0, 1]) ** 2 + float(m[1, 1]) ** 2 + float(m[2, 1]) ** 2)
-        sz = math.sqrt(float(m[0, 2]) ** 2 + float(m[1, 2]) ** 2 + float(m[2, 2]) ** 2)
+        d = self._d
+        d0, d1, d2 = d[0], d[1], d[2]
+        d4, d5, d6 = d[4], d[5], d[6]
+        d8, d9, d10 = d[8], d[9], d[10]
+        sx = math.sqrt(d0 * d0 + d4 * d4 + d8 * d8)
+        sy = math.sqrt(d1 * d1 + d5 * d5 + d9 * d9)
+        sz = math.sqrt(d2 * d2 + d6 * d6 + d10 * d10)
         if sx < 1e-12 or sy < 1e-12 or sz < 1e-12:
             return Quaternion.identity()
-        r00, r01, r02 = m[0, 0] / sx, m[0, 1] / sy, m[0, 2] / sz
-        r10, r11, r12 = m[1, 0] / sx, m[1, 1] / sy, m[1, 2] / sz
-        r20, r21, r22 = m[2, 0] / sx, m[2, 1] / sy, m[2, 2] / sz
+        r00, r01, r02 = d0 / sx, d1 / sy, d2 / sz
+        r10, r11, r12 = d4 / sx, d5 / sy, d6 / sz
+        r20, r21, r22 = d8 / sx, d9 / sy, d10 / sz
         trace = r00 + r11 + r22
         if trace > 0.0:
             s = math.sqrt(trace + 1.0) * 2.0
@@ -514,53 +638,59 @@ class Matrix4:
 
     def to_scale(self) -> "Vector3":
         """Extract per-axis scale as the norms of the basis columns."""
-        m = self._m
+        d = self._d
         return Vector3(
-            math.sqrt(float(m[0, 0]) ** 2 + float(m[1, 0]) ** 2 + float(m[2, 0]) ** 2),
-            math.sqrt(float(m[0, 1]) ** 2 + float(m[1, 1]) ** 2 + float(m[2, 1]) ** 2),
-            math.sqrt(float(m[0, 2]) ** 2 + float(m[1, 2]) ** 2 + float(m[2, 2]) ** 2),
+            math.sqrt(d[0] * d[0] + d[4] * d[4] + d[8] * d[8]),
+            math.sqrt(d[1] * d[1] + d[5] * d[5] + d[9] * d[9]),
+            math.sqrt(d[2] * d[2] + d[6] * d[6] + d[10] * d[10]),
         )
 
     def to_gl_bytes(self) -> bytes:
         """Return column-major float32 bytes for OpenGL/moderngl mat4 uniforms."""
-        return np.ascontiguousarray(self._m.T, dtype=np.float32).tobytes()
+        d = self._d
+        return _GL_STRUCT_16F.pack(
+            d[0], d[4], d[8], d[12],
+            d[1], d[5], d[9], d[13],
+            d[2], d[6], d[10], d[14],
+            d[3], d[7], d[11], d[15],
+        )
 
     @classmethod
     def identity(cls) -> "Matrix4":
-        return cls()
+        return cls._from_list(list(_IDENTITY_16))
 
     @classmethod
     def translation(cls, x: float, y: float, z: float) -> "Matrix4":
-        m = np.eye(4, dtype=np.float64)
-        m[0, 3] = float(x)
-        m[1, 3] = float(y)
-        m[2, 3] = float(z)
-        return cls(m)
+        return cls._from_list([
+            1.0, 0.0, 0.0, float(x),
+            0.0, 1.0, 0.0, float(y),
+            0.0, 0.0, 1.0, float(z),
+            0.0, 0.0, 0.0, 1.0,
+        ])
 
     @classmethod
     def scaling(cls, sx: float, sy: float, sz: float) -> "Matrix4":
-        m = np.eye(4, dtype=np.float64)
-        m[0, 0] = float(sx)
-        m[1, 1] = float(sy)
-        m[2, 2] = float(sz)
-        return cls(m)
+        return cls._from_list([
+            float(sx), 0.0, 0.0, 0.0,
+            0.0, float(sy), 0.0, 0.0,
+            0.0, 0.0, float(sz), 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ])
 
     @classmethod
     def from_trs(cls, position: Vector3, rotation: Quaternion, scale: Vector3) -> "Matrix4":
-        mat = rotation.to_matrix4()._m
-        mat[0, 0] *= scale.x
-        mat[1, 0] *= scale.x
-        mat[2, 0] *= scale.x
-        mat[0, 1] *= scale.y
-        mat[1, 1] *= scale.y
-        mat[2, 1] *= scale.y
-        mat[0, 2] *= scale.z
-        mat[1, 2] *= scale.z
-        mat[2, 2] *= scale.z
-        mat[0, 3] = position.x
-        mat[1, 3] = position.y
-        mat[2, 3] = position.z
-        return cls(mat)
+        q = rotation.normalized()
+        qx, qy, qz, qw = q.x, q.y, q.z, q.w
+        xx, yy, zz = qx * qx, qy * qy, qz * qz
+        xy, xz, yz = qx * qy, qx * qz, qy * qz
+        wx, wy, wz = qw * qx, qw * qy, qw * qz
+        sx, sy, sz = scale.x, scale.y, scale.z
+        return cls._from_list([
+            (1.0 - 2.0 * (yy + zz)) * sx, (2.0 * (xy - wz)) * sy, (2.0 * (xz + wy)) * sz, position.x,
+            (2.0 * (xy + wz)) * sx, (1.0 - 2.0 * (xx + zz)) * sy, (2.0 * (yz - wx)) * sz, position.y,
+            (2.0 * (xz - wy)) * sx, (2.0 * (yz + wx)) * sy, (1.0 - 2.0 * (xx + yy)) * sz, position.z,
+            0.0, 0.0, 0.0, 1.0,
+        ])
 
     @classmethod
     def perspective(cls, fov_deg: float, aspect: float, near: float, far: float) -> "Matrix4":
@@ -569,13 +699,12 @@ class Matrix4:
         far = max(near + 1e-4, float(far))
         f = 1.0 / math.tan(math.radians(max(1.0, min(179.0, float(fov_deg)))) * 0.5)
         nf = 1.0 / (near - far)
-        m = np.zeros((4, 4), dtype=np.float64)
-        m[0, 0] = f / aspect
-        m[1, 1] = f
-        m[2, 2] = (far + near) * nf
-        m[2, 3] = (2.0 * far * near) * nf
-        m[3, 2] = -1.0
-        return cls(m)
+        return cls._from_list([
+            f / aspect, 0.0, 0.0, 0.0,
+            0.0, f, 0.0, 0.0,
+            0.0, 0.0, (far + near) * nf, (2.0 * far * near) * nf,
+            0.0, 0.0, -1.0, 0.0,
+        ])
 
     @classmethod
     def orthographic(
@@ -584,15 +713,12 @@ class Matrix4:
         rl = right - left if right != left else 1e-6
         tb = top - bottom if top != bottom else 1e-6
         fn = far - near if far != near else 1e-6
-        m = np.zeros((4, 4), dtype=np.float64)
-        m[0, 0] = 2.0 / rl
-        m[1, 1] = 2.0 / tb
-        m[2, 2] = -2.0 / fn
-        m[0, 3] = -(right + left) / rl
-        m[1, 3] = -(top + bottom) / tb
-        m[2, 3] = -(far + near) / fn
-        m[3, 3] = 1.0
-        return cls(m)
+        return cls._from_list([
+            2.0 / rl, 0.0, 0.0, -(right + left) / rl,
+            0.0, 2.0 / tb, 0.0, -(top + bottom) / tb,
+            0.0, 0.0, -2.0 / fn, -(far + near) / fn,
+            0.0, 0.0, 0.0, 1.0,
+        ])
 
     @classmethod
     def look_at(cls, eye: Vector3, target: Vector3, up: Vector3 | None = None) -> "Matrix4":
@@ -603,20 +729,15 @@ class Matrix4:
             f = Vector3.forward()
         s = f.cross(up).normalize()
         if s.sqr_magnitude() == 0.0:
-            # eye-target is parallel to up; pick an orthogonal fallback up
             fallback_up = Vector3(0.0, 0.0, 1.0) if abs(f.y) > 0.9 else Vector3.up()
             s = f.cross(fallback_up).normalize()
         u = s.cross(f)
-        m = np.array(
-            [
-                [s.x, s.y, s.z, -s.dot(eye)],
-                [u.x, u.y, u.z, -u.dot(eye)],
-                [-f.x, -f.y, -f.z, f.dot(eye)],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-            dtype=np.float64,
-        )
-        return cls(m)
+        return cls._from_list([
+            s.x, s.y, s.z, -s.dot(eye),
+            u.x, u.y, u.z, -u.dot(eye),
+            -f.x, -f.y, -f.z, f.dot(eye),
+            0.0, 0.0, 0.0, 1.0,
+        ])
 
     @staticmethod
     def project_to_screen(
@@ -627,16 +748,18 @@ class Matrix4:
         height: int,
     ) -> tuple[float, float, float] | None:
         """Project a world-space point to top-left screen pixels (sx, sy, ndc_z), or None if behind camera."""
-        vp = proj._m @ view._m
-        vec = np.array([world_pos.x, world_pos.y, world_pos.z, 1.0], dtype=np.float64)
-        clip = vp @ vec
-        w = float(clip[3])
+        vp = (proj * view)._d
+        vx, vy, vz = world_pos.x, world_pos.y, world_pos.z
+        cx = vp[0] * vx + vp[1] * vy + vp[2] * vz + vp[3]
+        cy = vp[4] * vx + vp[5] * vy + vp[6] * vz + vp[7]
+        cz = vp[8] * vx + vp[9] * vy + vp[10] * vz + vp[11]
+        w = vp[12] * vx + vp[13] * vy + vp[14] * vz + vp[15]
         if w <= 1e-6:
             return None
         inv_w = 1.0 / w
-        ndc_x = float(clip[0]) * inv_w
-        ndc_y = float(clip[1]) * inv_w
-        ndc_z = float(clip[2]) * inv_w
+        ndc_x = cx * inv_w
+        ndc_y = cy * inv_w
+        ndc_z = cz * inv_w
         sx = (ndc_x * 0.5 + 0.5) * max(1, int(width))
         sy = (1.0 - (ndc_y * 0.5 + 0.5)) * max(1, int(height))
         return (sx, sy, ndc_z)
@@ -655,22 +778,18 @@ class Matrix4:
         h = max(1.0, float(height))
         ndc_x = (2.0 * float(sx) / w) - 1.0
         ndc_y = 1.0 - (2.0 * float(sy) / h)
-        inv_vp = np.linalg.inv(proj._m @ view._m)
+        d = (proj * view).inverse()._d
 
-        near_clip = inv_vp @ np.array([ndc_x, ndc_y, -1.0, 1.0], dtype=np.float64)
-        far_clip = inv_vp @ np.array([ndc_x, ndc_y, 1.0, 1.0], dtype=np.float64)
-        near_w = near_clip[3] if abs(near_clip[3]) > 1e-9 else 1.0
-        far_w = far_clip[3] if abs(far_clip[3]) > 1e-9 else 1.0
-        origin = Vector3(
-            float(near_clip[0] / near_w),
-            float(near_clip[1] / near_w),
-            float(near_clip[2] / near_w),
-        )
-        far_pt = Vector3(
-            float(far_clip[0] / far_w),
-            float(far_clip[1] / far_w),
-            float(far_clip[2] / far_w),
-        )
+        def _unproject(ndc_z: float) -> Vector3:
+            ux = d[0] * ndc_x + d[1] * ndc_y + d[2] * ndc_z + d[3]
+            uy = d[4] * ndc_x + d[5] * ndc_y + d[6] * ndc_z + d[7]
+            uz = d[8] * ndc_x + d[9] * ndc_y + d[10] * ndc_z + d[11]
+            uw = d[12] * ndc_x + d[13] * ndc_y + d[14] * ndc_z + d[15]
+            inv_w = 1.0 / uw if abs(uw) > 1e-9 else 1.0
+            return Vector3(ux * inv_w, uy * inv_w, uz * inv_w)
+
+        origin = _unproject(-1.0)
+        far_pt = _unproject(1.0)
         direction = (far_pt - origin).normalize()
         return Ray(origin, direction)
 

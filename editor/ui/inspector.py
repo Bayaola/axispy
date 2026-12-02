@@ -1724,19 +1724,13 @@ class {class_name}(ScriptComponent):
                 
             # Commit change to UndoManager
             def on_commit():
-                # Get current main window
                 mw = spin.window()
-                if hasattr(mw, 'undo_manager'):
+                if hasattr(mw, 'undo_manager') and old_values:
                     new_val = spin.value()
-                    # Only push if we have old_values (focus happened)
-                    if old_values:
-                        # Check if actually changed from start (approx)
-                        # Actually we should just push, command system handles it?
-                        # Or optimize.
-                        # If mixed, any change is a change.
-                        # If uniform, check against first.
-                        cmd = PropertyChangeCommand([t.entity for t in transforms], Transform, attr, old_values, new_val)
+                    if any(ov != new_val for ov in old_values):
+                        cmd = PropertyChangeCommand([t.entity for t in transforms], Transform, attr, list(old_values), new_val)
                         mw.undo_manager.push(cmd)
+                    old_values.clear()
             
             spin.editingFinished.connect(on_commit)
                 
@@ -1833,8 +1827,11 @@ class {class_name}(ScriptComponent):
             def on_commit():
                 mw = spin.window()
                 if hasattr(mw, 'undo_manager') and old_values:
-                    cmd = PropertyChangeCommand([c.entity for c in cameras], CameraComponent, attr, old_values, spin.value())
-                    mw.undo_manager.push(cmd)
+                    new_val = spin.value()
+                    if any(ov != new_val for ov in old_values):
+                        cmd = PropertyChangeCommand([c.entity for c in cameras], CameraComponent, attr, list(old_values), new_val)
+                        mw.undo_manager.push(cmd)
+                    old_values.clear()
             if hasattr(spin, "editingFinished"):
                 spin.editingFinished.connect(on_commit)
             return spin
@@ -2011,8 +2008,11 @@ class {class_name}(ScriptComponent):
             def on_commit():
                 mw = spin.window()
                 if hasattr(mw, 'undo_manager') and old_values:
-                    cmd = PropertyChangeCommand([s.entity for s in sprites], SpriteRenderer, attr, old_values, spin.value())
-                    mw.undo_manager.push(cmd)
+                    new_val = spin.value()
+                    if any(ov != new_val for ov in old_values):
+                        cmd = PropertyChangeCommand([s.entity for s in sprites], SpriteRenderer, attr, list(old_values), new_val)
+                        mw.undo_manager.push(cmd)
+                    old_values.clear()
             spin.editingFinished.connect(on_commit)
             
             return spin
@@ -2653,8 +2653,11 @@ class {class_name}:
             def on_commit():
                 mw = spin.window()
                 if hasattr(mw, 'undo_manager') and old_values:
-                    cmd = PropertyChangeCommand([c.entity for c in colliders], BoxCollider2D, attr, old_values, spin.value())
-                    mw.undo_manager.push(cmd)
+                    new_val = spin.value()
+                    if any(ov != new_val for ov in old_values):
+                        cmd = PropertyChangeCommand([c.entity for c in colliders], BoxCollider2D, attr, list(old_values), new_val)
+                        mw.undo_manager.push(cmd)
+                    old_values.clear()
 
             spin.editingFinished.connect(on_commit)
             return spin
@@ -2751,8 +2754,11 @@ class {class_name}:
             def on_commit():
                 mw = spin.window()
                 if hasattr(mw, 'undo_manager') and old_values:
-                    cmd = PropertyChangeCommand([c.entity for c in colliders], CircleCollider2D, attr, old_values, spin.value())
-                    mw.undo_manager.push(cmd)
+                    new_val = spin.value()
+                    if any(ov != new_val for ov in old_values):
+                        cmd = PropertyChangeCommand([c.entity for c in colliders], CircleCollider2D, attr, list(old_values), new_val)
+                        mw.undo_manager.push(cmd)
+                    old_values.clear()
 
             spin.editingFinished.connect(on_commit)
             return spin
@@ -2843,8 +2849,11 @@ class {class_name}:
             def on_commit():
                 mw = spin.window()
                 if hasattr(mw, 'undo_manager') and old_values:
-                    cmd = PropertyChangeCommand([c.entity for c in colliders], PolygonCollider2D, attr, old_values, spin.value())
-                    mw.undo_manager.push(cmd)
+                    new_val = spin.value()
+                    if any(ov != new_val for ov in old_values):
+                        cmd = PropertyChangeCommand([c.entity for c in colliders], PolygonCollider2D, attr, list(old_values), new_val)
+                        mw.undo_manager.push(cmd)
+                    old_values.clear()
 
             spin.editingFinished.connect(on_commit)
             return spin

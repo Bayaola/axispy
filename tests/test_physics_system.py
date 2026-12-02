@@ -518,8 +518,8 @@ class TestPhysicsBodyCaching:
             physics_world.update(0.016)
         assert decomp_calls == 1
 
-        # Changing rotation invalidates local shape and decomposes once for new orientation
+        # Changing rotation rotates the cached local decomposition without re-running ear-clipping
         concave.get_component(Transform).rotation = 45.0
         for _ in range(5):
             physics_world.update(0.016)
-        assert decomp_calls == 2
+        assert decomp_calls == 1

@@ -161,10 +161,14 @@ class FindReplaceBar(QWidget):
         if not text:
             return
         count = 0
-        self._editor.setCursorPosition(0, 0)
-        while self._editor.findFirst(text, False, False, False, False):
-            self._editor.replace(replacement)
-            count += 1
+        self._editor.beginUndoAction()
+        try:
+            self._editor.setCursorPosition(0, 0)
+            while self._editor.findFirst(text, False, False, False, False):
+                self._editor.replace(replacement)
+                count += 1
+        finally:
+            self._editor.endUndoAction()
         if count:
             self._editor.setCursorPosition(0, 0)
 
@@ -370,7 +374,11 @@ class CodeEditor(QsciScintilla):
         script_methods = [
             "self.on_start()",
             "self.on_update(dt)",
-            "self.on_collision_enter(other)",
+            "self.on_collision_enter(other, info)",
+            "self.on_collision_exit(other)",
+            "self.on_destroy()",
+            "self.on_enable()",
+            "self.on_disable()",
             "self.find(name)",
             "self.get_children(name)",
             "self.destroy()",
@@ -383,9 +391,16 @@ class CodeEditor(QsciScintilla):
             "self.unsubscribe_from_event(event_name, callback)",
             "self.emit_global_event(event_name)",
             "self.emit_local_event(event_name)",
+            "self.emit_global_event_immediate(event_name)",
+            "self.emit_local_event_immediate(event_name)",
             "self.instantiate_prefab(prefab_path)",
             "self.spawn_prefab(prefab_path)",
+            "self.start_coroutine(generator)",
+            "self.stop_coroutines()",
+            "self.tween(entity, attr_path, target)",
+            "self.cancel_tweens(entity)",
             "self.entity",
+            "self.logger",
         ]
         for entry in script_methods:
             apis.add(entry)
@@ -399,8 +414,11 @@ class CodeEditor(QsciScintilla):
             "self.entity.world",
             "self.entity.layer",
             "self.entity.groups",
+            "self.entity.tags",
+            "self.entity.events",
             "self.entity.add_component(component)",
             "self.entity.get_component(component_type)",
+            "self.entity.get_components(component_type)",
             "self.entity.remove_component(component_type)",
             "self.entity.add_child(child)",
             "self.entity.remove_child(child)",
@@ -408,6 +426,9 @@ class CodeEditor(QsciScintilla):
             "self.entity.get_children()",
             "self.entity.get_children_copy()",
             "self.entity.add_group(group)",
+            "self.entity.add_tag(tag)",
+            "self.entity.has_tag(tag)",
+            "self.entity.remove_tag(tag)",
             "self.entity.remove_group(group)",
             "self.entity.has_group(group)",
             "self.entity.set_layer(layer)",
@@ -507,6 +528,14 @@ class CodeEditor(QsciScintilla):
             "from core.components import CameraComponent",
             "from core.components import ParticleEmitterComponent",
             "from core.vector import Vector2",
+            "from core.math3d import Vector3, Quaternion, Matrix4, Ray",
+            "from core.components import Transform3D, Camera3D, MeshRenderer, SkinnedMeshRenderer, Animator3D, ParticleEmitter3D",
+            "from core.components import Rigidbody3D, BoxCollider3D, SphereCollider3D, CapsuleCollider3D, MeshCollider3D",
+            "from core.components import DirectionalLight3D, PointLight3D, SpotLight3D, LODGroupComponent, LODLevel",
+            "from core.input_map import InputMap",
+            "from core.save_manager import SaveManager",
+            "from core.object_pool import ObjectPool",
+            "from core.state_machine import StateMachine",
         ]
         for entry in common_imports:
             apis.add(entry)
@@ -595,12 +624,16 @@ class ScriptEditorWidget(QWidget):
         self.project_path = ""
         self._find_bars: dict[int, FindReplaceBar] = {}
 
-        # Global shortcuts
-        QShortcut(QKeySequence("Ctrl+F"), self, self._toggle_find_bar)
-        QShortcut(QKeySequence("Ctrl+H"), self, self._toggle_find_bar)
-        QShortcut(QKeySequence("Ctrl+G"), self, self._goto_line)
-        QShortcut(QKeySequence("Ctrl+/"), self, self._toggle_comment)
-        QShortcut(QKeySequence("Ctrl+D"), self, self._duplicate_line)
+        # Widget-scoped shortcuts (avoid colliding with HierarchyDock Ctrl+D, etc.)
+        for seq, slot in (
+            ("Ctrl+F", self._toggle_find_bar),
+            ("Ctrl+H", self._toggle_find_bar),
+            ("Ctrl+G", self._goto_line),
+            ("Ctrl+/", self._toggle_comment),
+            ("Ctrl+D", self._duplicate_line),
+        ):
+            sc = QShortcut(QKeySequence(seq), self, slot)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
 
     # -----------------------------------------------------------------------
     # Theme
@@ -622,17 +655,34 @@ class ScriptEditorWidget(QWidget):
             if existing_index != -1:
                 editor = self.tabs.widget(existing_index)
                 editor.setPlainText(content)
+                editor.setModified(False)
+                self._update_tab_title(existing_index, editor)
                 self.tabs.setCurrentIndex(existing_index)
             else:
                 editor = CodeEditor()
                 editor.setPlainText(content)
+                editor.setModified(False)
                 editor.setProperty("file_path", path)
                 title = os.path.basename(path)
                 index = self.tabs.addTab(editor, title)
+                editor.modificationChanged.connect(
+                    lambda _m, ed=editor: self._on_editor_modified(ed)
+                )
                 self.tabs.setCurrentIndex(index)
             self.save_action.setEnabled(True)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Error opening file {path}: {e}")
+
+    def _update_tab_title(self, index: int, editor):
+        file_path = editor.property("file_path") or ""
+        base = os.path.basename(file_path) if file_path else "Untitled"
+        title = f"{base}*" if editor.isModified() else base
+        self.tabs.setTabText(index, title)
+
+    def _on_editor_modified(self, editor):
+        idx = self.tabs.indexOf(editor)
+        if idx != -1:
+            self._update_tab_title(idx, editor)
 
     def save_file(self):
         editor = self.tabs.currentWidget()
@@ -642,6 +692,10 @@ class ScriptEditorWidget(QWidget):
                 try:
                     with open(file_path, "w") as f:
                         f.write(editor.toPlainText())
+                    editor.setModified(False)
+                    idx = self.tabs.indexOf(editor)
+                    if idx != -1:
+                        self._update_tab_title(idx, editor)
                     print(f"Saved file {file_path}")
                 except Exception as e:
                     QMessageBox.critical(self, "Error", f"Error saving file {file_path}: {e}")
@@ -649,7 +703,23 @@ class ScriptEditorWidget(QWidget):
     def close_tab(self, index):
         widget = self.tabs.widget(index)
         if widget:
+            if hasattr(widget, "isModified") and widget.isModified():
+                file_path = widget.property("file_path") or "Untitled"
+                reply = QMessageBox.question(
+                    self,
+                    "Unsaved Script",
+                    f"Save changes to '{os.path.basename(file_path)}' before closing?",
+                    QMessageBox.StandardButton.Save
+                    | QMessageBox.StandardButton.Discard
+                    | QMessageBox.StandardButton.Cancel,
+                )
+                if reply == QMessageBox.StandardButton.Cancel:
+                    return
+                if reply == QMessageBox.StandardButton.Save:
+                    self.tabs.setCurrentIndex(index)
+                    self.save_file()
             self._find_bars.pop(id(widget), None)
+            self.tabs.removeTab(index)
             widget.deleteLater()
 
     def _normalize_path(self, path: str) -> str:

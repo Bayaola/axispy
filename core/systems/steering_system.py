@@ -157,12 +157,12 @@ class SteeringSystem(System):
             # Seek
             seek = comps.get(SeekBehavior)
             if seek and seek.enabled:
-                total_force += self._seek(pos, seek.target, agent.max_speed) * seek.weight
+                total_force += self._seek(pos, seek.target, agent.max_speed, agent._velocity) * seek.weight
 
             # Flee
             flee = comps.get(FleeBehavior)
             if flee and flee.enabled:
-                total_force += self._flee(pos, flee.target, agent.max_speed, flee.panic_distance) * flee.weight
+                total_force += self._flee(pos, flee.target, agent.max_speed, flee.panic_distance, agent._velocity) * flee.weight
 
             # Arrive
             arrive = comps.get(ArriveBehavior)
@@ -196,13 +196,13 @@ class SteeringSystem(System):
             coh = comps.get(CohesionBehavior)
             if coh and coh.enabled and coh.neighbor_radius > 0.0:
                 candidates = neighbors if neighbors is not None else agent_data
-                total_force += self._cohesion(entity, pos, candidates, coh.neighbor_radius, agent.max_speed) * coh.weight
+                total_force += self._cohesion(entity, pos, candidates, coh.neighbor_radius, agent.max_speed, agent._velocity) * coh.weight
 
             # Alignment
             ali = comps.get(AlignmentBehavior)
             if ali and ali.enabled and ali.neighbor_radius > 0.0:
                 candidates = neighbors if neighbors is not None else agent_data
-                total_force += self._alignment(entity, candidates, ali.neighbor_radius, self_pos=pos) * ali.weight
+                total_force += self._alignment(entity, candidates, ali.neighbor_radius, self_pos=pos, current_vel=agent._velocity) * ali.weight
 
             # Clamp total force
             if total_force.sqr_magnitude() > agent.max_force * agent.max_force:
@@ -218,7 +218,7 @@ class SteeringSystem(System):
 
             # Drag
             if agent.drag > 0.0:
-                damping = max(0.0, 1.0 - agent.drag * dt)
+                damping = math.exp(-agent.drag * dt)
                 agent._velocity *= damping
 
             # Clamp speed
@@ -240,14 +240,17 @@ class SteeringSystem(System):
     # -- Individual behaviour calculations ----------------------------------
 
     @staticmethod
-    def _seek(pos: Vector3, target: Vector3, max_speed: float) -> Vector3:
+    def _seek(pos: Vector3, target: Vector3, max_speed: float,
+              current_vel: Vector3 | None = None) -> Vector3:
         desired = target - pos
         if desired.sqr_magnitude() < 0.0001:
             return Vector3.zero()
-        return desired.normalize() * max_speed
+        desired_vel = desired.normalize() * max_speed
+        return desired_vel - current_vel if current_vel is not None else desired_vel
 
     @staticmethod
-    def _flee(pos: Vector3, target: Vector3, max_speed: float, panic_dist: float) -> Vector3:
+    def _flee(pos: Vector3, target: Vector3, max_speed: float, panic_dist: float,
+              current_vel: Vector3 | None = None) -> Vector3:
         diff = pos - target
         dist_sq = diff.sqr_magnitude()
         if panic_dist > 0 and dist_sq > panic_dist * panic_dist:
@@ -256,8 +259,10 @@ class SteeringSystem(System):
             v = Vector3(random.uniform(-1, 1), random.uniform(-1, 1), random.uniform(-1, 1))
             if v.sqr_magnitude() < 1e-6:
                 v = Vector3(1.0, 0.0, 0.0)
-            return v.normalize() * max_speed
-        return diff.normalize() * max_speed
+            desired_vel = v.normalize() * max_speed
+        else:
+            desired_vel = diff.normalize() * max_speed
+        return desired_vel - current_vel if current_vel is not None else desired_vel
 
     @staticmethod
     def _arrive(pos: Vector3, target: Vector3, max_speed: float,
@@ -287,8 +292,8 @@ class SteeringSystem(System):
             heading = v2.normalize() if speed >= 0.001 else Vector2(1.0, 0.0)
             circle_center = heading * circle_dist
             displacement = Vector2(
-                math.cos(math.radians(wander_angle)) * circle_rad,
-                math.sin(math.radians(wander_angle)) * circle_rad,
+                math.cos(math.radians(new_angle)) * circle_rad,
+                math.sin(math.radians(new_angle)) * circle_rad,
             )
             force = circle_center + displacement
             return Vector3(force.x, force.y, 0.0), new_angle
@@ -308,7 +313,7 @@ class SteeringSystem(System):
         side = side.normalize()
         up2 = heading.cross(side).normalize()
 
-        a = math.radians(wander_angle)
+        a = math.radians(new_angle)
         circle_center = heading * circle_dist
         displacement = (side * math.cos(a) + up2 * math.sin(a)) * circle_rad
         force = circle_center + displacement
@@ -333,7 +338,8 @@ class SteeringSystem(System):
     @staticmethod
     def _cohesion(self_entity: Entity, pos: Vector3,
                   agent_data: list, neighbor_radius: float,
-                  max_speed: float) -> Vector3:
+                  max_speed: float,
+                  current_vel: Vector3 | None = None) -> Vector3:
         center = Vector3.zero()
         count = 0
         r_sq = neighbor_radius * neighbor_radius
@@ -350,12 +356,14 @@ class SteeringSystem(System):
         desired = center - pos
         if desired.sqr_magnitude() < 0.0001:
             return Vector3.zero()
-        return desired.normalize() * max_speed
+        desired_vel = desired.normalize() * max_speed
+        return desired_vel - current_vel if current_vel is not None else desired_vel
 
     @staticmethod
     def _alignment(self_entity: Entity,
                    agent_data: list, neighbor_radius: float,
-                   self_pos: Vector3 | None = None) -> Vector3:
+                   self_pos: Vector3 | None = None,
+                   current_vel: Vector3 | None = None) -> Vector3:
         avg_vel = Vector3.zero()
         count = 0
         if self_pos is None:
@@ -379,4 +387,4 @@ class SteeringSystem(System):
         if count == 0:
             return Vector3.zero()
         avg_vel *= (1.0 / count)
-        return avg_vel
+        return avg_vel - current_vel if current_vel is not None else avg_vel

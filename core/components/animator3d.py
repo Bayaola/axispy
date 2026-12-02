@@ -116,11 +116,16 @@ class Animator3D(Component):
                 elif self.time < 0.0:
                     self.time = 0.0
 
+        eval_key = (id(clip), float(self.time))
+        if not self.is_playing and getattr(self, "_last_eval_key", None) == eval_key and self._bone_matrices:
+            return
+
         asset = self._ensure_asset()
         if asset is None:
             self._bone_matrices = []
             self._skin_palettes = []
             self._world_matrices = []
+            self._last_eval_key = None
             return
         from core.math3d import Matrix4
         from core.mesh3d import compute_skin_palettes_from_worlds, compute_world_matrices
@@ -129,6 +134,7 @@ class Animator3D(Component):
         self._world_matrices = [Matrix4(w) for w in worlds]
         self._skin_palettes = palettes
         self._bone_matrices = palettes[0] if palettes else []
+        self._last_eval_key = eval_key
 
     def get_bone_palette(self, skin_index: int = 0) -> list:
         if 0 <= skin_index < len(self._skin_palettes):
