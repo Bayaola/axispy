@@ -103,7 +103,7 @@ def _collectable_packages() -> list[str]:
         "pygame",
         "PyQt6",
         "PIL",
-        "pygbag",
+        "pygodide",
         "PyInstaller",
         "websockets",
         "webview",

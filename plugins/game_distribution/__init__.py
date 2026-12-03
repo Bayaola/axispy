@@ -197,29 +197,48 @@ def _refresh_gd_contributions(project_path: str = ""):
 
 class GameDistributionAPI:
     @staticmethod
-    def show_ad(ad_type="interstitial"):
-        import sys
-        if sys.platform == "emscripten":
+    def _window():
+        """Return the browser window object on web builds, else None.
+
+        Pyodide exposes the JS global via ``js.window``; the legacy pygbag
+        runtime injected it as ``platform.window``. Both report
+        ``sys.platform == "emscripten"``.
+        """
+        if sys.platform != "emscripten":
+            return None
+        try:
+            from js import window  # Pyodide
+            return window
+        except Exception:
+            pass
+        try:
             import platform
-            platform.window.requestGameAd(ad_type)
-            return True
-        return False
-        
+            return getattr(platform, "window", None)  # pygbag
+        except Exception:
+            return None
+
+    @staticmethod
+    def show_ad(ad_type="interstitial"):
+        window = GameDistributionAPI._window()
+        if window is None:
+            return False
+        request_ad = getattr(window, "requestGameAd", None)
+        if request_ad is None:
+            return False
+        request_ad(ad_type)
+        return True
+
     @staticmethod
     def is_paused():
-        import sys
-        if sys.platform == "emscripten":
-            import platform
-            return bool(getattr(platform.window, "gdGamePaused", False))
-        return False
+        window = GameDistributionAPI._window()
+        return bool(getattr(window, "gdGamePaused", False)) if window is not None else False
 
     @staticmethod
     def is_reward_granted():
-        import sys
-        if sys.platform == "emscripten":
-            import platform
-            granted = bool(getattr(platform.window, "gdRewardGranted", False))
-            if granted:
-                platform.window.gdRewardGranted = False
-            return granted
-        return False
+        window = GameDistributionAPI._window()
+        if window is None:
+            return False
+        granted = bool(getattr(window, "gdRewardGranted", False))
+        if granted:
+            window.gdRewardGranted = False
+        return granted

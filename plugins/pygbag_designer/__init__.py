@@ -59,7 +59,7 @@ def _inject_project_settings():
             designer_config = self.config_data.get("pygbag_designer", {})
 
             # ── Pygbag Designer group ────────────────────────────────
-            group = QGroupBox("Pygbag Loading Screen Designer")
+            group = QGroupBox("Web Loading Screen Designer")
             layout = QFormLayout(group)
 
             # Background color
@@ -139,7 +139,7 @@ def _inject_project_settings():
             layout.addRow("Layout:", self.pgd_layout_combo)
 
             # Preview hint
-            hint = QLabel("These settings customize the pygbag web loading screen template.\n"
+            hint = QLabel("These settings customize the web loading screen (pygodide build).\n"
                           "All web plugins (Game Distribution, etc.) can also add their own\n"
                           "scripts and styles — they are merged automatically.")
             hint.setWordWrap(True)
