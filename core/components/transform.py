@@ -4,12 +4,20 @@ from core.ecs import Component
 from core.vector import Vector2
 
 
+def _coerce_pivot2(value) -> Vector2:
+    if isinstance(value, Vector2):
+        return Vector2(value.x, value.y)
+    if hasattr(value, "__len__") and len(value) == 2:
+        return Vector2(float(value[0]), float(value[1]))
+    raise ValueError(f"Expected Vector2 or 2-tuple for pivot, got {value!r}")
+
+
 class Transform(Component):
     """2D world-space transform with lazy affine child propagation."""
 
     _pending_count: int = 0
 
-    def __init__(self, x=0.0, y=0.0, rotation=0.0, scale_x=1.0, scale_y=1.0):
+    def __init__(self, x=0.0, y=0.0, rotation=0.0, scale_x=1.0, scale_y=1.0, pivot=None):
         self._position = Vector2(x, y)
         self._scale = Vector2(scale_x, scale_y)
         self._rotation = rotation
@@ -24,6 +32,7 @@ class Transform(Component):
         self._p_drot = 0.0
         self._p_srx = 1.0
         self._p_sry = 1.0
+        self._pivot = Vector2(0.5, 0.5) if pivot is None else _coerce_pivot2(pivot)
 
     def _sync_from_ancestors(self) -> None:
         if Transform._pending_count == 0:
@@ -261,6 +270,19 @@ class Transform(Component):
         ratio_x = new_sx / old_sx if old_sx != 0 else 1.0
         ratio_y = new_sy / old_sy if old_sy != 0 else 1.0
         self._propagate(0, 0, 0, ratio_x, ratio_y, self._position.x, self._position.y)
+
+    # -- Pivot ----------------------------------------------------------------
+    # The pivot is the point of the entity's local bounds that is placed at
+    # ``position``. Rotations, scales and translations are centered on the
+    # pivot, i.e. on ``position`` itself. Default (0.5, 0.5) is the center.
+
+    @property
+    def pivot(self) -> Vector2:
+        return self._pivot.copy()
+
+    @pivot.setter
+    def pivot(self, value) -> None:
+        self._pivot = _coerce_pivot2(value)
 
     def translate(self, dx: float, dy: float):
         if Transform._pending_count:

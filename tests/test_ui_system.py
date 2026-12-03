@@ -412,11 +412,12 @@ class TestWorldUIQuad:
         # 100px @ 100px/unit = 1.0 world unit wide, 50px = 0.5 high
         assert wu == pytest.approx(1.0)
         assert hu == pytest.approx(0.5)
-        # Top-left corner (unit-quad vertex -0.5,-0.5) sits at the transform pos
-        corner = model.transform_point(Vector3(-0.5, -0.5, 0.0))
-        assert corner.x == pytest.approx(1.0)
-        assert corner.y == pytest.approx(2.0)
-        assert corner.z == pytest.approx(3.0)
+        # Default pivot is center: the unit-quad center (0.5, 0.5) sits at the
+        # transform position.
+        center = model.transform_point(Vector3(0.5, 0.5, 0.0))
+        assert center.x == pytest.approx(1.0)
+        assert center.y == pytest.approx(2.0)
+        assert center.z == pytest.approx(3.0)
 
     def test_ray_hit_ui_quad_front(self, ui_world):
         from core.math3d import Vector3
@@ -483,7 +484,7 @@ class TestWorldUIPicking:
         view = ui_sys._get_primary_3d_view()
         assert view is not None
         pv = view["proj"] * view["view"]
-        clip = pv.transform_point(Vector3(0.5, 0.25, 0.0))
+        clip = pv.transform_point(Vector3(0.0, 0.0, 0.0))
         vx, vy, vw, vh = view["viewport"]
         px = vx + ((clip.x + 1.0) * 0.5) * vw
         # clip.y is NDC (y-up); screen y is flipped
@@ -565,7 +566,7 @@ class TestUIRenderSystemOrdering:
         light_ent.add_component(PointLight2D(radius=500))
 
         world.update(0.016)
-        r, g, b, _ = surf.get_at((100, 70))
+        r, g, b, _ = surf.get_at((50, 50))
         assert r > 150 and g < 100 and b < 100
 
 
@@ -698,8 +699,9 @@ class TestWorldModeFallback:
         e3d.add_component(ButtonComponent(width=10, height=10))
 
         rs.render_ui(world.entities)
-        # 2D entity's button color drawn near (100,100); 3D entity skipped
-        assert surf.get_at((105, 105)) == (100, 100, 100, 255)  # ButtonComponent default
+        # 2D entity's button color drawn near (100,100) (center, default pivot);
+        # 3D entity skipped (world quad path)
+        assert surf.get_at((100, 100)) == (100, 100, 100, 255)  # ButtonComponent default
 
     def test_get_ui_transform_consistent_with_render(self):
         from core.systems.ui_system import UISystem
@@ -831,14 +833,14 @@ class TestScreenSpaceGizmo:
         e = self._make_ui_entity(world)
         g = ScreenSpaceGizmo()
         g.set_targets([e])
-        # anchor = center of 100x40 button at (100,100) -> (150, 120); sx=sy=1
-        assert g.handle_event("MOUSEBUTTONDOWN", (205, 120), 1.0, 1.0) is True
+        # anchor = pivot = (100, 100); sx=sy=1
+        assert g.handle_event("MOUSEBUTTONDOWN", (140, 100), 1.0, 1.0) is True
         assert g.active_axis == ScreenSpaceGizmo.AXIS_X
-        assert g.handle_event("MOUSEMOTION", (215, 120), 1.0, 1.0) is True
+        assert g.handle_event("MOUSEMOTION", (150, 100), 1.0, 1.0) is True
         t = e.get_component(__import__('core.components', fromlist=['Transform3D']).Transform3D)
         assert t.x == pytest.approx(110.0)
         assert t.y == pytest.approx(100.0)
-        assert g.handle_event("MOUSEBUTTONUP", (215, 120), 1.0, 1.0) is True
+        assert g.handle_event("MOUSEBUTTONUP", (150, 100), 1.0, 1.0) is True
         assert g.active_axis == ScreenSpaceGizmo.AXIS_NONE
 
     def test_render_draws_axes(self):
@@ -851,9 +853,9 @@ class TestScreenSpaceGizmo:
         surf = pygame.Surface((400, 300))
         surf.fill((0, 0, 0))
         g.render(surf, 1.0, 1.0)
-        # axis line pixels near anchor (150,120) should be non-black
-        assert surf.get_at((200, 120)) != (0, 0, 0)
-        assert surf.get_at((150, 170)) != (0, 0, 0)
+        # axis line pixels near pivot (100,100) should be non-black
+        assert surf.get_at((140, 100)) != (0, 0, 0)
+        assert surf.get_at((100, 140)) != (0, 0, 0)
 
     def test_rotate_drag_changes_roll(self):
         import pygame
@@ -863,13 +865,13 @@ class TestScreenSpaceGizmo:
         g = ScreenSpaceGizmo()
         g.set_mode(ScreenSpaceGizmo.MODE_ROTATE)
         g.set_targets([e])
-        # ring radius 60 around anchor (150,120): click at (210,120)
-        assert g.handle_event("MOUSEBUTTONDOWN", (210, 120), 1.0, 1.0) is True
-        # move to bottom of ring -> +90 degrees
-        g.handle_event("MOUSEMOTION", (150, 180), 1.0, 1.0)
+        # ring radius 60 around pivot (100,100): click at (160,100)
+        assert g.handle_event("MOUSEBUTTONDOWN", (160, 100), 1.0, 1.0) is True
+        # move to top of ring -> -90 degrees
+        g.handle_event("MOUSEMOTION", (100, 40), 1.0, 1.0)
         from core.components import Transform3D
         t = e.get_component(Transform3D)
-        assert abs(t.euler_angles.z - 90.0) < 1.0
+        assert abs(t.euler_angles.z - -90.0) < 1.0
 
     def test_scale_drag_scales_x_only(self):
         import pygame
@@ -879,9 +881,9 @@ class TestScreenSpaceGizmo:
         g = ScreenSpaceGizmo()
         g.set_mode(ScreenSpaceGizmo.MODE_SCALE)
         g.set_targets([e])
-        # X handle at (cx+size, cy) = (210,120)
-        assert g.handle_event("MOUSEBUTTONDOWN", (210, 120), 1.0, 1.0) is True
-        g.handle_event("MOUSEMOTION", (220, 120), 1.0, 1.0)
+        # X handle at (cx+size, cy) = (160,100)
+        assert g.handle_event("MOUSEBUTTONDOWN", (160, 100), 1.0, 1.0) is True
+        g.handle_event("MOUSEMOTION", (170, 100), 1.0, 1.0)
         from core.components import Transform3D
         t = e.get_component(Transform3D)
         assert t.scale_x > 1.0
@@ -901,10 +903,9 @@ class TestUIRotationRendering:
         e.add_component(Transform(x=100, y=100, rotation=90))
         e.add_component(ButtonComponent(width=100, height=40))
         rs.render_ui(world.entities)
-        # 90 deg about center (150,120): covers x 130-170, y 70-170
-        assert surf.get_at((140, 90)) == (100, 100, 100, 255)
-        # unrotated-only area stays empty
-        assert surf.get_at((105, 105)) == (0, 0, 0, 255)
+        # 90 deg about center (100, 100): pivot stays covered; far corner empty
+        assert surf.get_at((100, 100)) == (100, 100, 100, 255)
+        assert surf.get_at((140, 140)) == (0, 0, 0, 255)
 
     def test_unrotated_button_unchanged(self):
         import pygame
@@ -918,7 +919,8 @@ class TestUIRotationRendering:
         e.add_component(Transform(x=100, y=100))
         e.add_component(ButtonComponent(width=100, height=40))
         rs.render_ui(world.entities)
-        assert surf.get_at((150, 120)) == (100, 100, 100, 255)
+        # Default pivot is center: button is centered on the transform position.
+        assert surf.get_at((100, 100)) == (100, 100, 100, 255)
 
 
 class TestUIQuadWireframe:

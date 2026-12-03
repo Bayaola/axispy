@@ -6,6 +6,7 @@ import pygame
 from core.ecs import System, Entity
 from core.components.transform import Transform
 from core.components.transform3d import Transform3D
+from core.vector import Vector2
 from core.components.camera import CameraComponent
 from core.components.lod import LODGroupComponent
 from core.components.sprite_renderer import SpriteRenderer
@@ -346,9 +347,18 @@ class RenderSystem(System):
                 continue
             x = ox + transform_values[0] * sx
             y = oy + transform_values[1] * sy
+            anchor_x, anchor_y = x, y  # screen position of the pivot
             rotation = transform_values[2]
             scale_x = transform_values[3]
             scale_y = transform_values[4]
+            transform = entity.get_component(Transform) or entity.get_component(Transform3D)
+            pivot = transform.pivot if transform is not None else Vector2(0.5, 0.5)
+            from core.ui_raster import measure_ui_entity
+            mw, mh = measure_ui_entity(entity)
+            content_w = mw * scale_x * sx
+            content_h = mh * scale_y * sy
+            x = x - pivot.x * content_w
+            y = y - pivot.y * content_h
             bounds = self._ui_entity_screen_bounds(entity, transform_values, sx, sy, ox, oy)
             if bounds is not None and not self._rects_overlap(
                 bounds[0], bounds[1], bounds[2], bounds[3], cull_rect
@@ -357,18 +367,20 @@ class RenderSystem(System):
             self.overlay_dirty = True
 
             # Rotated entities are rasterized to a temp surface first so all
-            # widgets rotate together about the entity's center.
+            # widgets rotate together about the entity's pivot.
             entity_rotation = rotation
             temp_ui = None
             if entity_rotation != 0:
-                from core.ui_raster import measure_ui_entity
                 mw, mh = measure_ui_entity(entity)
                 tw = max(2, int(mw * scale_x * sx) + 16)
                 th = max(2, int(mh * scale_y * sy) + 16)
                 temp_ui = pygame.Surface((tw, th), pygame.SRCALPHA)
                 _main_surface = self.surface
                 self.surface = temp_ui
-                x, y = 8.0, 8.0
+                content_w = mw * scale_x * sx
+                content_h = mh * scale_y * sy
+                x = tw * 0.5 - pivot.x * content_w
+                y = th * 0.5 - pivot.y * content_h
                 rotation = 0.0  # per-widget rotation handled at entity level
 
             # 1. ImageRenderer (UI)
@@ -485,11 +497,7 @@ class RenderSystem(System):
             if temp_ui is not None:
                 self.surface = _main_surface
                 rotated_ui = pygame.transform.rotate(temp_ui, -entity_rotation)
-                w_surf = measure_ui_entity(entity)[0] * scale_x * sx
-                h_surf = measure_ui_entity(entity)[1] * scale_y * sy
-                cx = ox + transform_values[0] * sx + w_surf / 2.0
-                cy = oy + transform_values[1] * sy + h_surf / 2.0
-                self.surface.blit(rotated_ui, rotated_ui.get_rect(center=(int(cx), int(cy))))
+                self.surface.blit(rotated_ui, rotated_ui.get_rect(center=(int(anchor_x), int(anchor_y))))
 
         if viewport_rect:
             self.surface.set_clip(clip_backup)
@@ -796,10 +804,22 @@ class RenderSystem(System):
             flip_y = transform_values[4] < 0
             if flip_x or flip_y:
                 image = self._get_flipped_surface(image, flip_x, flip_y)
+
+            pivot = transform.pivot
+            pivot_px = pivot.x * image.get_width()
+            pivot_py = pivot.y * image.get_height()
             relative_rotation = transform_values[2] - cam_rotation
             if relative_rotation != 0:
-                image = pygame.transform.rotate(image, -relative_rotation)
-            rect = image.get_rect(center=(int(scr_x), int(scr_y)))
+                # Rotate about the pivot: place the image so its pivot sits at the
+                # surface center, rotate about that center (= pivot), then re-center
+                # the result on the pivot's screen position.
+                sw, sh = image.get_size()
+                surf = pygame.Surface((sw, sh), pygame.SRCALPHA)
+                surf.blit(image, (sw * 0.5 - pivot_px, sh * 0.5 - pivot_py))
+                image = pygame.transform.rotate(surf, -relative_rotation)
+                rect = image.get_rect(center=(int(scr_x), int(scr_y)))
+            else:
+                rect = image.get_rect(topleft=(int(scr_x - pivot_px), int(scr_y - pivot_py)))
             _blit_sequence.append((image, rect))
 
         # P11-5: Batch all sprite blits in a single call

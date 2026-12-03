@@ -281,15 +281,17 @@ class ScreenSpaceGizmo:
         self.mode = int(mode)
 
     def _anchor(self, sx: float, sy: float):
-        """Average screen position (surface px) of the targets' centers."""
-        from core.ui_raster import measure_ui_entity
+        """Average screen position (surface px) of the targets' pivots.
+
+        ``Transform3D.x/y`` is the pivot location (default: center of the
+        entity), so no half-size offset is applied here.
+        """
         if not self.targets:
             return 0.0, 0.0
         ax = ay = 0.0
         for ent, tr in self.targets:
-            w_px, h_px = measure_ui_entity(ent)
-            ax += (tr.x + w_px * tr.scale_x / 2.0) * sx
-            ay += (tr.y + h_px * tr.scale_y / 2.0) * sy
+            ax += float(tr.x) * sx
+            ay += float(tr.y) * sy
         n = len(self.targets)
         return ax / n, ay / n
 

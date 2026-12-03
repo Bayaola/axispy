@@ -34,7 +34,11 @@ from core.components.steering import (
 from core.components.light import PointLight2D, SpotLight2D, LightOccluder2D
 from core.serializer import SceneSerializer
 from core.animation import AnimationController
-from editor.undo_manager import PropertyChangeCommand, EntityPropertyChangeCommand
+from editor.undo_manager import (
+    PropertyChangeCommand,
+    EntityPropertyChangeCommand,
+    PerEntityPropertyChangeCommand,
+)
 from core.vector import Vector2
 from core.resources import ResourceManager
 import os
@@ -52,6 +56,7 @@ from editor.ui.component_editor import (
     TextField,
     UndoableDoubleSpinBox,
     UndoableLineEdit,
+    Vec2Field,
     Vec3Field,
 )
 
@@ -1742,6 +1747,55 @@ class {class_name}(ScriptComponent):
         scale_x_spin = create_spin('scale_x', 0.01, 100, 0.1)
         scale_y_spin = create_spin('scale_y', 0.01, 100, 0.1)
 
+        def create_pivot_spin(axis_idx):
+            values = [float(t.pivot[axis_idx]) for t in transforms]
+            spin = UndoableDoubleSpinBox()
+            spin.setRange(-1000000.0, 1000000.0)
+            spin.setSingleStep(0.01)
+            spin.setDecimals(3)
+
+            first = values[0]
+            is_mixed = any(abs(v - first) > 0.0001 for v in values)
+
+            old_values = []
+            def on_focus():
+                nonlocal old_values
+                old_values = [t.pivot for t in transforms]
+            spin.focused.connect(on_focus)
+
+            def on_change(val):
+                spin.setStyleSheet("")
+                for t in transforms:
+                    p = t.pivot
+                    coords = [float(p[0]), float(p[1])]
+                    coords[axis_idx] = float(val)
+                    t.pivot = coords
+
+            spin.valueChanged.connect(on_change)
+
+            def on_commit():
+                nonlocal old_values
+                mw = spin.window()
+                if hasattr(mw, 'undo_manager') and old_values:
+                    new_values = [t.pivot for t in transforms]
+                    if any(ov != nv for ov, nv in zip(old_values, new_values)):
+                        cmd = PerEntityPropertyChangeCommand(
+                            [t.entity for t in transforms], Transform, "pivot",
+                            old_values, new_values)
+                        mw.undo_manager.push(cmd)
+                    old_values.clear()
+
+            spin.editingFinished.connect(on_commit)
+
+            spin.setValue(first)
+            if is_mixed:
+                spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
+                spin.setToolTip(f"Mixed values. First value shown: {first}")
+            return spin
+
+        pivot_x_spin = create_pivot_spin(0)
+        pivot_y_spin = create_pivot_spin(1)
+
         def refresh_spins():
             if not transforms:
                 return
@@ -1767,6 +1821,17 @@ class {class_name}(ScriptComponent):
                     spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;")
                 spin.blockSignals(False)
 
+            for spin, axis_idx in ((pivot_x_spin, 0), (pivot_y_spin, 1)):
+                values = [float(t.pivot[axis_idx]) for t in transforms]
+                if not values:
+                    continue
+                first = values[0]
+                is_mixed = any(abs(v - first) > 0.0001 for v in values)
+                spin.blockSignals(True)
+                spin.setValue(first)
+                spin.setStyleSheet("background-color: #4d4d33; color: #ffff99;" if is_mixed else "")
+                spin.blockSignals(False)
+
         if hasattr(self, 'update_callbacks'):
             self.update_callbacks.append(refresh_spins)
 
@@ -1775,6 +1840,8 @@ class {class_name}(ScriptComponent):
         form.addRow("Rotation", rot_spin)
         form.addRow("Scale X", scale_x_spin)
         form.addRow("Scale Y", scale_y_spin)
+        form.addRow("Pivot X", pivot_x_spin)
+        form.addRow("Pivot Y", pivot_y_spin)
         entities = [t.entity for t in transforms if t.entity is not None]
         self._add_entity_transform_rows(form, group, entities)
 
@@ -3942,6 +4009,7 @@ class {class_name}:
             Vec3Field("position", "Position", attrs=("x", "y", "z"), step=0.1, decimals=3),
             Vec3Field("rotation", "Rotation", attrs=("rotation_x", "rotation_y", "rotation_z"), min_val=-3600.0, max_val=3600.0, step=1.0, decimals=2),
             Vec3Field("scale", "Scale", attrs=("scale_x", "scale_y", "scale_z"), min_val=0.001, max_val=10000.0, step=0.1, decimals=3),
+            Vec3Field("pivot", "Pivot", min_val=-1000000.0, max_val=1000000.0, step=0.01, decimals=3),
         ))
         if hasattr(self, 'update_callbacks'):
             self.update_callbacks.append(editor.refresh)

@@ -275,5 +275,9 @@ def build_world_ui_quad(entity) -> tuple[Matrix4, float, float] | None:
     # Model-space extents (entity-local units, before transform scale).
     wu = w_px / ppu
     hu = h_px / ppu
-    inner = Matrix4.scaling(wu, hu, 1.0) * Matrix4.translation(0.5, 0.5, 0.0)
+    pivot = tr.pivot
+    # Place the entity's pivot point at the transform position: local unit
+    # quad [0, 1] x [0, 1] is scaled to (wu, hu) and shifted so that the pivot
+    # maps to the origin (i.e. to the transform position in world space).
+    inner = Matrix4.scaling(wu, hu, 1.0) * Matrix4.translation(-pivot.x, -pivot.y, 0.0)
     return tr.world_matrix * inner, wu, hu

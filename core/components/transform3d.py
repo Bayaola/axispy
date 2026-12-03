@@ -16,6 +16,14 @@ def _coerce_vec3(value, default_z: float = 0.0) -> Vector3:
     raise ValueError(f"Expected Vector3 or 3-tuple, got {value!r}")
 
 
+def _coerce_pivot3(value) -> Vector3:
+    if isinstance(value, Vector3):
+        return Vector3(value.x, value.y, value.z)
+    if hasattr(value, "__len__") and len(value) == 3:
+        return Vector3(float(value[0]), float(value[1]), float(value[2]))
+    raise ValueError(f"Expected Vector3 or 3-tuple for pivot, got {value!r}")
+
+
 class Transform3D(Component):
     """3D transform storing local position, rotation (quaternion), and scale."""
 
@@ -31,6 +39,7 @@ class Transform3D(Component):
         scale_y: float = 1.0,
         scale_z: float = 1.0,
         rotation: Quaternion | None = None,
+        pivot: Vector3 | tuple[float, float, float] | None = None,
     ):
         self.entity = None
         self._position = Vector3(x, y, z)
@@ -48,6 +57,7 @@ class Transform3D(Component):
         self._world_version = 0
         self._cached_parent_id: str | None = None
         self._cached_parent_version: int = -1
+        self._pivot = _coerce_pivot3(pivot) if pivot is not None else Vector3(0.5, 0.5, 0.5)
 
     def _invalidate_local(self) -> None:
         self._local_dirty = True
@@ -255,6 +265,20 @@ class Transform3D(Component):
     @scale_z.setter
     def scale_z(self, value: float) -> None:
         self._scale.z = float(value)
+        self._invalidate_local()
+
+    # -- Pivot ----------------------------------------------------------------
+    # The pivot is the point of the entity's local volume that is placed at
+    # ``position``. Rotations and scales are centered on the pivot, i.e. on
+    # ``position`` itself. Default (0.5, 0.5, 0.5) is the center.
+
+    @property
+    def pivot(self) -> Vector3:
+        return self._pivot.copy()
+
+    @pivot.setter
+    def pivot(self, value) -> None:
+        self._pivot = _coerce_pivot3(value)
         self._invalidate_local()
 
     # -- Matrices & world-space helpers --------------------------------------
