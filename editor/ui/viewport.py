@@ -21,7 +21,7 @@ from core.systems.steering_system import SteeringSystem
 from core.systems.ui_render_system import UIRenderSystem
 from core.systems.ui_system import UISystem
 from core.components.ui import UICanvasComponent, resolve_ui_mode
-from core.ui_raster import measure_ui_entity
+from core.ui_raster import measure_ui_entity, build_world_ui_quad
 from core.systems.timer_system import TimerSystem
 from core.systems.event_dispatch_system import EventDispatchSystem
 from core.systems.lighting_system import LightingSystem
@@ -215,6 +215,12 @@ class PygameViewport(QWidget):
         self.camera_zoom = 1.0
         self.panning = False
         self.last_mouse_pos = None
+
+        # Marquee (rectangle) selection state — set when left-press lands on
+        # empty space; Ctrl at press time makes the result additive.
+        self._marquee_start = None
+        self._marquee_rect = None
+        self._marquee_ctrl = False
 
         # 3D editor orbit / fly camera
         self._orbit_yaw = 35.0
@@ -526,6 +532,218 @@ class PygameViewport(QWidget):
                 best_t = t_hit
                 best_entity = entity
         return best_entity
+
+    # --- Marquee (rectangle) selection ---
+
+    def _apply_marquee_selection(self, rect: pygame.Rect, additive: bool):
+        """Select every entity whose bounds intersect the marquee rect."""
+        if not self.scene or not self.scene.world:
+            return
+        if self._is_3d_scene():
+            hits = self._marquee_entities_3d(rect)
+        else:
+            hits = self._marquee_entities_2d(rect)
+        if additive:
+            for entity in hits:
+                if entity not in self.selected_entities:
+                    self.selected_entities.append(entity)
+        else:
+            self.selected_entities = hits
+
+    def _marquee_entities_2d(self, rect: pygame.Rect):
+        wx0, wy0 = self._screen_to_world(rect.left, rect.top)
+        wx1, wy1 = self._screen_to_world(rect.right, rect.bottom)
+        min_x, max_x = min(wx0, wx1), max(wx0, wx1)
+        min_y, max_y = min(wy0, wy1), max(wy0, wy1)
+        hits = []
+        for entity in self.scene.world.entities:
+            if not entity.is_visible():
+                continue
+            bounds = self._entity_world_bounds_2d(entity)
+            if bounds is None:
+                continue
+            left, top, right, bottom = bounds
+            if left <= max_x and right >= min_x and top <= max_y and bottom >= min_y:
+                hits.append(entity)
+        return hits
+
+    def _entity_world_bounds_2d(self, entity):
+        """World-space AABB matching the click-pick bounds, or None."""
+        # Screen-space UI lives in design pixels, not world space — convert
+        # its rendered screen rect back to world coordinates.
+        if self._is_screen_ui_entity(entity):
+            ui_rect = self._ui_selection_rect_px(entity)
+            if ui_rect is not None:
+                x0, y0 = self._screen_to_world(ui_rect.left, ui_rect.top)
+                x1, y1 = self._screen_to_world(ui_rect.right, ui_rect.bottom)
+                return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        transform = entity.get_component(Transform)
+        if transform is None:
+            return None
+        ui_w, ui_h = measure_ui_entity(entity)
+        if ui_w > 0 and ui_h > 0:
+            w = ui_w * abs(transform.scale_x)
+            h = ui_h * abs(transform.scale_y)
+        else:
+            sprite = entity.get_component(SpriteRenderer)
+            if sprite:
+                # sprite.width/height are already scaled (world size)
+                w = abs(sprite.width)
+                h = abs(sprite.height)
+            else:
+                w = abs(50 * transform.scale_x)
+                h = abs(50 * transform.scale_y)
+        pivot = transform.pivot
+        rad = math.radians(transform.rotation)
+        cos_r, sin_r = math.cos(rad), math.sin(rad)
+        off_x = (0.5 - pivot.x) * w
+        off_y = (0.5 - pivot.y) * h
+        cx = transform.x + off_x * cos_r - off_y * sin_r
+        cy = transform.y + off_x * sin_r + off_y * cos_r
+        if transform.rotation != 0:
+            sin_a = abs(math.sin(rad))
+            cos_a = abs(math.cos(rad))
+            fw = w * cos_a + h * sin_a
+            fh = w * sin_a + h * cos_a
+        else:
+            fw, fh = w, h
+        return (cx - fw / 2.0, cy - fh / 2.0, cx + fw / 2.0, cy + fh / 2.0)
+
+    def _marquee_entities_3d(self, rect: pygame.Rect):
+        view, proj, _eye, w, h = self._get_editor_camera_3d_matrices()
+        hits = []
+        for entity in self.scene.world.entities:
+            if not entity.is_visible():
+                continue
+            bounds = self._entity_screen_bounds_3d(entity, view, proj, w, h)
+            if bounds is None:
+                continue
+            if (bounds[0] <= rect.right and bounds[2] >= rect.left
+                    and bounds[1] <= rect.bottom and bounds[3] >= rect.top):
+                hits.append(entity)
+        return hits
+
+    def _entity_screen_bounds_3d(self, entity, view, proj, w, h):
+        """Screen-pixel AABB for a pickable 3D entity, or None."""
+        if self._is_screen_ui_entity(entity):
+            return self._screen_ui_bounds_px(entity)
+
+        tr = entity.get_component(Transform3D)
+        if tr is None:
+            return None
+
+        mesh = entity.get_component(MeshRenderer)
+        skin = entity.get_component(SkinnedMeshRenderer) if mesh is None else None
+        tris = None
+        if mesh is not None and mesh.visible:
+            tris = self._get_pick_triangles(mesh)
+        elif skin is not None and skin.visible and skin.mesh_path:
+            tris = self._get_pick_triangles(None, skin)
+        if tris is not None and tris.shape[0]:
+            return self._tris_screen_bounds(tr, tris, view, proj, w, h)
+
+        # World-space UI quad
+        if (resolve_ui_mode(entity) == UICanvasComponent.MODE_WORLD
+                and measure_ui_entity(entity)[0] > 0):
+            quad = build_world_ui_quad(entity)
+            if quad is not None:
+                model, wu, hu = quad
+                return self._points_screen_bounds(
+                    [model.transform_point(Vector3(x, y, 0.0))
+                     for x in (0.0, wu) for y in (0.0, hu)],
+                    view, proj, w, h)
+        return None
+
+    def _screen_ui_bounds_px(self, entity):
+        """On-screen pixel AABB of a screen-space UI entity."""
+        rect = self._ui_selection_rect_px(entity)
+        if rect is None:
+            return None
+        return (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height)
+
+    def _ui_selection_rect_px(self, entity):
+        """Surface-pixel rect around a screen-space UI entity's rendered
+        widgets, matching ``RenderSystem.render_ui`` placement (pivot-aware,
+        rotation expanded to an AABB). Returns a ``pygame.Rect`` or None."""
+        values = self.render_system._get_ui_screen_transform(entity)
+        w_px, h_px = measure_ui_entity(entity)
+        if values is None or w_px <= 0 or h_px <= 0:
+            return None
+        ux, uy, urot, usc_x, usc_y = values
+        dw, dh = self.render_system._get_design_size()
+        sw, sh = self.surface.get_size()
+        if dw <= 0 or dh <= 0 or sw <= 0 or sh <= 0:
+            return None
+        if self._is_3d_scene():
+            # Screen UI fills the whole surface in 3D scenes
+            ox = oy = 0.0
+            sxm, sym = sw / dw, sh / dh
+        else:
+            # 2D scenes map design pixels into the game-resolution rect
+            if not (hasattr(self, "game_resolution") and self.game_resolution):
+                return None
+            tl_x, tl_y = self._world_to_screen(0.0, 0.0)
+            br_x, br_y = self._world_to_screen(
+                float(self.game_resolution[0]), float(self.game_resolution[1]))
+            vx = min(tl_x, br_x)
+            vy = min(tl_y, br_y)
+            vw = abs(br_x - tl_x)
+            vh = abs(br_y - tl_y)
+            if vw <= 0 or vh <= 0:
+                return None
+            ox, oy = vx, vy
+            sxm, sym = vw / dw, vh / dh
+        w = w_px * abs(usc_x) * sxm
+        h = h_px * abs(usc_y) * sym
+        if w <= 0 or h <= 0:
+            return None
+        transform = entity.get_component(Transform) or entity.get_component(Transform3D)
+        pivot = transform.pivot if transform is not None else Vector2(0.5, 0.5)
+        cx = ox + ux * sxm + (0.5 - pivot.x) * w
+        cy = oy + uy * sym + (0.5 - pivot.y) * h
+        if urot:
+            rad = math.radians(urot)
+            sin_a, cos_a = abs(math.sin(rad)), abs(math.cos(rad))
+            fw = w * cos_a + h * sin_a
+            fh = w * sin_a + h * cos_a
+        else:
+            fw, fh = w, h
+        return pygame.Rect(
+            int(cx - fw / 2.0), int(cy - fh / 2.0), int(fw), int(fh))
+
+    def _tris_screen_bounds(self, tr, tris, view, proj, w, h):
+        """Screen-pixel AABB of a mesh's local-space triangle bounds."""
+        verts = tris.reshape(-1, 3)
+        mn = verts.min(axis=0)
+        mx = verts.max(axis=0)
+        wm = tr.world_matrix
+        pts = [
+            wm.transform_point(Vector3(
+                float(mn[0] if i == 0 else mx[0]),
+                float(mn[1] if j == 0 else mx[1]),
+                float(mn[2] if k == 0 else mx[2])))
+            for i in (0, 1) for j in (0, 1) for k in (0, 1)
+        ]
+        return self._points_screen_bounds(pts, view, proj, w, h)
+
+    def _points_screen_bounds(self, points, view, proj, w, h):
+        """Screen-pixel AABB covering the given world-space points."""
+        min_x = min_y = float("inf")
+        max_x = max_y = float("-inf")
+        found = False
+        for p in points:
+            proj_pt = Matrix4.project_to_screen(p, view, proj, w, h)
+            if proj_pt is None:
+                continue
+            found = True
+            sx, sy = proj_pt[0], proj_pt[1]
+            min_x = min(min_x, sx)
+            max_x = max(max_x, sx)
+            min_y = min(min_y, sy)
+            max_y = max(max_y, sy)
+        if not found:
+            return None
+        return (min_x, min_y, max_x, max_y)
 
     def _frame_selected_3d(self):
         targets = [
@@ -1227,6 +1445,17 @@ class PygameViewport(QWidget):
         for entity in self.selected_entities:
             if not entity:
                 continue
+            # Screen-space UI widgets get a rect matching their rendered size
+            ui_w, ui_h = measure_ui_entity(entity)
+            if ui_w > 0 and ui_h > 0 and self._is_screen_ui_entity(entity):
+                ui_rect = self._ui_selection_rect_px(entity)
+                if ui_rect is not None:
+                    t = pygame.time.get_ticks() / 200.0
+                    factor = (math.sin(t) + 1) / 2
+                    val = int(255 * factor)
+                    pygame.draw.rect(self.surface, (val, 255, val), ui_rect, 2)
+                    self._cpu_overlay_drawn = True
+                continue
             transform = entity.get_component(Transform)
             sprite = entity.get_component(SpriteRenderer)
             if transform:
@@ -1286,31 +1515,20 @@ class PygameViewport(QWidget):
             for entity in self.selected_entities:
                 if not entity or not self._is_screen_ui_entity(entity):
                     continue
-                values = self.render_system._get_ui_screen_transform(entity)
-                w_px, h_px = measure_ui_entity(entity)
-                if values is None or w_px <= 0 or h_px <= 0:
+                rect = self._ui_selection_rect_px(entity)
+                if rect is None:
                     continue
-                ux, uy, urot, usc_x, usc_y = values
-                dw, dh = self.render_system._get_design_size()
-                sw, sh = self.surface.get_size()
-                if dw <= 0 or dh <= 0 or sw <= 0 or sh <= 0:
-                    continue
-                sxm, sym = sw / dw, sh / dh
-                w = w_px * usc_x * sxm
-                h = h_px * usc_y * sym
-                cx = ux * sxm + w / 2.0
-                cy = uy * sym + h / 2.0
-                if urot:
-                    rad = math.radians(urot)
-                    sin_a, cos_a = abs(math.sin(rad)), abs(math.cos(rad))
-                    fw = w * cos_a + h * sin_a
-                    fh = w * sin_a + h * cos_a
-                else:
-                    fw, fh = w, h
-                rect = pygame.Rect(0, 0, int(fw), int(fh))
-                rect.center = (int(cx), int(cy))
                 pygame.draw.rect(self.surface, (0, 255, 0), rect, 2)
                 self._cpu_overlay_drawn = True
+
+        # Marquee selection rectangle
+        if self._marquee_rect is not None:
+            r = self._marquee_rect
+            fill = pygame.Surface((max(1, r.width), max(1, r.height)), pygame.SRCALPHA)
+            fill.fill((90, 170, 255, 45))
+            self.surface.blit(fill, (r.x, r.y))
+            pygame.draw.rect(self.surface, (90, 170, 255), r, 1)
+            self._cpu_overlay_drawn = True
 
         if self.physics_debug_mode:
             self._draw_physics_debug()
@@ -2804,6 +3022,13 @@ class PygameViewport(QWidget):
                         self.selected_entities = [clicked_entity]
                 elif not ctrl_pressed:
                     self.selected_entities = []
+                if clicked_entity is None:
+                    self._marquee_start = mouse_pos
+                    self._marquee_rect = None
+                    self._marquee_ctrl = bool(ctrl_pressed)
+                else:
+                    self._marquee_start = None
+                    self._marquee_rect = None
                 self.gizmo3d.set_targets(self.selected_entities)
                 self.entity_selected.emit(self.selected_entities)
                 self.last_mouse_pos = event.position()
@@ -2837,32 +3062,12 @@ class PygameViewport(QWidget):
                     continue
                 transform = entity.get_component(Transform)
                 if transform:
-                    # UI widgets are picked by their full width/height rect
-                    # (top-left anchored at the transform position)
+                    # UI widgets live in screen space — pick by their rendered
+                    # pixel rect (same bounds as the selection box).
                     ui_w, ui_h = measure_ui_entity(entity)
-                    if ui_w > 0 and ui_h > 0:
-                        w = ui_w * abs(transform.scale_x)
-                        h = ui_h * abs(transform.scale_y)
-                        # The pivot point sits on the transform position; the
-                        # widget center is offset from it by (0.5 - pivot) * size.
-                        pivot = transform.pivot
-                        rad = math.radians(transform.rotation)
-                        cos_a, sin_a = math.cos(rad), math.sin(rad)
-                        off_x = (0.5 - pivot.x) * w
-                        off_y = (0.5 - pivot.y) * h
-                        cx = transform.x + off_x * cos_a - off_y * sin_a
-                        cy = transform.y + off_x * sin_a + off_y * cos_a
-                        if transform.rotation != 0:
-                            rad = math.radians(transform.rotation)
-                            sin_a = abs(math.sin(rad))
-                            cos_a = abs(math.cos(rad))
-                            final_w = w * cos_a + h * sin_a
-                            final_h = w * sin_a + h * cos_a
-                        else:
-                            final_w = w
-                            final_h = h
-                        if (cx - final_w / 2 <= world_x <= cx + final_w / 2
-                                and cy - final_h / 2 <= world_y <= cy + final_h / 2):
+                    if ui_w > 0 and ui_h > 0 and self._is_screen_ui_entity(entity):
+                        ui_rect = self._ui_selection_rect_px(entity)
+                        if ui_rect is not None and ui_rect.collidepoint(x, y):
                             clicked_entity = entity
                             break
                         continue
@@ -2926,9 +3131,15 @@ class PygameViewport(QWidget):
                 if not ctrl_pressed:
                     self.dragging = True
                     self.capture_start_states()
+                self._marquee_start = None
+                self._marquee_rect = None
             else:
                 if not ctrl_pressed:
                     self.selected_entities = []
+                # Empty-space press: start a potential marquee selection
+                self._marquee_start = mouse_pos
+                self._marquee_rect = None
+                self._marquee_ctrl = bool(ctrl_pressed)
             
             self.gizmo.set_targets(self.selected_entities)
             self.entity_selected.emit(self.selected_entities)
@@ -2959,6 +3170,7 @@ class PygameViewport(QWidget):
             or self.gizmo_interaction_active
             or self.tilemap_edit_mode
             or self._tilemap_stroke_changes is not None
+            or self._marquee_rect is not None
         ):
             self.mark_dirty()
 
@@ -2975,6 +3187,23 @@ class PygameViewport(QWidget):
                         self.entity_modified.emit(entity)
                     self.last_mouse_pos = event.position()
                     return
+
+        # Marquee selection: left button held on empty space, drag past a
+        # small threshold to draw the selection rectangle.
+        if (self._marquee_start is not None
+                and event.buttons() & Qt.MouseButton.LeftButton
+                and not (self.panning or self.dragging or self.gizmo_interaction_active
+                         or self.collider_drag_state or self.tilemap_edit_mode)):
+            x0, y0 = self._marquee_start
+            x1, y1 = mouse_pos
+            if abs(x1 - x0) >= 4 or abs(y1 - y0) >= 4:
+                self._marquee_rect = pygame.Rect(
+                    int(min(x0, x1)), int(min(y0, y1)),
+                    int(abs(x1 - x0)) + 1, int(abs(y1 - y0)) + 1)
+                self.mark_dirty()
+                self.last_mouse_pos = event.position()
+                super().mouseMoveEvent(event)
+                return
 
         if self.collider_drag_state:
             self._update_collider_resize(mouse_pos)
@@ -3012,6 +3241,8 @@ class PygameViewport(QWidget):
             gizmo_cam_x, gizmo_cam_y, gizmo_zoom = self._get_gizmo_camera()
             prev_hover = self.gizmo.hover_axis
             if self.gizmo.handle_event("MOUSEMOTION", mouse_pos, gizmo_cam_x, gizmo_cam_y, gizmo_zoom):
+                if self.gizmo.mode == Gizmo.MODE_SCALE and self.gizmo.active_axis != Gizmo.AXIS_NONE:
+                    self._sync_collider_scales()
                 if self.gizmo.active_axis != Gizmo.AXIS_NONE and self.selected_entities:
                     if self.selected_entities:
                         self.entity_modified.emit(self.selected_entities[0])
@@ -3069,6 +3300,7 @@ class PygameViewport(QWidget):
             or self.gizmo_interaction_active
             or self.tilemap_edit_mode
             or self._tilemap_stroke_changes is not None
+            or self._marquee_rect is not None
         ):
             hovered = self._pick_icon_entity((event.position().x(), event.position().y()))
             if hovered is not self._hovered_icon_entity:
@@ -3100,6 +3332,23 @@ class PygameViewport(QWidget):
 
         self.mark_dirty()
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._marquee_start is not None:
+                rect = self._marquee_rect
+                additive = self._marquee_ctrl
+                self._marquee_start = None
+                self._marquee_rect = None
+                self._marquee_ctrl = False
+                if rect is not None:
+                    self._apply_marquee_selection(rect, additive)
+                    if self._is_3d_scene():
+                        if self._screen_ui_selection():
+                            self.screen_gizmo.set_targets(self._screen_ui_selection())
+                        else:
+                            self.gizmo3d.set_targets(self.selected_entities)
+                    else:
+                        self.gizmo.set_targets(self.selected_entities)
+                    self.entity_selected.emit(self.selected_entities)
+
             if self.tilemap_edit_mode:
                 target = self._get_selected_tilemap_target()
                 if target:
@@ -3322,6 +3571,66 @@ class PygameViewport(QWidget):
         return (entity.get_component(CameraComponent) is not None
                 or entity.get_component(Camera3D) is not None)
 
+    # --- Collider scaling -------------------------------------------------
+
+    def _snapshot_collider_dims(self, entity):
+        """Capture absolute collider dimensions for proportional scale sync.
+
+        PolygonCollider2D is excluded: its points are local-space and already
+        scale through ``transform.scale_x/y`` at query time.
+        """
+        snap = []
+        box = entity.get_component(BoxCollider2D)
+        if box is not None:
+            snap.append((box, "box",
+                         (box.width, box.height, box.offset_x, box.offset_y)))
+        circle = entity.get_component(CircleCollider2D)
+        if circle is not None:
+            snap.append((circle, "circle",
+                         (circle.radius, circle.offset_x, circle.offset_y)))
+        return snap
+
+    @staticmethod
+    def _restore_collider_dims(snap):
+        for comp, kind, vals in snap or ():
+            if kind == "box":
+                comp.width, comp.height = vals[0], vals[1]
+                comp.offset_x, comp.offset_y = vals[2], vals[3]
+            elif kind == "circle":
+                comp.radius = vals[0]
+                comp.offset_x, comp.offset_y = vals[1], vals[2]
+
+    def _sync_collider_scales(self):
+        """Scale 2D collider dimensions by the transform scale ratio since the
+        current gizmo drag started. Idempotent: dims are recomputed from the
+        drag-start snapshot each call, so there is no drift."""
+        for i, entity in enumerate(self.selected_entities):
+            start = (self.transform_start_states[i]
+                     if i < len(self.transform_start_states) else None)
+            if not start or start.get("kind") != "2d" or "colliders" not in start:
+                continue
+            t = entity.get_component(Transform)
+            if t is None:
+                continue
+            sx0 = start.get("scale_x") or 1.0
+            sy0 = start.get("scale_y") or 1.0
+            rx = (t.scale_x / sx0) if sx0 else 1.0
+            ry = (t.scale_y / sy0) if sy0 else 1.0
+            arx, ary = abs(rx), abs(ry)
+            rc = (arx + ary) * 0.5
+            for comp, kind, vals in start["colliders"]:
+                if kind == "box":
+                    w, h, ox, oy = vals
+                    comp.width = None if w is None else w * arx
+                    comp.height = None if h is None else h * ary
+                    comp.offset_x = ox * rx
+                    comp.offset_y = oy * ry
+                else:
+                    r, ox, oy = vals
+                    comp.radius = None if r is None else r * rc
+                    comp.offset_x = ox * rx
+                    comp.offset_y = oy * ry
+
     def capture_start_states(self):
         self.transform_start_states = []
         for entity in self.selected_entities:
@@ -3346,7 +3655,8 @@ class PygameViewport(QWidget):
                     'y': t.y,
                     'rotation': t.rotation,
                     'scale_x': t.scale_x,
-                    'scale_y': t.scale_y
+                    'scale_y': t.scale_y,
+                    'colliders': self._snapshot_collider_dims(entity),
                 })
             else:
                 self.transform_start_states.append(None)
@@ -3395,7 +3705,8 @@ class PygameViewport(QWidget):
                     'y': t.y,
                     'rotation': t.rotation,
                     'scale_x': t.scale_x,
-                    'scale_y': t.scale_y
+                    'scale_y': t.scale_y,
+                    'colliders': self._snapshot_collider_dims(entity),
                 }
                 final_states.append(state)
                 if start and start.get('kind', '2d') == '2d':

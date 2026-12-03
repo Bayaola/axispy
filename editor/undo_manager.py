@@ -263,10 +263,17 @@ class RenameEntityCommand(Command):
         self.execute()
 
 class TransformCommand(Command):
-    def __init__(self, entities, initial_states, final_states):
-        self.entities = entities
-        self.initial_states = initial_states # List of dicts {'x':..., 'y':..., ...}
-        self.final_states = final_states
+    @staticmethod
+    def _apply_colliders(state):
+        # Collider dimension snapshots stored by the viewport so gizmo scale
+        # drags can be undone/redoed together with the transform.
+        for comp, kind, vals in state.get('colliders') or ():
+            if kind == 'box':
+                comp.width, comp.height = vals[0], vals[1]
+                comp.offset_x, comp.offset_y = vals[2], vals[3]
+            elif kind == 'circle':
+                comp.radius = vals[0]
+                comp.offset_x, comp.offset_y = vals[1], vals[2]
 
     def undo(self):
         for i, entity in enumerate(self.entities):
@@ -278,6 +285,7 @@ class TransformCommand(Command):
                 t.rotation = state['rotation']
                 t.scale_x = state['scale_x']
                 t.scale_y = state['scale_y']
+            self._apply_colliders(state)
 
     def redo(self):
         for i, entity in enumerate(self.entities):
@@ -289,6 +297,7 @@ class TransformCommand(Command):
                 t.rotation = state['rotation']
                 t.scale_x = state['scale_x']
                 t.scale_y = state['scale_y']
+            self._apply_colliders(state)
 
 class Transform3DCommand(Command):
     def __init__(self, entities, initial_states, final_states):
