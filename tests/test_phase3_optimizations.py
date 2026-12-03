@@ -8,6 +8,7 @@ from core.components import (
     Transform,
     Rigidbody2D,
     Transform3D,
+    BoxCollider2D,
     BoxCollider3D,
     Rigidbody3D,
 )
@@ -18,6 +19,7 @@ from editor.undo_manager import (
     DuplicateEntitiesCommand,
     CreateEntitiesCommand,
     RenameEntityCommand,
+    TransformCommand,
 )
 
 
@@ -71,6 +73,44 @@ def test_create_and_rename_entity_commands():
     assert e in world.entities
     um.redo()
     assert e.name == "Player"
+
+
+def test_transform_command_restores_transform_and_collider_snapshot():
+    world = World()
+    entity = world.create_entity("Dragged")
+    transform = entity.add_component(Transform(x=10.0, y=20.0))
+    collider = entity.add_component(BoxCollider2D(width=30.0, height=40.0, offset_x=1.0, offset_y=2.0))
+
+    start = {
+        "kind": "2d",
+        "x": transform.x,
+        "y": transform.y,
+        "rotation": transform.rotation,
+        "scale_x": transform.scale_x,
+        "scale_y": transform.scale_y,
+        "colliders": [(collider, "box", (30.0, 40.0, 1.0, 2.0))],
+    }
+    transform.x = 15.0
+    transform.y = 25.0
+    collider.width = 50.0
+    final = {
+        "kind": "2d",
+        "x": transform.x,
+        "y": transform.y,
+        "rotation": transform.rotation,
+        "scale_x": transform.scale_x,
+        "scale_y": transform.scale_y,
+        "colliders": [(collider, "box", (50.0, 40.0, 1.0, 2.0))],
+    }
+
+    command = TransformCommand([entity], [start], [final])
+    command.undo()
+    assert (transform.x, transform.y) == (10.0, 20.0)
+    assert collider.width == 30.0
+
+    command.redo()
+    assert (transform.x, transform.y) == (15.0, 25.0)
+    assert collider.width == 50.0
 
 
 def test_exponential_damping_stays_positive_on_large_dt():

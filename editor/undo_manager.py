@@ -263,10 +263,17 @@ class RenameEntityCommand(Command):
         self.execute()
 
 class TransformCommand(Command):
+    def __init__(self, entities, initial_states, final_states):
+        self.entities = entities
+        self.initial_states = initial_states # List of dicts {'x':..., 'y':..., ...}
+        self.final_states = final_states
+
     @staticmethod
     def _apply_colliders(state):
         # Collider dimension snapshots stored by the viewport so gizmo scale
         # drags can be undone/redoed together with the transform.
+        if not state:
+            return
         for comp, kind, vals in state.get('colliders') or ():
             if kind == 'box':
                 comp.width, comp.height = vals[0], vals[1]
