@@ -745,8 +745,21 @@ class Render3DSystem(System):
                 state = self.world.get_interpolated_transform3d(entity, interp)
                 if state is not None:
                     pos, rot, scale = state
-                    return Matrix4.from_trs(pos, rot, scale)
-            return tr.world_matrix
+                    m = Matrix4.from_trs(pos, rot, scale)
+                else:
+                    m = tr.world_matrix
+            else:
+                m = tr.world_matrix
+            # The pivot is the point of the entity's local volume placed at
+            # ``position``. Offset the mesh so its volume center sits on the
+            # pivot (transform position). Meshes already centered at the local
+            # origin are unaffected (bounds center is (0, 0, 0)).
+            mesh = entity.get_component(MeshRenderer)
+            if mesh is not None:
+                bounds = renderer.get_mesh_bounds(mesh.primitive, mesh.mesh_path)
+                if bounds is not None:
+                    m = m * Matrix4.translation(-float(bounds[0]), -float(bounds[1]), -float(bounds[2]))
+            return m
 
         mesh_draws = []
         for entity in mesh_entities:

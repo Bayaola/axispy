@@ -337,6 +337,33 @@ class PropertyChangeCommand(Command):
             if comp:
                 setattr(comp, self.attr_name, self.new_value)
 
+class PerEntityPropertyChangeCommand(Command):
+    """Undoable property change where each entity gets its own new value.
+
+    Used when editing one component of a vector-valued property (e.g. pivot.x)
+    so the untouched components keep their per-entity values.
+    """
+
+    def __init__(self, entities, component_type, attr_name, old_values, new_values):
+        self.entities = entities
+        self.component_type = component_type
+        self.attr_name = attr_name
+        self.old_values = list(old_values)
+        self.new_values = list(new_values)
+
+    def undo(self):
+        for entity, old in zip(self.entities, self.old_values):
+            comp = entity.get_component(self.component_type)
+            if comp:
+                setattr(comp, self.attr_name, old)
+
+    def redo(self):
+        for entity, new in zip(self.entities, self.new_values):
+            comp = entity.get_component(self.component_type)
+            if comp:
+                setattr(comp, self.attr_name, new)
+
+
 class MultiPropertyChangeCommand(Command):
     def __init__(self, entities, component_type, attr_names, old_values_list, new_values):
         self.entities = entities

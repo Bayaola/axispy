@@ -413,17 +413,20 @@ class SceneSerializer:
             "y": component.y,
             "rotation": component.rotation,
             "scale_x": component.scale_x,
-            "scale_y": component.scale_y
+            "scale_y": component.scale_y,
+            "pivot": (component.pivot.x, component.pivot.y),
         }
 
     @staticmethod
     def _transform_from_data(data: dict) -> Transform:
+        pivot = data.get("pivot")
         return Transform(
             x=data.get("x", 0),
             y=data.get("y", 0),
             rotation=data.get("rotation", 0),
             scale_x=data.get("scale_x", 1.0),
-            scale_y=data.get("scale_y", 1.0)
+            scale_y=data.get("scale_y", 1.0),
+            pivot=pivot,
         )
 
     @staticmethod
@@ -440,6 +443,7 @@ class SceneSerializer:
             "scale_x": component.scale_x,
             "scale_y": component.scale_y,
             "scale_z": component.scale_z,
+            "pivot": component.pivot.to_tuple(),
         }
 
     @staticmethod
@@ -449,6 +453,7 @@ class SceneSerializer:
         rot = None
         if isinstance(quat_data, (list, tuple)) and len(quat_data) == 4:
             rot = Quaternion(quat_data[0], quat_data[1], quat_data[2], quat_data[3])
+        pivot = data.get("pivot")
         return Transform3D(
             x=data.get("x", 0.0),
             y=data.get("y", 0.0),
@@ -460,6 +465,7 @@ class SceneSerializer:
             scale_y=data.get("scale_y", 1.0),
             scale_z=data.get("scale_z", 1.0),
             rotation=rot,
+            pivot=pivot,
         )
 
     @staticmethod

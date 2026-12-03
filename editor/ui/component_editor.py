@@ -142,6 +142,16 @@ class ColorField(FieldSpec):
 
 
 @dataclass(frozen=True)
+class Vec2Field(FieldSpec):
+    attrs: tuple[str, str] | None = None
+    min_val: float = -100000.0
+    max_val: float = 100000.0
+    step: float = 0.1
+    decimals: int = 3
+    tolerance: float = 1e-4
+
+
+@dataclass(frozen=True)
 class Vec3Field(FieldSpec):
     attrs: tuple[str, str, str] | None = None
     min_val: float = -100000.0
@@ -515,10 +525,11 @@ class ComponentEditor:
         self._register_refresh(_refresh)
         return btn
 
-    def create_vec3_edit(
+    def create_vec_edit(
         self,
         attr: str,
-        attrs: tuple[str, str, str] | None = None,
+        size: int,
+        attrs: tuple[str, ...] | None = None,
         min_val: float = -100000.0,
         max_val: float = 100000.0,
         step: float = 0.1,
@@ -530,7 +541,7 @@ class ComponentEditor:
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
 
-        axis_meta = (("X", "#e06c75", 0), ("Y", "#98c379", 1), ("Z", "#61afef", 2))
+        axis_meta = (("X", "#e06c75", 0), ("Y", "#98c379", 1), ("Z", "#61afef", 2))[:size]
         for axis_label, axis_color, idx in axis_meta:
             lbl = QLabel(axis_label)
             lbl.setStyleSheet(f"color: {axis_color}; font-weight: bold;")
@@ -548,22 +559,53 @@ class ComponentEditor:
                     tolerance=tolerance,
                 )
             else:
-                spin = self._create_vec3_component_spin(
-                    attr, idx, min_val=min_val, max_val=max_val, step=step, decimals=decimals, tolerance=tolerance
+                spin = self._create_vec_component_spin(
+                    attr, idx, size=size, min_val=min_val, max_val=max_val, step=step, decimals=decimals, tolerance=tolerance
                 )
             layout.addWidget(spin, 1)
 
         return row
 
-    def _create_vec3_component_spin(
+    def create_vec2_edit(
+        self,
+        attr: str,
+        attrs: tuple[str, str] | None = None,
+        min_val: float = -100000.0,
+        max_val: float = 100000.0,
+        step: float = 0.1,
+        decimals: int = 3,
+        tolerance: float = 1e-4,
+    ) -> QWidget:
+        return self.create_vec_edit(
+            attr, 2, attrs=attrs, min_val=min_val, max_val=max_val,
+            step=step, decimals=decimals, tolerance=tolerance,
+        )
+
+    def create_vec3_edit(
+        self,
+        attr: str,
+        attrs: tuple[str, str, str] | None = None,
+        min_val: float = -100000.0,
+        max_val: float = 100000.0,
+        step: float = 0.1,
+        decimals: int = 3,
+        tolerance: float = 1e-4,
+    ) -> QWidget:
+        return self.create_vec_edit(
+            attr, 3, attrs=attrs, min_val=min_val, max_val=max_val,
+            step=step, decimals=decimals, tolerance=tolerance,
+        )
+
+    def _create_vec_component_spin(
         self,
         attr: str,
         axis_idx: int,
-        min_val: float,
-        max_val: float,
-        step: float,
-        decimals: int,
-        tolerance: float,
+        size: int = 3,
+        min_val: float = -100000.0,
+        max_val: float = 100000.0,
+        step: float = 0.1,
+        decimals: int = 3,
+        tolerance: float = 1e-4,
     ) -> UndoableDoubleSpinBox:
         def _get_comp(c) -> float:
             v = getattr(c, attr)
@@ -571,11 +613,14 @@ class ComponentEditor:
 
         def _set_comp(c, val: float) -> None:
             v = getattr(c, attr)
-            coords = [float(v[0]), float(v[1]), float(v[2])]
+            coords = [float(v[i]) for i in range(size)]
             coords[axis_idx] = float(val)
             if hasattr(v, "copy") and hasattr(v, "z"):
                 from core.math3d import Vector3
-                setattr(c, attr, Vector3(coords[0], coords[1], coords[2]))
+                setattr(c, attr, Vector3(*coords))
+            elif hasattr(v, "copy") and hasattr(v, "x") and hasattr(v, "y"):
+                from core.vector import Vector2
+                setattr(c, attr, Vector2(coords[0], coords[1]))
             else:
                 setattr(c, attr, tuple(coords))
 
@@ -666,6 +711,16 @@ class ComponentEditor:
             return self.create_combo(field.attr, field.options)
         if isinstance(field, ColorField):
             return self.create_color_edit(field.attr, alpha=field.alpha)
+        if isinstance(field, Vec2Field):
+            return self.create_vec2_edit(
+                field.attr,
+                attrs=field.attrs,
+                min_val=field.min_val,
+                max_val=field.max_val,
+                step=field.step,
+                decimals=field.decimals,
+                tolerance=field.tolerance,
+            )
         if isinstance(field, Vec3Field):
             return self.create_vec3_edit(
                 field.attr,

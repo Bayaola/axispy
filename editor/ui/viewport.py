@@ -207,6 +207,7 @@ class PygameViewport(QWidget):
         self.collider_handle_min_screen_distance = 88
         self.polygon_point_add_entity = None
         self._occ_point_add_entity = None  # LightOccluder2D polygon point add mode
+        self._hovered_icon_entity = None  # Entity whose icon is hidden while hovered
         
         # Camera
         self.camera_x = 0.0
@@ -516,14 +517,6 @@ class PygameViewport(QWidget):
                     continue
                 tris = self._get_pick_triangles(None, skin)
                 double_sided = skin.double_sided
-            elif self.icon_overlay.icon_for(entity) is not None:
-                # Helper entities (camera, lights, sounds, ...) have no mesh —
-                # give them an invisible pick volume matching their icon.
-                t_hit = ray.intersect_obb(tr.world_matrix, Vector3(0.5, 0.5, 0.5))
-                if t_hit is not None and t_hit < best_t:
-                    best_t = t_hit
-                    best_entity = entity
-                continue
             else:
                 continue
             if tris is None or tris.shape[0] == 0:
@@ -1258,9 +1251,22 @@ class PygameViewport(QWidget):
                     final_w = scaled_w
                     final_h = scaled_h
                 
-                # Screen position (center)
+                # Screen position of the entity origin (the pivot point)
                 screen_x, screen_y = self._world_to_screen(transform.x, transform.y)
-                
+
+                # The sprite is drawn so its pivot sits on the transform
+                # position; shift the bounds center by the pivot offset so the
+                # rect matches the rendered sprite instead of its center.
+                pivot = transform.pivot
+                off_x = (0.5 - pivot.x) * scaled_w
+                off_y = (0.5 - pivot.y) * scaled_h
+                if transform.rotation != 0:
+                    rad = math.radians(transform.rotation)
+                    cos_a, sin_a = math.cos(rad), math.sin(rad)
+                    off_x, off_y = off_x * cos_a - off_y * sin_a, off_x * sin_a + off_y * cos_a
+                screen_x += off_x
+                screen_y += off_y
+
                 # Calculate color blending from green (0, 255, 0) to white (255, 255, 255)
                 # Oscilate factor between 0.0 and 1.0
                 t = pygame.time.get_ticks() / 200.0  # Adjust speed
@@ -1339,6 +1345,36 @@ class PygameViewport(QWidget):
         # Trigger PyQt repaint
         self.update()
 
+    def _pick_icon_entity(self, mouse_pos: tuple[float, float]):
+        """Return the entity whose screen-space icon is under the mouse, or None."""
+        if not self.scene or not self.scene.world or not self.icon_overlay:
+            return None
+        is_3d = self._is_3d_scene()
+        x, y = mouse_pos
+        reach = self.icon_overlay.icon_half_size() + 4
+        for entity in self.scene.world.entities:
+            if not entity.is_visible():
+                continue
+            if self.icon_overlay.icon_for(entity) is None:
+                continue
+            if is_3d:
+                tr = entity.get_component(Transform3D)
+                if tr is None:
+                    continue
+                view, proj, _eye, w, h = self._get_editor_camera_3d_matrices()
+                projected = Matrix4.project_to_screen(tr.world_position, view, proj, w, h)
+                if projected is None:
+                    continue
+                sx, sy = projected[0], projected[1]
+            else:
+                tr = entity.get_component(Transform)
+                if tr is None:
+                    continue
+                sx, sy = self._world_to_screen(tr.x, tr.y)
+            if abs(x - sx) <= reach and abs(y - sy) <= reach:
+                return entity
+        return None
+
     def _draw_entity_icons(self):
         """Draw editor icons for entities with non-visual marker components."""
         if not self.scene or not self.scene.world or not self.icon_overlay:
@@ -1354,6 +1390,10 @@ class PygameViewport(QWidget):
 
         for entity in self.scene.world.entities:
             if not entity.is_visible():
+                continue
+            # Hide the icon while the mouse is over its entity so it doesn't
+            # block manipulation of overlapping helper entities.
+            if entity is self._hovered_icon_entity:
                 continue
             icon = self.icon_overlay.icon_for(entity)
             if icon is None:
@@ -1637,6 +1677,12 @@ class PygameViewport(QWidget):
             self.timer.start(16)
         self.mark_dirty()
         super().showEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hovered_icon_entity is not None:
+            self._hovered_icon_entity = None
+            self.mark_dirty()
+        super().leaveEvent(event)
 
     def resizeEvent(self, event):
         # Resize internal pygame surface
@@ -2787,6 +2833,8 @@ class PygameViewport(QWidget):
             
             # Iterate in reverse order to select top-most entity first
             for entity in reversed(self.scene.world.entities):
+                if not entity.is_visible():
+                    continue
                 transform = entity.get_component(Transform)
                 if transform:
                     # UI widgets are picked by their full width/height rect
@@ -2795,8 +2843,15 @@ class PygameViewport(QWidget):
                     if ui_w > 0 and ui_h > 0:
                         w = ui_w * abs(transform.scale_x)
                         h = ui_h * abs(transform.scale_y)
-                        cx = transform.x + w / 2.0
-                        cy = transform.y + h / 2.0
+                        # The pivot point sits on the transform position; the
+                        # widget center is offset from it by (0.5 - pivot) * size.
+                        pivot = transform.pivot
+                        rad = math.radians(transform.rotation)
+                        cos_a, sin_a = math.cos(rad), math.sin(rad)
+                        off_x = (0.5 - pivot.x) * w
+                        off_y = (0.5 - pivot.y) * h
+                        cx = transform.x + off_x * cos_a - off_y * sin_a
+                        cy = transform.y + off_x * sin_a + off_y * cos_a
                         if transform.rotation != 0:
                             rad = math.radians(transform.rotation)
                             sin_a = abs(math.sin(rad))
@@ -2813,15 +2868,6 @@ class PygameViewport(QWidget):
                         continue
 
                     sprite = entity.get_component(SpriteRenderer)
-
-                    # Helper entities without a sprite are picked by their icon rect
-                    if sprite is None and self.icon_overlay.icon_for(entity) is not None:
-                        icon_sx, icon_sy = self._world_to_screen(transform.x, transform.y)
-                        reach = self.icon_overlay.icon_half_size() + 4
-                        if abs(x - icon_sx) <= reach and abs(y - icon_sy) <= reach:
-                            clicked_entity = entity
-                            break
-                        continue
 
                     if sprite:
                         # sprite.width/height are already scaled (world size)
@@ -2842,11 +2888,22 @@ class PygameViewport(QWidget):
                     else:
                         final_w = w
                         final_h = h
-                        
-                    left = transform.x - final_w / 2
-                    right = transform.x + final_w / 2
-                    top = transform.y - final_h / 2
-                    bottom = transform.y + final_h / 2
+
+                    # Center of the drawn sprite: the pivot sits on the
+                    # transform position, so the center is offset by
+                    # (0.5 - pivot) * size (rotated with the entity).
+                    pivot = transform.pivot
+                    rad = math.radians(transform.rotation)
+                    cos_r, sin_r = math.cos(rad), math.sin(rad)
+                    off_x = (0.5 - pivot.x) * w
+                    off_y = (0.5 - pivot.y) * h
+                    cx = transform.x + off_x * cos_r - off_y * sin_r
+                    cy = transform.y + off_x * sin_r + off_y * cos_r
+
+                    left = cx - final_w / 2
+                    right = cx + final_w / 2
+                    top = cy - final_h / 2
+                    bottom = cy + final_h / 2
                     
                     if left <= world_x <= right and top <= world_y <= bottom:
                         clicked_entity = entity
@@ -3003,6 +3060,21 @@ class PygameViewport(QWidget):
                 self.entity_modified.emit(self.selected_entities[0])
                 
         self.last_mouse_pos = event.position()
+
+        # Update icon hover state when no interaction is active
+        if not (
+            self.panning
+            or self.dragging
+            or self.collider_drag_state
+            or self.gizmo_interaction_active
+            or self.tilemap_edit_mode
+            or self._tilemap_stroke_changes is not None
+        ):
+            hovered = self._pick_icon_entity((event.position().x(), event.position().y()))
+            if hovered is not self._hovered_icon_entity:
+                self._hovered_icon_entity = hovered
+                self.mark_dirty()
+
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):

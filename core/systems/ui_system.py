@@ -404,11 +404,11 @@ class UISystem(System):
         if t <= 0.0:
             return None
         hit = o + d * t
-        # model maps unit-quad space [-0.5, 0.5] to world; inner transform
-        # maps that to [0, wu] x [0, hu] widget pixels.
-        if -0.5 <= hit.x <= 0.5 and -0.5 <= hit.y <= 0.5:
-            lx = (hit.x + 0.5) * wu
-            ly = (hit.y + 0.5) * hu
+        # model maps unit-quad space [0, 1] x [0, 1] to world; the pivot point
+        # sits at the transform position.
+        if 0.0 <= hit.x <= 1.0 and 0.0 <= hit.y <= 1.0:
+            lx = hit.x * wu
+            ly = hit.y * hu
             world_hit = model.transform_point(Vector3(hit.x, hit.y, 0.0))
             dist = (origin - world_hit).magnitude()
             return (lx, ly, wu, hu, dist)
