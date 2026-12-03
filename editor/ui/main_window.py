@@ -51,14 +51,14 @@ class _AISceneBridge(QObject):
         super().__init__(main_window)
         self._main_window = main_window
         self.reload_requested.connect(main_window._reload_scene_from_ai, Qt.ConnectionType.QueuedConnection)
-        self.mutate_requested.connect(main_window._apply_ai_scene_mutation, Qt.ConnectionType.BlockingQueuedConnection)
+        self.mutate_requested.connect(main_window._apply_ai_scene_mutation_tracked, Qt.ConnectionType.BlockingQueuedConnection)
         self.runtime_requested.connect(main_window._handle_ai_runtime_request, Qt.ConnectionType.BlockingQueuedConnection)
         self.script_modified.connect(main_window._on_ai_script_modified, Qt.ConnectionType.QueuedConnection)
 
     def mutate(self, op: str, payload: dict) -> dict:
         result_box: dict = {}
         if QThread.currentThread() == self.thread():
-            self._main_window._apply_ai_scene_mutation(op, payload, result_box)
+            self._main_window._apply_ai_scene_mutation_tracked(op, payload, result_box)
         else:
             self.mutate_requested.emit(op, payload, result_box)
         return result_box.get("result", {"error": "Scene mutation failed."})
@@ -80,6 +80,7 @@ class MainWindow(QMainWindow):
         
         self.project_path = None
         self.current_scene_path = None
+        self._scene_dirty = False
         self._last_launch_handle = None
         self._player_stop_requested = False
         self.plugin_manager = PluginManager()
@@ -151,6 +152,7 @@ class MainWindow(QMainWindow):
         # Connect viewport modification to inspector
         self.viewport.entity_selected.connect(self.on_viewport_entity_selected)
         self.viewport.entity_modified.connect(self.inspector_dock.refresh_values)
+        self.viewport.entity_modified.connect(self.mark_scene_dirty)
         self.viewport.entity_deleted.connect(self.on_entity_deleted)
 
         # Tilemap editor <-> viewport integration (selection/edit mode handled in viewport todo)
@@ -187,6 +189,8 @@ class MainWindow(QMainWindow):
 
         # Configure AI provider from shared engine settings
         self._configure_ai_provider()
+
+        self._update_window_title()
 
 
     def closeEvent(self, event):
@@ -604,6 +608,27 @@ class MainWindow(QMainWindow):
             um.undo_stack.clear()
             um.redo_stack.clear()
 
+    def _scene_display_name(self) -> str:
+        if self.current_scene_path:
+            return os.path.splitext(os.path.basename(self.current_scene_path))[0]
+        if self.scene is not None:
+            return getattr(self.scene, "name", "") or "Untitled Scene"
+        return "Untitled Scene"
+
+    def _update_window_title(self):
+        scene_name = self._scene_display_name()
+        dirty_marker = "*" if self._scene_dirty else ""
+        if self.project_path:
+            self.setWindowTitle(f"AxisPy Engine - {self.project_path} - {scene_name}{dirty_marker}")
+        else:
+            self.setWindowTitle(f"AxisPy Engine - {scene_name}{dirty_marker}")
+
+    def mark_scene_dirty(self, *_args):
+        """Flag the current scene as modified and refresh the title bar."""
+        if not self._scene_dirty:
+            self._scene_dirty = True
+            self._update_window_title()
+
     def new_scene(self):
         if not self.project_path:
             QMessageBox.warning(self, "Warning", "Please create or open a project first.")
@@ -622,7 +647,9 @@ class MainWindow(QMainWindow):
         self.scene = Scene("New Scene", dimension=dimension)
         self.scene.ensure_main_camera()
         self.current_scene_path = None
+        self._scene_dirty = True
         self._reset_undo_stack()
+        self._update_window_title()
         
         # Re-link viewport
         self.viewport.bind_scene(self.scene)
@@ -664,6 +691,8 @@ class MainWindow(QMainWindow):
                 f.write(data)
             self.scene._file_path = self.current_scene_path  # Track file path for AI tools
             self._persist_last_opened_scene(self.current_scene_path)
+            self._scene_dirty = False
+            self._update_window_title()
             print(f"Scene saved to {self.current_scene_path}")
             return True
         except Exception as e:
@@ -1017,7 +1046,9 @@ class MainWindow(QMainWindow):
         if scene_path and os.path.exists(scene_path):
             if self._load_scene_from_path(scene_path, show_error=False):
                 return True
-        return self._create_project_default_scene()
+        created = self._create_project_default_scene()
+        self._update_window_title()
+        return created
 
     def _create_project_default_scene(self):
         """Create an in-memory scene matching the project's dimension when no
@@ -1032,10 +1063,12 @@ class MainWindow(QMainWindow):
         self.scene = Scene("Main Scene", dimension=dimension)
         self.scene.ensure_main_camera()
         self.current_scene_path = None
+        self._scene_dirty = True
         self.viewport.bind_scene(self.scene)
         self.hierarchy_dock.scene = self.scene
         self.hierarchy_dock.refresh()
         self.inspector_dock.set_entity(None)
+        self._update_window_title()
         return True
 
     def _load_scene_from_path(self, file_path, show_error=True):
@@ -1055,6 +1088,8 @@ class MainWindow(QMainWindow):
                 self.load_project_settings()
                 self._persist_last_opened_scene(file_path)
                 self._reset_undo_stack()
+                self._scene_dirty = False
+                self._update_window_title()
                 print(f"Scene loaded from {file_path}")
             return True
         except Exception as e:
@@ -1063,6 +1098,13 @@ class MainWindow(QMainWindow):
             else:
                 print(f"Failed to auto-load scene: {e}")
             return False
+
+    def _apply_ai_scene_mutation_tracked(self, op: str, payload: dict, result_box: dict):
+        """Run an AI scene mutation and flag the scene dirty on success."""
+        self._apply_ai_scene_mutation(op, payload, result_box)
+        result = result_box.get("result")
+        if isinstance(result, dict) and result.get("success"):
+            self.mark_scene_dirty()
 
     def _apply_ai_scene_mutation(self, op: str, payload: dict, result_box: dict):
         """Apply an AI entity/component mutation directly to the live in-memory Scene on the GUI thread."""
@@ -1427,6 +1469,8 @@ class MainWindow(QMainWindow):
             self.hierarchy_dock.scene = self.scene
             self.hierarchy_dock.refresh()
             self.inspector_dock.set_entity(None)
+            self._scene_dirty = False
+            self._update_window_title()
             print(f"Scene reloaded after AI edit: {file_path}")
         except Exception as e:
             print(f"Failed to reload scene after AI edit: {e}")
