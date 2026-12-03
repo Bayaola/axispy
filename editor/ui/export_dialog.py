@@ -281,8 +281,8 @@ class ExportDialog(QDialog):
             try:
                 if target_name == "Mobile" and hasattr(exporter, "export_with_buildozer"):
                     context = exporter.export_with_buildozer(self.project_path, output_path)
-                elif target_name == "Web" and hasattr(exporter, "export_with_pygbag"):
-                    context = exporter.export_with_pygbag(self.project_path, output_path)
+                elif target_name == "Web" and hasattr(exporter, "export_with_pygodide"):
+                    context = exporter.export_with_pygodide(self.project_path, output_path)
                 elif target_name == "Desktop" and self.desktop_pyinstaller_check.isChecked() and hasattr(exporter, "export_with_pyinstaller"):
                     if exporter.target_os == "linux" and platform.system() == "Windows" and hasattr(exporter, "export_with_pyinstaller_wsl"):
                         context = exporter.export_with_pyinstaller_wsl(self.project_path, output_path)

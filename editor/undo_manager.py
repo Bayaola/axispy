@@ -18,11 +18,17 @@ class UndoManager:
         self.max_stack = 50
         self.main_window = main_window
 
+    def _notify_scene_changed(self):
+        mw = self.main_window
+        if mw is not None and hasattr(mw, "mark_scene_dirty"):
+            mw.mark_scene_dirty()
+
     def push(self, command):
         self.undo_stack.append(command)
         self.redo_stack.clear()
         if len(self.undo_stack) > self.max_stack:
             self.undo_stack.pop(0)
+        self._notify_scene_changed()
         # print(f"Pushed command: {type(command).__name__}")
 
     def undo(self):
@@ -43,6 +49,7 @@ class UndoManager:
                 vp = getattr(self.main_window, "viewport", None)
                 if vp is not None and hasattr(vp, "mark_dirty"):
                     vp.mark_dirty()
+                self._notify_scene_changed()
         except Exception as e:
             print(f"Undo failed: {e}")
 
@@ -62,6 +69,7 @@ class UndoManager:
                 vp = getattr(self.main_window, "viewport", None)
                 if vp is not None and hasattr(vp, "mark_dirty"):
                     vp.mark_dirty()
+                self._notify_scene_changed()
         except Exception as e:
             print(f"Redo failed: {e}")
 
@@ -268,6 +276,20 @@ class TransformCommand(Command):
         self.initial_states = initial_states # List of dicts {'x':..., 'y':..., ...}
         self.final_states = final_states
 
+    @staticmethod
+    def _apply_colliders(state):
+        # Collider dimension snapshots stored by the viewport so gizmo scale
+        # drags can be undone/redoed together with the transform.
+        if not state:
+            return
+        for comp, kind, vals in state.get('colliders') or ():
+            if kind == 'box':
+                comp.width, comp.height = vals[0], vals[1]
+                comp.offset_x, comp.offset_y = vals[2], vals[3]
+            elif kind == 'circle':
+                comp.radius = vals[0]
+                comp.offset_x, comp.offset_y = vals[1], vals[2]
+
     def undo(self):
         for i, entity in enumerate(self.entities):
             state = self.initial_states[i]
@@ -278,6 +300,7 @@ class TransformCommand(Command):
                 t.rotation = state['rotation']
                 t.scale_x = state['scale_x']
                 t.scale_y = state['scale_y']
+            self._apply_colliders(state)
 
     def redo(self):
         for i, entity in enumerate(self.entities):
@@ -289,6 +312,7 @@ class TransformCommand(Command):
                 t.rotation = state['rotation']
                 t.scale_x = state['scale_x']
                 t.scale_y = state['scale_y']
+            self._apply_colliders(state)
 
 class Transform3DCommand(Command):
     def __init__(self, entities, initial_states, final_states):

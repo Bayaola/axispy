@@ -2,6 +2,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import html
 import importlib.util
 import json
 import os
@@ -14,7 +15,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import zlib
 from core.logger import get_logger
 
@@ -116,7 +116,7 @@ class BuildContext:
 
 
 class WebTemplatePart:
-    """A named contribution to the pygbag HTML template from a plugin."""
+    """A named contribution to the web page template from a plugin."""
     __slots__ = ("plugin_name", "section", "content", "priority")
 
     def __init__(self, plugin_name: str, section: str, content: str, priority: int = 100):
@@ -184,7 +184,7 @@ class WebTemplateRegistry:
 
     def build_template(self, project_config: dict, logo_url: str = None, bg_image_url: str = None) -> str:
         """
-        Assemble the full pygbag custom.tmpl HTML from a base skeleton
+        Assemble the legacy web template HTML from a base skeleton
         plus all registered plugin contributions.
         Returns the complete HTML string.
         """
@@ -1151,7 +1151,7 @@ class Exporter:
     def _required_packages_for_module(self, module_name: str):
         mapping = {
             "PyInstaller": ["pyinstaller", "pyinstaller-hooks-contrib", "cryptography"],
-            "pygbag": ["pygbag"],
+            "pygodide": ["pygodide"],
             "buildozer": ["buildozer", "cython"],
         }
         return mapping.get(module_name, [])
@@ -1206,7 +1206,7 @@ class WebExporter(Exporter):
 
     def _cook_assets(self, context: BuildContext):
         # Web runtime loads assets from <output>/project/assets via AXISPY_PROJECT_PATH.
-        # Skip duplicating project/assets into <output>/assets so pygbag does not pack them twice.
+        # Skip duplicating project/assets into <output>/assets so the web packager does not pack them twice.
         stale_assets = os.path.join(context.output_path, "assets")
         if os.path.exists(stale_assets):
             shutil.rmtree(stale_assets)
@@ -1224,12 +1224,15 @@ class WebExporter(Exporter):
             file.write("import asyncio\n")
             file.write("import importlib\n")
             file.write("import os\n")
-            file.write("import pygame\n")
             file.write("import sys\n")
             file.write("base_dir = os.path.dirname(os.path.abspath(__file__))\n")
             file.write("if base_dir not in sys.path:\n")
             file.write("    sys.path.insert(0, base_dir)\n")
-            file.write("if not hasattr(pygame, 'init'):\n")
+            file.write("try:\n")
+            file.write("    import pygame\n")
+            file.write("except ImportError:\n")
+            file.write("    pygame = None\n")
+            file.write("if pygame is None or not hasattr(pygame, 'init'):\n")
             file.write("    try:\n")
             file.write("        pygame_alt = importlib.import_module('pygame_ce')\n")
             file.write("        sys.modules['pygame'] = pygame_alt\n")
@@ -1251,185 +1254,214 @@ class WebExporter(Exporter):
             file.write("    except SystemExit:\n")
             file.write("        pass\n")
             file.write("    await asyncio.sleep(0)\n")
-            file.write("asyncio.run(main())\n")
+            file.write("if __name__ == '__main__':\n")
+            file.write("    asyncio.run(main())\n")
         context.metadata["web_launcher_path"] = launcher_path
         context.metadata["web_entry_scene"] = entry_scene
 
-        # Always ensure a local favicon.png exists so pygbag never blocks trying to fetch one online.
+        # Always ensure a local favicon.png exists so the web build never blocks trying to fetch one online.
         game_icon = self._read_game_icon_path(context.project_path)
         context.metadata["web_icon_path"] = self._ensure_web_icon(game_icon, context.output_path)
 
-    # ── CDN bundling ──────────────────────────────────────────────────
-    # pygbag's default CDN (pygame-web.github.io) is frequently unreachable.
-    # Instead of depending on it at runtime, we download the entire WASM
-    # interpreter, loader JS, and pygame wheel into the build output so
-    # the exported page works fully offline.
+    # ── pygodide packaging ───────────────────────────────────────────
+    # The web exporter delegates bundling to the `pygodide` tool
+    # (https://github.com/Elan456/pygodide), which packs the project into
+    # build/app.zip and generates index.html/boot.js that boot Pyodide in
+    # the browser.  Browser-side Python deps are declared in a generated
+    # pyproject.toml: pygame-ce maps to pyodide.loadPackage, everything
+    # else is installed through micropip.
 
-    _CDN_GH_RAW = "https://raw.githubusercontent.com/pygame-web/cdn/main"
+    def _resolve_pygodide_command(self):
+        """Resolve a runnable `pygodide build` invocation.
 
-    # Files are listed as (remote_suffix, local_subdir).
-    # remote_suffix is appended to _CDN_GH_RAW;
-    # local_subdir is the directory under <cdn_root> where the file is placed.
-    _CDN_MANIFEST: list[tuple[str, str]] = [
-        # Core loader
-        ("/0.9.3/pythons.js",         ""),
-        ("/0.9.3/cpythonrc.py",       ""),
-        ("/0.9.3/empty.ogg",          ""),
-        ("/0.9.3/empty.html",         ""),
-        ("/0.9.3/favicon.png",        ""),
-        # WASM interpreter (cpython 3.12)
-        ("/0.9.3/cpython312/main.js",   "cpython312"),
-        ("/0.9.3/cpython312/main.wasm", "cpython312"),
-        ("/0.9.3/cpython312/main.data", "cpython312"),
-        # Terminal / xterm
-        ("/vt.js",                      ".."),          # one level above 0.9.3/
-        ("/vtx.js",                     ".."),
-        ("/vt/xterm.js",                "../vt"),
-        ("/vt/xterm.css",               "../vt"),
-        ("/vt/xterm-addon-image.js",    "../vt"),
-        # Package index
-        ("/index-0.9.3-cp312.json",     ".."),
-        # pygame-ce wheel (always required)
-        ("/cp312/pygame_ce-2.5.7-cp312-cp312-wasm32_bi_emscripten.whl", "../cp312"),
-    ]
-
-    # Relative CDN value passed to pygbag --cdn so {{cookiecutter.cdn}} becomes
-    # a local path.  pythons.js auto-detects its CDN base from its own <script src>.
-    _CDN_RELATIVE = "./cdn/0.9.3/"
-
-    @staticmethod
-    def _cdn_cache_root() -> str:
-        """Global cache dir shared across builds (override via AXISPY_CDN_CACHE)."""
-        override = os.environ.get("AXISPY_CDN_CACHE")
-        if override:
-            return override
-        if sys.platform == "win32":
-            base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-            return os.path.join(base, "axispy", "cdn_cache")
-        return os.path.join(os.path.expanduser("~"), ".axispy", "cdn_cache")
-
-    @staticmethod
-    def _sha256_file(path: str) -> str:
-        digest = hashlib.sha256()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
-
-    def _cdn_cached_copy(self, cache_path: str, dest_path: str) -> bool:
-        """Copy a verified cache entry to the build dir. Returns True on success."""
-        sidecar = cache_path + ".sha256"
-        if not (os.path.isfile(cache_path) and os.path.isfile(sidecar)):
-            return False
-        try:
-            expected = open(sidecar, "r", encoding="ascii").read().strip()
-            if not expected or self._sha256_file(cache_path) != expected:
-                return False  # corrupted cache entry — redownload
-        except OSError:
-            return False
-        shutil.copyfile(cache_path, dest_path)
-        return True
-
-    def _cdn_store_from(self, dest_path: str, cache_path: str):
-        """Copy a completed download into the global cache with a hash sidecar."""
-        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-        shutil.copyfile(dest_path, cache_path + ".part")
-        os.replace(cache_path + ".part", cache_path)
-        with open(cache_path + ".sha256", "w", encoding="ascii") as f:
-            f.write(self._sha256_file(cache_path) + "\n")
-
-    def _bundle_cdn_runtime(
-        self,
-        web_build_path: str,
-        *,
-        pybuild: str = "3.12",
-        progress_callback: "Callable[[str, int, int], None] | None" = None,
-    ) -> str:
-        """Download pygbag CDN runtime files into *web_build_path*/cdn/.
-
-        Returns the cdn root directory (``<web_build_path>/cdn/0.9.3/``).
-        Files already present on disk are skipped (size-checked).
-
-        *progress_callback(filename, current_index, total)* is called for each
-        file so the UI can report progress.
+        The pygodide package ships a `pygodide` console script but no
+        ``__main__`` module, so ``python -m pygodide`` fails; the typer
+        app is invoked through ``-c`` instead.
         """
-        cdn_root = os.path.join(web_build_path, "cdn", "0.9.3")
-        os.makedirs(cdn_root, exist_ok=True)
+        cmd = self._resolve_module_command("pygodide")
+        if cmd is None:
+            return None
+        if len(cmd) >= 2 and cmd[-2] == "-m" and cmd[-1] == "pygodide":
+            return [*cmd[:-2], "-c", "from pygodide.cli.main import app; app()"]
+        return cmd
 
-        manifest = list(self._CDN_MANIFEST)
-        # If a different PYBUILD was requested, swap cpython312 entries.
-        # For now we only ship 3.12; this guard keeps the code extensible.
-        py_tag = "cpython" + pybuild.replace(".", "")
-        if py_tag != "cpython312":
-            swapped: list[tuple[str, str]] = []
-            for suffix, subdir in manifest:
-                suffix = suffix.replace("cpython312", py_tag).replace("cp312", "cp" + pybuild.replace(".", ""))
-                subdir = subdir.replace("cpython312", py_tag).replace("cp312", "cp" + pybuild.replace(".", ""))
-                swapped.append((suffix, subdir))
-            manifest = swapped
+    def _write_pygodide_pyproject(self, context: BuildContext, project_config: dict):
+        """Write pyproject.toml consumed by `pygodide build`.
 
-        total = len(manifest)
-        for idx, (remote_suffix, local_subdir) in enumerate(manifest, 1):
-            filename = remote_suffix.rsplit("/", 1)[-1]
-            if progress_callback:
-                progress_callback(filename, idx, total)
+        include is an allowlist so exporter bookkeeping files
+        (build_manifest.json, logs, designer assets) stay out of app.zip.
+        Each pattern must match at least one file, so plugins/** is only
+        added when the directory exists.
+        """
+        include = ["main.py", "core/**", "project/**"]
+        if os.path.isdir(os.path.join(context.output_path, "plugins")):
+            include.append("plugins/**")
+        game_name = str(project_config.get("game_name", "")).strip()
+        game_name = "".join(ch for ch in game_name if ch.isalnum() or ch in ("_", "-"))
+        game_name = game_name or os.path.basename(context.output_path)
+        lines = [
+            "[project]",
+            'name = "axispy-export"',
+            'version = "0.1.0"',
+            "dependencies = [",
+            '    "pygame-ce",',
+            '    "numpy",',
+            "]",
+            "",
+            "[tool.pygodide]",
+            'app = "main:main"',
+            f"title = {json.dumps(game_name)}",
+            "include = [",
+            *[f"    {json.dumps(pattern)}," for pattern in include],
+            "]",
+            "",
+        ]
+        pyproject_path = os.path.join(context.output_path, "pyproject.toml")
+        with open(pyproject_path, "w", encoding="utf-8") as file:
+            file.write("\n".join(lines))
+        context.metadata["pygodide_pyproject_path"] = pyproject_path
 
-            dest_dir = os.path.normpath(os.path.join(cdn_root, local_subdir)) if local_subdir else cdn_root
-            os.makedirs(dest_dir, exist_ok=True)
-            dest_path = os.path.join(dest_dir, filename)
+    def _inject_pygodide_page_extras(self, web_build_path: str, project_config: dict):
+        """Merge axispy template contributions into pygodide's index.html.
 
-            # Skip if already downloaded (basic size > 0 check)
-            if os.path.isfile(dest_path) and os.path.getsize(dest_path) > 0:
-                if self.logger:
-                    self.logger.info(f"CDN file already cached: {filename}")
-                continue
+        pygodide generates its own loading chrome; this post-processes the
+        built index.html to apply the project designer settings (colors,
+        font, logo, loading text, progress bar, layout) and any plugin
+        contributions registered in WebTemplateRegistry.
+        """
+        index_path = os.path.join(web_build_path, "index.html")
+        try:
+            with open(index_path, "r", encoding="utf-8") as file:
+                html_doc = file.read()
+        except OSError:
+            return
 
-            # Consult the global CDN cache first so repeated builds don't
-            # re-download the same runtime files.
-            cache_dir = os.path.join(self._cdn_cache_root(), "0.9.3")
-            cache_subdir = os.path.normpath(os.path.join(cache_dir, local_subdir)) if local_subdir else cache_dir
-            cache_path = os.path.join(cache_subdir, filename)
-            if self._cdn_cached_copy(cache_path, dest_path):
-                if self.logger:
-                    self.logger.info(f"CDN file restored from global cache: {filename}")
-                continue
+        designer = project_config.get("pygbag_designer", {})
+        bg_color = designer.get("background_color", "#222222")
+        text_color = designer.get("text_color", "#cccccc")
+        accent_color = designer.get("accent_color", "#4fc3f7")
+        loading_text = designer.get("loading_text", "Loading, please wait ...")
+        show_progress = designer.get("show_progress_bar", True)
+        font_family = designer.get("font_family", "Arial, Helvetica, sans-serif")
+        layout = designer.get("layout", "centered")
+        logo_url = designer.get("logo_url", "")
+        bg_image_url = designer.get("background_image_url", "")
 
-            url = self._CDN_GH_RAW + remote_suffix
-            if self.logger:
-                self.logger.info(f"Downloading CDN file: {filename}", url=url)
+        designer_css = [
+            f"html, body {{ background-color: {bg_color}; }}",
+            f"#status {{ color: {text_color}; font-family: {font_family}; }}",
+            f".pygodide-progress {{ --snake-gold: {accent_color}; --snake-gold-deep: {accent_color}; --snake-gold-shine: {accent_color}; }}",
+        ]
+        if bg_image_url:
+            safe_bg = bg_image_url.replace("'", "%27")
+            designer_css.append(
+                f"html, body {{ background: {bg_color} url('{safe_bg}') center / cover no-repeat; }}"
+            )
+        if not show_progress:
+            designer_css.append("#pygodide-progress { display: none !important; }")
+        if layout == "top-left":
+            designer_css.append(
+                "#pygodide-loader { align-items: flex-start; justify-content: flex-start; padding: 40px; }"
+            )
+        elif layout == "bottom-center":
+            designer_css.append(
+                "#pygodide-loader { align-items: center; justify-content: flex-end; padding-bottom: 60px; }"
+            )
+        if logo_url:
+            designer_css.append(
+                "#pygodide-brand img { width: auto; max-width: 420px; max-height: 200px; height: auto; }"
+                "#pygodide-version { display: none !important; }"
+            )
 
-            tmp_path = dest_path + ".download"
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": "axispy-export/1.0"})
-                with urllib.request.urlopen(req, timeout=60) as resp:
-                    with open(tmp_path, "wb") as out:
-                        shutil.copyfileobj(resp, out)
-                os.replace(tmp_path, dest_path)
-                # Populate the global cache from the completed download
-                # (best-effort; the build output is what matters).
-                try:
-                    if os.path.abspath(cache_path) != os.path.abspath(dest_path):
-                        self._cdn_store_from(dest_path, cache_path)
-                except OSError:
-                    pass
-            except Exception as e:
-                try:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-                except OSError:
-                    pass
-                if self.logger:
-                    self.logger.error(f"Failed to download CDN file: {filename}", url=url, error=str(e))
-                raise RuntimeError(
-                    f"Cannot download pygbag runtime file '{filename}' from {url}.\n"
-                    f"Error: {e}\n"
-                    "Ensure you have internet access, or place the files manually in:\n"
-                    f"  {cdn_root}"
-                ) from e
+        registry = WebTemplateRegistry.instance()
+        head_parts = []
+        meta_tags = registry.get_section("meta_tags")
+        head_scripts = registry.get_section("head_scripts")
+        config_overrides = registry.get_section("config_overrides")
+        head_styles = registry.get_section("head_styles")
+        if meta_tags:
+            head_parts.append(meta_tags)
+        if head_scripts:
+            head_parts.append(head_scripts)
+        if config_overrides:
+            head_parts.append("<script>\n" + config_overrides + "\n</script>")
+        head_parts.append(
+            "<style>\n/* axispy web designer overrides */\n"
+            + "\n".join(designer_css)
+            + "\n</style>"
+        )
+        if head_styles:
+            head_parts.append("<style>\n" + head_styles + "\n</style>")
+        head_block = "\n".join(head_parts)
+        if "</head>" in html_doc:
+            html_doc = html_doc.replace("</head>", head_block + "\n  </head>", 1)
 
-        if self.logger:
-            self.logger.info(f"CDN runtime bundled ({total} files)", cdn_root=cdn_root)
-        return cdn_root
+        body_top = registry.get_section("body_top")
+        body_bottom = registry.get_section("body_bottom")
+        if body_top and "<body>" in html_doc:
+            html_doc = html_doc.replace("<body>", "<body>\n" + body_top, 1)
+        if body_bottom and "</body>" in html_doc:
+            html_doc = html_doc.replace("</body>", body_bottom + "\n  </body>", 1)
+
+        if loading_text:
+            html_doc = re.sub(
+                r'(<div id="status"[^>]*>).*?(</div>)',
+                lambda match: match.group(1) + html.escape(loading_text) + match.group(2),
+                html_doc,
+                count=1,
+                flags=re.DOTALL,
+            )
+        if logo_url:
+            safe_logo = logo_url.replace('"', "%22")
+            html_doc = html_doc.replace(
+                'src="./pygodide-logo.svg"', f'src="{safe_logo}"'
+            )
+            html_doc = html_doc.replace(
+                'href="https://github.com/Elan456/pygodide"', 'href="./"'
+            )
+            # The brand anchor is pygodide's "visit GitHub" link; with a custom
+            # logo it should just be an in-page image, not a new-tab link.
+            html_doc = html_doc.replace('target="_blank"', "")
+            html_doc = html_doc.replace('rel="noopener noreferrer"', "")
+            html_doc = html_doc.replace(
+                'aria-label="pygodide on GitHub"', 'aria-label="logo"'
+            )
+
+        with open(index_path, "w", encoding="utf-8") as file:
+            file.write(html_doc)
+
+        self._patch_pygodide_boot_js(web_build_path, loading_text)
+
+    @staticmethod
+    def _patch_pygodide_boot_js(web_build_path: str, loading_text: str):
+        """Rewrite pygodide's hardcoded loading-stage strings in boot.js.
+
+        render_boot_js exposes no config for status texts, so the rendered
+        file is patched post-build. The designer's single loading_text covers
+        the mid-boot stages; "Starting Pyodide..." and "Running" stay as-is.
+        """
+        if not loading_text:
+            return
+        boot_path = os.path.join(web_build_path, "boot.js")
+        try:
+            with open(boot_path, "r", encoding="utf-8") as file:
+                boot_js = file.read()
+        except OSError:
+            return
+        for default in (
+            "Loading Python packages...",
+            "Downloading game...",
+            "Loading Python app...",
+        ):
+            boot_js = boot_js.replace(
+                json.dumps(default), json.dumps(loading_text)
+            )
+        try:
+            with open(boot_path, "w", encoding="utf-8") as file:
+                file.write(boot_js)
+        except OSError:
+            pass
+
 
     @staticmethod
     def _project_uses_3d(project_path: str, project_config: dict) -> bool:
@@ -1463,22 +1495,22 @@ class WebExporter(Exporter):
                 continue
         return False
 
-    def export_with_pygbag(self, project_path: str, output_path: str):
+    def export_with_pygodide(self, project_path: str, output_path: str):
         context = self.export(project_path, output_path)
-        pygbag_cmd = self._resolve_module_command("pygbag")
-        if pygbag_cmd is None:
+        pygodide_cmd = self._resolve_pygodide_command()
+        if pygodide_cmd is None:
             if getattr(sys, "frozen", False):
                 raise RuntimeError(
-                    "pygbag export from the packaged editor requires an external Python with pygbag.\n"
-                    "Install Python + pygbag and ensure 'python -m pygbag --help' works,\n"
+                    "pygodide export from the packaged editor requires an external Python with pygodide.\n"
+                    "Install Python + pygodide and ensure 'pygodide --help' works,\n"
                     "or set AXISPY_HOST_PYTHON to that interpreter path."
                 )
             raise RuntimeError(
-                f"pygbag is not installed for interpreter '{sys.executable}'. "
-                "Install it with: pip install pygbag --user --upgrade"
+                f"pygodide is not installed for interpreter '{sys.executable}'. "
+                "Install it with: pip install pygodide"
             )
 
-        # Read project config for template generation
+        # Read project config for canvas sizing and designer settings
         project_config = {}
         config_path = os.path.join(context.project_path, "project.config")
         if os.path.exists(config_path):
@@ -1490,9 +1522,9 @@ class WebExporter(Exporter):
 
         if self._project_uses_3d(context.project_path, project_config):
             raise RuntimeError(
-                "Web (pygbag) export is not supported for 3D projects yet.\n"
+                "Web (pygodide) export is not supported for 3D projects yet.\n"
                 "moderngl/OpenGL and the 3D physics stack require native desktop APIs "
-                "that are unavailable inside pygbag's Emscripten/SDL2 environment.\n"
+                "that are unavailable inside Pyodide's Emscripten/SDL2 environment.\n"
                 "Use the Desktop (PyInstaller) export target instead, or keep the "
                 "project in 2D mode for web builds."
             )
@@ -1521,20 +1553,30 @@ class WebExporter(Exporter):
                     self.logger.info(f"Using remote URL for {key}: {asset_path}")
             project_config["pygbag_designer"] = designer
 
-        # Build custom template via the registry pipeline
+        # Trigger plugin template hooks (game_distribution refreshes its
+        # contributions inside build_template) and harvest the registered
+        # sections for injection into pygodide's generated index.html.
         registry = WebTemplateRegistry.instance()
-        # Pass the possibly updated URLs to build_template
-        template_html = registry.build_template(project_config,
-                                               logo_url=designer.get("logo_url", ""),
-                                               bg_image_url=designer.get("background_image_url", ""))
-        tmpl_path = os.path.join(context.output_path, "custom.tmpl")
-        with open(tmpl_path, "w", encoding="utf-8") as f:
-            f.write(template_html)
-        context.metadata["web_template_path"] = tmpl_path
+        registry.build_template(
+            project_config,
+            logo_url=designer.get("logo_url", ""),
+            bg_image_url=designer.get("background_image_url", ""),
+        )
 
-        # Remove old build logs so previous logs are not packed into the new archive.
+        res_cfg = project_config.get("resolution", {})
+        disp_cfg = project_config.get("display", {})
+        win_cfg = disp_cfg.get("window", {})
+        try:
+            fb_w = int(win_cfg.get("width", res_cfg.get("width", 1280)))
+            fb_h = int(win_cfg.get("height", res_cfg.get("height", 720)))
+        except (TypeError, ValueError):
+            fb_w, fb_h = 1280, 720
+
+        self._write_pygodide_pyproject(context, project_config)
+
+        # Remove old build logs so previous logs are not left behind.
         for name in os.listdir(context.output_path):
-            if name.startswith("pygbag_build_") and name.endswith(".log"):
+            if name.startswith("pygodide_build_") and name.endswith(".log"):
                 try:
                     os.remove(os.path.join(context.output_path, name))
                 except OSError:
@@ -1548,26 +1590,19 @@ class WebExporter(Exporter):
             )
             context.metadata["web_icon_path"] = web_icon_path
 
-        # Ensure pygbag's build/web directory exists even if build/version.txt was cached.
-        os.makedirs(os.path.join(context.output_path, "build", "web"), exist_ok=True)
-
         build_stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        parent_dir = os.path.dirname(context.output_path)
-        folder_name = os.path.basename(context.output_path)
-        pygbag_args = [
-            *pygbag_cmd,
-            "--build",
-            "--no_opt",
-            "--cdn",
-            self._CDN_RELATIVE,
-            "--template",
-            tmpl_path,
-            "--icon",
-            web_icon_path,
-            folder_name,
+        log_path = os.path.join(context.output_path, f"pygodide_build_{build_stamp}.log")
+        pygodide_args = [
+            *pygodide_cmd,
+            "build",
+            context.output_path,
+            "--clean",
+            "--canvas-width", str(fb_w),
+            "--canvas-height", str(fb_h),
+            "--canvas-fit",
         ]
         timeout_seconds = 300.0
-        env_timeout = os.environ.get("AXISPY_PYGBAG_TIMEOUT", "").strip()
+        env_timeout = os.environ.get("AXISPY_PYGODIDE_TIMEOUT", "").strip()
         if env_timeout:
             try:
                 parsed = float(env_timeout)
@@ -1576,11 +1611,10 @@ class WebExporter(Exporter):
             except ValueError:
                 pass
 
-        log_path = os.path.join(context.output_path, f"pygbag_build_{build_stamp}.log")
         try:
             returncode, combined_output = self._run_cancellable_subprocess(
-                pygbag_args,
-                cwd=parent_dir,
+                pygodide_args,
+                cwd=context.output_path,
                 env=self._tool_env(),
                 context=context,
                 timeout=timeout_seconds,
@@ -1592,7 +1626,7 @@ class WebExporter(Exporter):
             tail_lines = [line for line in partial.splitlines() if line.strip()][-20:]
             tail_text = "\n".join(tail_lines)
             raise RuntimeError(
-                f"pygbag build timed out after {int(timeout_seconds)}s.\n"
+                f"pygodide build timed out after {int(timeout_seconds)}s.\n"
                 f"Log: {log_path}\n"
                 f"Last output lines:\n{tail_text}"
             ) from exc
@@ -1603,34 +1637,23 @@ class WebExporter(Exporter):
             tail_lines = [line for line in combined_output.splitlines() if line.strip()][-20:]
             tail_text = "\n".join(tail_lines)
             raise RuntimeError(
-                "pygbag build failed.\n"
+                "pygodide build failed.\n"
                 f"Interpreter: {sys.executable}\n"
                 f"Log: {log_path}\n"
                 f"Last output lines:\n{tail_text}"
             )
-        web_build_path = os.path.join(context.output_path, "build", "web")
-        if not os.path.exists(web_build_path):
-            web_build_path = os.path.join(context.output_path, "build")
 
-        # Bundle all CDN runtime files locally so the export works offline.
-        # Skip only when AXISPY_CDN_SKIP=1 (e.g. for tests or CI).
-        if not os.environ.get("AXISPY_CDN_SKIP", "").strip():
-            if self.logger:
-                self.logger.info("Bundling pygbag CDN runtime into web build…")
-            self._bundle_cdn_runtime(web_build_path)
-        else:
-            if self.logger:
-                self.logger.info("Skipping CDN bundle (AXISPY_CDN_SKIP is set)")
+        web_build_path = os.path.join(context.output_path, "build")
+        if not (
+            os.path.isfile(os.path.join(web_build_path, "index.html"))
+            and os.path.isfile(os.path.join(web_build_path, "app.zip"))
+        ):
+            raise RuntimeError(
+                "pygodide build did not produce build/index.html and build/app.zip.\n"
+                f"Log: {log_path}"
+            )
 
-        if web_icon_path and os.path.exists(web_icon_path):
-            dest_icon = os.path.join(web_build_path, "favicon.png")
-            if os.path.abspath(web_icon_path) != os.path.abspath(dest_icon):
-                try:
-                    shutil.copy2(web_icon_path, dest_icon)
-                except Exception as e:
-                    self.logger.warning("Failed to copy web favicon", error=str(e))
-
-        # Copy designer assets to the final web directory after pygbag build
+        # Copy designer assets next to index.html so injected references resolve.
         for key in ("logo_url", "background_image_url"):
             filename = designer.get(key, "").strip()
             if filename and not filename.startswith(("http://", "https://", "//")):
@@ -1640,13 +1663,23 @@ class WebExporter(Exporter):
                     try:
                         shutil.copy2(src_path, dst_path)
                         if self.logger:
-                            self.logger.info(f"Copied designer asset to final web dir: {key}", dst=dst_path)
+                            self.logger.info(f"Copied designer asset to web build: {key}", dst=dst_path)
                     except Exception as e:
                         if self.logger:
-                            self.logger.warning(f"Failed to copy designer asset to final web dir: {key}", error=str(e))
+                            self.logger.warning(f"Failed to copy designer asset to web build: {key}", error=str(e))
+
+        self._inject_pygodide_page_extras(web_build_path, project_config)
+
+        if web_icon_path and os.path.exists(web_icon_path):
+            dest_icon = os.path.join(web_build_path, "favicon.png")
+            if os.path.abspath(web_icon_path) != os.path.abspath(dest_icon):
+                try:
+                    shutil.copy2(web_icon_path, dest_icon)
+                except Exception as e:
+                    self.logger.warning("Failed to copy web favicon", error=str(e))
 
         context.metadata["web_dist_path"] = web_build_path
-        context.metadata["pygbag_log_path"] = log_path
+        context.metadata["pygodide_log_path"] = log_path
         return context
 
     def _copy_project_payload(self, context: BuildContext):

@@ -155,7 +155,7 @@ class UISystem(System):
                     slider.is_dragging = False
                 else:
                     if transform is not None:
-                        self._update_slider_value(slider, transform, mouse_pos)
+                        self._update_slider_value(self.dragging_entity, slider, transform, mouse_pos)
                     else:
                         pick = self._pick_world_ui([self.dragging_entity], mouse_pos)
                         hit = pick.get(self.dragging_entity)
@@ -449,30 +449,40 @@ class UISystem(System):
 
     # -- Widget handlers ------------------------------------------------------
 
-    def _get_rect(self, transform, width, height):
+    def _get_rect(self, entity, transform, width, height):
         if transform is None:
             return None
-        w = width * transform.scale_x
-        h = height * transform.scale_y
-        x, y = transform.x, transform.y
-        # When the renderer maps design-resolution UI onto a differently-sized
-        # surface (3D mode), hit rects must be scaled the same way or clicks
-        # land offset from the visible widget.
+        # Match RenderSystem.render_ui: the entity pivot (default center) is
+        # placed at the transform position and the widget is drawn at the
+        # resulting top-left of the entity's measured bounds.
+        sx = sy = 1.0
         if self.ui_map_design_to_surface and self.design_size:
             dw, dh = self.design_size
             vw, vh = self.viewport_size
             if dw > 0 and dh > 0 and (vw, vh) != (dw, dh):
                 sx = vw / dw
                 sy = vh / dh
-                return pygame.Rect(
-                    int(x * sx), int(y * sy),
-                    max(1, int(w * sx)), max(1, int(h * sy)),
-                )
-        return pygame.Rect(x, y, w, h)
+        scale_x = transform.scale_x
+        scale_y = transform.scale_y
+        try:
+            from core.ui_raster import measure_ui_entity
+            mw, mh = measure_ui_entity(entity)
+        except Exception:
+            mw, mh = width, height
+        pivot = getattr(transform, "pivot", None)
+        px = float(pivot.x) if pivot is not None else 0.5
+        py = float(pivot.y) if pivot is not None else 0.5
+        content_w = mw * scale_x * sx
+        content_h = mh * scale_y * sy
+        x = transform.x * sx - px * content_w
+        y = transform.y * sy - py * content_h
+        w = width * scale_x * sx
+        h = height * scale_y * sy
+        return pygame.Rect(int(x), int(y), max(1, int(w)), max(1, int(h)))
 
     def _handle_button(self, entity, btn, transform, mouse_pos, mouse_pressed, handled_click,
                        hovered_override=None):
-        rect = self._get_rect(transform, btn.width, btn.height)
+        rect = self._get_rect(entity, transform, btn.width, btn.height)
         if hovered_override is not None:
             hovered = hovered_override
         else:
@@ -501,7 +511,7 @@ class UISystem(System):
 
     def _handle_checkbox(self, entity, chk, transform, mouse_pos, mouse_pressed, handled_click,
                          hovered_override=None):
-        rect = self._get_rect(transform, chk.size, chk.size)
+        rect = self._get_rect(entity, transform, chk.size, chk.size)
         if hovered_override is not None:
             hovered = hovered_override
         else:
@@ -517,7 +527,7 @@ class UISystem(System):
 
     def _handle_slider(self, entity, slider, transform, mouse_pos, mouse_pressed, handled_click,
                        hovered_override=None, hit_local=None):
-        rect = self._get_rect(transform, slider.width, slider.height)
+        rect = self._get_rect(entity, transform, slider.width, slider.height)
         if hovered_override is not None:
             hovered = hovered_override
         else:
@@ -534,12 +544,12 @@ class UISystem(System):
             if hit_local is not None:
                 self._update_slider_value_world(slider, hit_local)
             else:
-                self._update_slider_value(slider, transform, mouse_pos)
+                self._update_slider_value(entity, slider, transform, mouse_pos)
             return True
         return False
 
-    def _update_slider_value(self, slider, transform, mouse_pos):
-        rect = self._get_rect(transform, slider.width, slider.height)
+    def _update_slider_value(self, entity, slider, transform, mouse_pos):
+        rect = self._get_rect(entity, transform, slider.width, slider.height)
         if rect is None or rect.width <= 0:
             return
         rel_x = mouse_pos[0] - rect.x
@@ -562,7 +572,7 @@ class UISystem(System):
 
     def _handle_text_input(self, entity, txt_input, transform, mouse_pos, mouse_pressed, events, handled_click, dt: float,
                            hovered_override=None):
-        rect = self._get_rect(transform, txt_input.width, txt_input.height)
+        rect = self._get_rect(entity, transform, txt_input.width, txt_input.height)
         if hovered_override is not None:
             hovered = hovered_override
         else:

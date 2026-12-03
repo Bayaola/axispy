@@ -85,7 +85,7 @@ class ScriptSystem(System):
             script_comp = entity.get_component(ScriptComponent)
             if not script_comp:
                 continue
-            if not script_comp.script_path or not script_comp.class_name:
+            if not script_comp.script_path:
                 if script_comp.instance:
                     self.unload_script(script_comp)
                 script_comp._missing_script_path = ""
@@ -201,9 +201,27 @@ class ScriptSystem(System):
             sys.modules[module_key] = module
             spec.loader.exec_module(module)
             
-            # Get class
-            if hasattr(module, component.class_name):
-                cls = getattr(module, component.class_name)
+            # Get class. When class_name is empty, auto-detect the single
+            # class defined in the module (imported classes are excluded).
+            class_name = component.class_name
+            if not class_name:
+                module_name = getattr(module, "__name__", "")
+                candidates = [
+                    name for name, obj in vars(module).items()
+                    if isinstance(obj, type)
+                    and getattr(obj, "__module__", "") == module_name
+                ]
+                if len(candidates) == 1:
+                    class_name = candidates[0]
+                    component.class_name = class_name
+                    self._logger.info(
+                        "Auto-detected script class",
+                        script_class=class_name,
+                        script_path=component.script_path,
+                        entity_id=entity.id,
+                    )
+            if class_name and hasattr(module, class_name):
+                cls = getattr(module, class_name)
                 # Instantiate
                 component.instance = cls()
                 component.started = False
@@ -223,7 +241,14 @@ class ScriptSystem(System):
                 # Ideally script uses 'from core.input import Input' etc.
             else:
                 self._unload_module(module_key)
-                self._logger.error("Script class not found", script_class=component.class_name, script_path=component.script_path, entity_id=entity.id)
+                self._logger.error(
+                    "Script class not found",
+                    script_class=class_name or component.class_name,
+                    script_path=component.script_path,
+                    entity_id=entity.id,
+                )
+                # Skip per-frame reload attempts; retried on hot-reload ticks.
+                component._missing_script_path = component.script_path
                 
         except Exception as e:
             self._unload_module(module_key or "")

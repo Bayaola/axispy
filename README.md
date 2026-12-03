@@ -13,7 +13,7 @@
 ![Sphinx](https://img.shields.io/badge/Sphinx-9.1.0%2B-orange)
 ![sphinx-rtd-theme](https://img.shields.io/badge/sphinx--rtd--theme-3.1.0%2B-orange)
 ![PyInstaller](https://img.shields.io/badge/PyInstaller-6.19.0%2B-blue)
-![pygbag](https://img.shields.io/badge/pygbag-0.9.3%2B-purple)
+![pygodide](https://img.shields.io/badge/pygodide-0.1.0%2B-purple)
 ![Pillow](https://img.shields.io/badge/Pillow-12.1.1%2B-blue)
 ![websockets](https://img.shields.io/badge/websockets-16.0%2B-green)
 ![pywebview](https://img.shields.io/badge/pywebview-6.1%2B-green)
