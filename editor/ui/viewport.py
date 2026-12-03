@@ -38,6 +38,7 @@ from core.input import Input
 from core.input_map import InputMap
 from editor.ui.gizmo import Gizmo, ScreenSpaceGizmo
 from editor.ui.gizmo3d import Gizmo3D
+from editor.ui.gizmos_3d import DirectionGizmos3D
 from editor.ui.scene_icons import SceneIconOverlay
 from editor.undo_manager import (
     TransformCommand, Transform3DCommand, DeleteEntitiesCommand,
@@ -190,6 +191,8 @@ class PygameViewport(QWidget):
 
         # Editor icons for helper entities (cameras, lights, sounds, ...)
         self.icon_overlay = SceneIconOverlay()
+        # World-space direction gizmos (camera frustum, light shapes)
+        self.direction_gizmos = DirectionGizmos3D()
         
         # Use a QTimer to simulate the game loop for the editor preview
         self.timer = QTimer(self)
@@ -207,7 +210,6 @@ class PygameViewport(QWidget):
         self.collider_handle_min_screen_distance = 88
         self.polygon_point_add_entity = None
         self._occ_point_add_entity = None  # LightOccluder2D polygon point add mode
-        self._hovered_icon_entity = None  # Entity whose icon is hidden while hovered
         
         # Camera
         self.camera_x = 0.0
@@ -1537,6 +1539,14 @@ class PygameViewport(QWidget):
         # Draw helper-entity icons (cameras, lights, sounds, ...)
         self._draw_entity_icons()
 
+        # Draw camera frustum / light direction gizmos in 3D scenes
+        if is_3d and self.scene and self.scene.world:
+            view, proj, eye, w, h = self._get_editor_camera_3d_matrices()
+            if self.direction_gizmos.render(
+                self.surface, self.scene.world.entities, view, proj, w, h, eye
+            ):
+                self._cpu_overlay_drawn = True
+
         # Draw Gizmo
         if is_3d:
             screen_ui = self._screen_ui_selection()
@@ -1570,7 +1580,7 @@ class PygameViewport(QWidget):
         is_3d = self._is_3d_scene()
         x, y = mouse_pos
         reach = self.icon_overlay.icon_half_size() + 4
-        for entity in self.scene.world.entities:
+        for entity in reversed(self.scene.world.entities):
             if not entity.is_visible():
                 continue
             if self.icon_overlay.icon_for(entity) is None:
@@ -1608,10 +1618,6 @@ class PygameViewport(QWidget):
 
         for entity in self.scene.world.entities:
             if not entity.is_visible():
-                continue
-            # Hide the icon while the mouse is over its entity so it doesn't
-            # block manipulation of overlapping helper entities.
-            if entity is self._hovered_icon_entity:
                 continue
             icon = self.icon_overlay.icon_for(entity)
             if icon is None:
@@ -1897,9 +1903,6 @@ class PygameViewport(QWidget):
         super().showEvent(event)
 
     def leaveEvent(self, event):
-        if self._hovered_icon_entity is not None:
-            self._hovered_icon_entity = None
-            self.mark_dirty()
         super().leaveEvent(event)
 
     def resizeEvent(self, event):
@@ -3010,7 +3013,11 @@ class PygameViewport(QWidget):
                         self.last_mouse_pos = event.position()
                         return
 
-                clicked_entity = self._pick_entity_3d(mouse_pos)
+                # Helper entities (cameras, lights, sounds) are picked by
+                # their icon first so they remain clickable/selectable.
+                clicked_entity = self._pick_icon_entity(mouse_pos)
+                if clicked_entity is None:
+                    clicked_entity = self._pick_entity_3d(mouse_pos)
                 ctrl_pressed = event.modifiers() & Qt.KeyboardModifier.ControlModifier
                 if clicked_entity:
                     if ctrl_pressed:
@@ -3054,10 +3061,10 @@ class PygameViewport(QWidget):
             x, y = mouse_pos
             world_x, world_y = self._screen_to_world(x, y)
             
-            clicked_entity = None
+            clicked_entity = self._pick_icon_entity(mouse_pos)
             
             # Iterate in reverse order to select top-most entity first
-            for entity in reversed(self.scene.world.entities):
+            for entity in ([] if clicked_entity is not None else reversed(self.scene.world.entities)):
                 if not entity.is_visible():
                     continue
                 transform = entity.get_component(Transform)
@@ -3291,21 +3298,6 @@ class PygameViewport(QWidget):
                 self.entity_modified.emit(self.selected_entities[0])
                 
         self.last_mouse_pos = event.position()
-
-        # Update icon hover state when no interaction is active
-        if not (
-            self.panning
-            or self.dragging
-            or self.collider_drag_state
-            or self.gizmo_interaction_active
-            or self.tilemap_edit_mode
-            or self._tilemap_stroke_changes is not None
-            or self._marquee_rect is not None
-        ):
-            hovered = self._pick_icon_entity((event.position().x(), event.position().y()))
-            if hovered is not self._hovered_icon_entity:
-                self._hovered_icon_entity = hovered
-                self.mark_dirty()
 
         super().mouseMoveEvent(event)
 
